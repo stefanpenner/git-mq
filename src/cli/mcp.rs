@@ -6,7 +6,7 @@ use crate::cli::commands::build_status_json;
 use crate::core::state::Priority;
 use crate::engine::config::load_trusted_config;
 use crate::engine::daemon::{
-    cancel_item, load_failures, load_state, retry_item, submit_item, SubmitOptions,
+    cancel_item, load_failures, load_state, retry_item, submit_item, sync_worktree, SubmitOptions,
 };
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
@@ -154,6 +154,16 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "mq_sync",
+            "description": "Rebase the current clean worktree onto the latest target branch tip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "local_only": { "type": "boolean" }
+                }
+            }
+        },
+        {
             "name": "mq_cancel",
             "description": "Cancel a queued item by id.",
             "inputSchema": {
@@ -222,6 +232,10 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                 .ok_or_else(|| anyhow::anyhow!("missing required argument 'id'"))?;
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(serde_json::to_value(retry_item(repo, paths, id, local_only)?)?)
+        }
+        "mq_sync" => {
+            let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(sync_worktree(repo, local_only)?)?)
         }
         "mq_cancel" => {
             let id = args

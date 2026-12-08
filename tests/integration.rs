@@ -535,3 +535,89 @@ run = "test -f '{}'"
     let status_val: Value = serde_json::from_str(call_text).unwrap();
     assert_eq!(status_val["counts"]["landed"], 1);
 }
+
+#[test]
+fn t11_status_behind_target_and_sync_worktree() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+    // Branch A lands onto origin/main.
+    f.commit_branch("feat-a", &[("a.txt", "from-a\n")]);
+    let _ = f.mq_json(&["submit", "--branch", "feat-a", "--name", "feat-a"]);
+    let _ = f.mq_json(&["drain", "--once", "--push"]);
+
+    // Create a linked worktree starting at the pre-land base commit (1 commit behind origin/main).
+    let wt_dir = f._tmp.path().join("agent-wt");
+    let wt_str = wt_dir.to_str().unwrap();
+    let orig_base = git(&f.work, &["rev-parse", "origin/main~1"]);
+    git(&f.work, &["worktree", "add", "-b", "feat-b", wt_str, orig_base.trim()]);
+    fs::write(wt_dir.join("b.txt"), "from-b\n").unwrap();
+    git(&wt_dir, &["add", "b.txt"]);
+    git(&wt_dir, &["commit", "-m", "feat-b"]);
+
+    // Status inside the linked worktree reports behind_target == 1 and recommends `git mq sync`.
+    let out = Command::new(bin())
+        .current_dir(&wt_dir)
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["behind_target"], 1);
+    assert!(st["next_action"].as_str().unwrap_or("").contains("git mq sync"));
+
+    // Sync rebases the clean linked worktree onto origin/main and brings behind_target to 0.
+    let sync_out = Command::new(bin())
+        .current_dir(&wt_dir)
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert!(sync_out.status.success());
+    let sync_val: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_val["status"], "synced");
+    assert_eq!(sync_val["behind_before"], 1);
+    assert!(wt_dir.join("a.txt").exists(), "landed file a.txt must now exist in synced worktree");
+    assert!(wt_dir.join("b.txt").exists(), "local commit b.txt must be preserved");
+
+    // Second sync is an instant up_to_date no-op.
+    let noop = Command::new(bin())
+        .current_dir(&wt_dir)
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert!(noop.status.success());
+    let noop_val: Value = serde_json::from_slice(&noop.stdout).unwrap();
+    assert_eq!(noop_val["status"], "up_to_date");
+
+    // Conflicting worktree reports conflict (exit 1) and aborts rebase cleanly.
+    let wt_conflict = f._tmp.path().join("conflict-wt");
+    git(
+        &f.work,
+        &["worktree", "add", "-b", "feat-c", wt_conflict.to_str().unwrap(), orig_base.trim()],
+    );
+    fs::write(wt_conflict.join("a.txt"), "conflicting-a\n").unwrap();
+    git(&wt_conflict, &["add", "a.txt"]);
+    git(&wt_conflict, &["commit", "-m", "conflict-a"]);
+    let cf = Command::new(bin())
+        .current_dir(&wt_conflict)
+        .args(["--json", "sync"])
+        .output()
+        .unwrap();
+    assert_eq!(cf.status.code(), Some(1));
+    let cf_val: Value = serde_json::from_slice(&cf.stdout).unwrap();
+    assert_eq!(cf_val["status"], "conflict");
+    assert!(cf_val["conflicted_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("a.txt")));
+}

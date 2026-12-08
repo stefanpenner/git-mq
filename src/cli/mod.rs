@@ -33,6 +33,11 @@ pub enum Command {
     Drain(DrainArgs),
     /// Show queue state, active batch, and explicit next_action guidance.
     Status,
+    /// Rebase the current clean worktree onto the latest target branch tip.
+    Sync {
+        #[arg(long)]
+        local_only: bool,
+    },
     /// Show latency, failure-rate, conflict-rate, and throughput metrics.
     Stats,
     /// Print <=2 KB failure cards for quarantined items.

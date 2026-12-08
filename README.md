@@ -107,12 +107,20 @@ Every command writes compact JSON when stdout is not a TTY.
 1. Commit all changes in a clean worktree.
 2. Run `git mq submit --name <slug>` to enqueue your commit.
 3. Run `git mq watch <id>` to wait for land or quarantine.
-4. Run `git mq status` to read queue state and `next_action`.
+4. Run `git mq status` to read queue state, `behind_target`, and `next_action` (run `git mq sync` to rebase).
 5. Run `git mq failures --latest` to read a <=2 KB failure card with `retry_command`.
 ```
 
 Run `git mq mcp` to expose queue tools over stdio JSON-RPC 2.0.
-The server provides `mq_submit`, `mq_status`, `mq_failures`, `mq_stats`, `mq_retry`, and `mq_cancel`.
+The server provides `mq_submit`, `mq_status`, `mq_sync`, `mq_failures`, `mq_stats`, `mq_retry`, and `mq_cancel`.
+
+## How Local Agents Pick Up Landed Changes
+
+- **Shared `.git` across linked worktrees:** All linked Git worktrees share one `refs/remotes/origin/*` store. When `git mq drain` fetches or pushes `origin/main`, every local worktree sees the new target commit immediately with zero extra network calls.
+- **Fresh worktrees start current:** Starting each task in a fresh worktree off `origin/main` includes every landed commit automatically.
+- **Automatic cherry-pick on drain:** Short-lived agents do not need to rebase before submitting; `git mq drain` applies their commits onto the latest target tip.
+- **One-command sync (`git mq sync`):** `git mq status` reports `behind_target` for the current worktree. Run `git mq sync` at any checkpoint to rebase cleanly onto the latest target (or abort cleanly with conflicting file names as JSON).
+- **Event-driven wakeups (`[hooks] post_land`):** Configure `post_land` to notify active long-running workers with `MQ_LANDED_JSON` (`target_branch`, `sha`, `items`) only when an upstream landing changes their area.
 
 ## Human TUI
 

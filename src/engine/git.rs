@@ -10,6 +10,13 @@ pub enum ApplyResult {
     Conflict { files: Vec<String>, stderr: String },
 }
 
+/// Outcome of `git mq sync` rebasing the current worktree onto the target tip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    Synced { head_sha: String },
+    Conflict { files: Vec<String>, stderr: String },
+}
+
 /// Outcome of the atomic CAS target push + queue-ref deletion transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushOutcome {
@@ -452,6 +459,35 @@ impl GitRepo {
                 bail!("local atomic update-ref failed: {stderr}");
             }
         }
+    }
+
+    /// Count how many commits `HEAD` is behind `target_rev`.
+    pub fn commits_behind(&self, target_rev: &str) -> usize {
+        if target_rev.is_empty() {
+            return 0;
+        }
+        let range = format!("HEAD..{target_rev}");
+        run_git(&self.root, &["rev-list", "--count", &range])
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Rebase the current worktree's `HEAD` onto `target_rev`, aborting cleanly on conflict.
+    pub fn rebase_onto(&self, target_rev: &str) -> Result<RebaseOutcome> {
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args(["rebase", target_rev])
+            .output()
+            .context("failed to execute git rebase")?;
+        if out.status.success() {
+            let head_sha = self.rev_parse("HEAD")?;
+            return Ok(RebaseOutcome::Synced { head_sha });
+        }
+        let files = conflicted_files(&self.root);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let _ = run_git(&self.root, &["rebase", "--abort"]);
+        Ok(RebaseOutcome::Conflict { files, stderr })
     }
 
     /// Return a compact commit diff preview for `sha` (used by TUI `[Enter]`).

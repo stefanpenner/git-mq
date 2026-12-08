@@ -9,7 +9,7 @@ use crate::core::failure::FailureReport;
 use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
 use crate::engine::config::{load_trusted_config, MqConfig};
 use crate::engine::drain::{drain_once, effective_remote, BatchFailDetail, DrainOptions};
-use crate::engine::git::GitRepo;
+use crate::engine::git::{GitRepo, RebaseOutcome};
 use crate::engine::lock::{write_atomic, DrainLock, MqPaths};
 
 pub fn now_unix() -> u64 {
@@ -128,6 +128,87 @@ pub fn run_hook(cmd: &str, cwd: &Path, env_key: &str, env_val: &str) -> Result<(
         bail!("hook '{cmd}' failed with status {status}");
     }
     Ok(())
+}
+
+/// Structured result of `git mq sync`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SyncReport {
+    pub status: String,
+    pub target_branch: String,
+    pub target_sha: String,
+    pub head_sha: String,
+    pub behind_before: usize,
+    pub conflicted_files: Vec<String>,
+    pub next_action: String,
+}
+
+/// Resolve the newest known target SHA (preferring fetched remote tracking ref).
+pub fn latest_target_sha(repo: &GitRepo, remote: Option<&str>, target_branch: &str) -> String {
+    if let Some(rem) = remote {
+        if let Some(sha) = repo.rev_parse_opt(&format!("refs/remotes/{rem}/{target_branch}")) {
+            return sha;
+        }
+    }
+    repo.rev_parse_opt(&format!("refs/heads/{target_branch}"))
+        .unwrap_or_default()
+}
+
+/// Rebase the current clean worktree onto the latest target branch tip.
+pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    if !repo.is_worktree_clean()? {
+        bail!("working tree has uncommitted changes (commit or stash before running `git mq sync`)");
+    }
+    let remote = effective_remote(repo, &cfg, local_only);
+    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    if let Some(ref rem) = remote {
+        let _ = repo.fetch_queue_and_target(rem, &target_branch, &cfg.queue.normalized_ref_prefix());
+    }
+    let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
+    if target_sha.is_empty() {
+        bail!("cannot resolve target branch '{target_branch}'");
+    }
+    let behind_before = repo.commits_behind(&target_sha);
+    let current_head = repo.rev_parse("HEAD")?;
+    if behind_before == 0 {
+        return Ok(SyncReport {
+            status: "up_to_date".into(),
+            target_branch,
+            target_sha,
+            head_sha: current_head,
+            behind_before: 0,
+            conflicted_files: Vec::new(),
+            next_action: "Worktree is up to date with target.".into(),
+        });
+    }
+
+    match repo.rebase_onto(&target_sha)? {
+        RebaseOutcome::Synced { head_sha } => Ok(SyncReport {
+            status: "synced".into(),
+            target_branch,
+            target_sha,
+            head_sha,
+            behind_before,
+            conflicted_files: Vec::new(),
+            next_action: "Worktree rebased cleanly onto target.".into(),
+        }),
+        RebaseOutcome::Conflict { files, stderr } => {
+            let short = &target_sha[..8.min(target_sha.len())];
+            let next_action = format!(
+                "Rebase conflict ({}). Run `git rebase {short}` and resolve manually.",
+                stderr.lines().next().unwrap_or("conflict")
+            );
+            Ok(SyncReport {
+                status: "conflict".into(),
+                target_branch,
+                target_sha,
+                head_sha: current_head,
+                behind_before,
+                conflicted_files: files,
+                next_action,
+            })
+        }
+    }
 }
 
 /// Enqueue a commit (default HEAD) into `refs/mq/queue/<id>` and `state.json`.

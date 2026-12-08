@@ -7,8 +7,8 @@ use crate::cli::{Command, DrainArgs, SubmitArgs};
 use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_config, render_default_config};
 use crate::engine::daemon::{
-    cancel_item, load_failures, load_state, retry_item, run_daemon_loop, save_state, submit_item,
-    SubmitOptions,
+    cancel_item, latest_target_sha, load_failures, load_state, retry_item, run_daemon_loop,
+    save_state, submit_item, sync_worktree, SubmitOptions,
 };
 use crate::engine::drain::{drain_once, effective_remote, DrainOptions};
 use crate::engine::git::GitRepo;
@@ -24,6 +24,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         Command::Submit(args) => cmd_submit(&repo, &paths, args, json),
         Command::Drain(args) => cmd_drain(&repo, &paths, args, json),
         Command::Status => cmd_status(&repo, &paths, json),
+        Command::Sync { local_only } => cmd_sync(&repo, local_only, json),
         Command::Stats => cmd_stats(&repo, &paths, json),
         Command::Failures { latest, id } => cmd_failures(&paths, latest, id.as_deref(), json),
         Command::Retry { id, local_only } => {
@@ -157,9 +158,8 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
     let remote = effective_remote(repo, &cfg, false);
     let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
-    let target_sha = repo
-        .rev_parse_opt(&format!("refs/heads/{target_branch}"))
-        .unwrap_or_default();
+    let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
+    let behind_target = repo.commits_behind(&target_sha);
     let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
     let stats = state.compute_stats();
     let queued = state.items.iter().filter(|i| matches!(i.state, ItemState::Queued)).count();
@@ -170,10 +170,18 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         .iter()
         .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
         .count();
+    let next_action = if behind_target > 0 && queued == 0 && quarantined == 0 {
+        format!(
+            "Run `git mq sync` to rebase onto {target_branch} ({behind_target} commits behind)."
+        )
+    } else {
+        state.next_action()
+    };
     Ok(serde_json::json!({
         "repo": state.repo_name,
         "target_branch": state.target_branch,
         "target_sha": state.target_sha,
+        "behind_target": behind_target,
         "paused": state.paused,
         "daemon_pid": state.daemon_pid,
         "counts": {
@@ -184,9 +192,35 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         },
         "active_batch": state.active_batch,
         "stats": stats,
-        "next_action": state.next_action(),
+        "next_action": next_action,
         "items": state.items,
     }))
+}
+
+fn cmd_sync(repo: &GitRepo, local_only: bool, json: bool) -> Result<i32> {
+    let rep = sync_worktree(repo, local_only)?;
+    let code = if rep.status == "conflict" { 1 } else { 0 };
+    emit(&rep, json, || match rep.status.as_str() {
+        "up_to_date" => format!(
+            "already up to date with {}@{}",
+            rep.target_branch,
+            &rep.target_sha[..8.min(rep.target_sha.len())]
+        ),
+        "synced" => format!(
+            "synced onto {}@{} (was {} behind; HEAD={})",
+            rep.target_branch,
+            &rep.target_sha[..8.min(rep.target_sha.len())],
+            rep.behind_before,
+            &rep.head_sha[..8.min(rep.head_sha.len())]
+        ),
+        _ => format!(
+            "conflict syncing onto {} ({}): {}",
+            rep.target_branch,
+            rep.conflicted_files.join(", "),
+            rep.next_action
+        ),
+    })?;
+    Ok(code)
 }
 
 fn cmd_status(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
@@ -194,9 +228,10 @@ fn cmd_status(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
     emit(&val, json, || {
         let counts = &val["counts"];
         format!(
-            "{} ({}) paused={} queued={} testing={} landed={} quarantined={}\nnext: {}",
+            "{} ({}) behind={} paused={} queued={} testing={} landed={} quarantined={}\nnext: {}",
             val["repo"].as_str().unwrap_or("repo"),
             val["target_branch"].as_str().unwrap_or("main"),
+            val["behind_target"],
             val["paused"].as_bool().unwrap_or(false),
             counts["queued"],
             counts["testing"],
