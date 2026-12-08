@@ -9,15 +9,14 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
 
 `git-mq` runs that loop locally on one warm worktree. Only verified `main` hits `origin`:
 
-```text
-worktrees (parallel or stacked: auth -> api -> ui)
-    │  git mq submit (~50 ms)
-    ▼
-[ local queue: refs/mq/* ] ──▶ [ 1 warm runner: batch 4–16+ (2–90 s) ]
-    ▲                                │                         │
-    │ fix & resubmit            fail ▼                    pass ▼
-    └─── git mq claim ◀─── error card ◀─── bisect      push green main
-                                                       & clean worktrees
+```mermaid
+flowchart LR
+    WT["Worktrees\n(parallel or stacked:\nauth → api → ui)"] -->|"git mq submit\n(~50 ms)"| Q["Local Queue\n(refs/mq/*)"]
+    Q --> R["1 Warm Runner\nbatch 4–16+ (2–90 s)"]
+    R -->|pass| M["origin/main\n+ clean worktrees"]
+    R -->|fail| B["Auto-Bisect\n(land good siblings)"]
+    B --> C["Error Card\ngit mq claim"]
+    C -->|"fix & --replaces"| Q
 ```
 
 | Cloud workflow | Local workflow (`git-mq`) |
