@@ -4,14 +4,14 @@ use std::io::{self, BufRead, Write};
 
 use crate::cli::commands::build_status_json;
 use crate::core::state::Priority;
-use crate::engine::config::load_trusted_config;
+use crate::engine::config::{load_trusted_config, load_trusted_target_config};
 use crate::engine::daemon::{
-    cancel_item, claim_failure, load_failures, load_state, retry_item, submit_item, sync_worktree,
-    SubmitOptions,
+    cancel_item, claim_failure, load_failures, load_state, maybe_spawn_auto_drain, retry_item,
+    submit_item, sync_worktree, SubmitOptions,
 };
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
-use crate::engine::wt::{wt_dag, wt_new, wt_renew, wt_rm, WtNewOptions};
+use crate::engine::wt::{self, wt_dag, wt_new, wt_renew, wt_rm, WtNewOptions};
 use std::path::PathBuf;
 
 /// Thin stdio JSON-RPC 2.0 MCP server exposing git-mq tools directly to coding agents.
@@ -122,7 +122,9 @@ fn tool_definitions() -> Value {
                     "owner": { "type": "string" },
                     "session": { "type": "string" },
                     "local_only": { "type": "boolean" },
-                    "allow_dirty": { "type": "boolean" }
+                    "allow_dirty": { "type": "boolean" },
+                    "no_preflight": { "type": "boolean" },
+                    "drain": { "type": "boolean" }
                 }
             }
         },
@@ -262,6 +264,8 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .collect()
                 })
                 .unwrap_or_default();
+            let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let force_drain = args.get("drain").and_then(|v| v.as_bool()).unwrap_or(false);
             let item = submit_item(
                 repo,
                 paths,
@@ -281,17 +285,27 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned)
                         .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty())),
-                    local_only: args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                    local_only,
                     allow_dirty: args.get("allow_dirty").and_then(|v| v.as_bool()).unwrap_or(false),
+                    no_preflight: args
+                        .get("no_preflight")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                 },
             )?;
+            let auto_drain_cfg = load_trusted_target_config(repo, local_only)
+                .map(|(cfg, _, _, _)| cfg.queue.auto_drain)
+                .unwrap_or(false);
+            if auto_drain_cfg || force_drain {
+                let _ = maybe_spawn_auto_drain(repo, paths, local_only);
+            }
             Ok(serde_json::to_value(item)?)
         }
         "mq_status" => build_status_json(repo, paths),
         "mq_failures" => {
             let mut list = load_failures(paths)?;
             if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
-                list.retain(|r| r.item_id == id);
+                list.retain(|r| wt::matches_card_or_lease(&r.item_id, r.lease_id.as_deref(), id));
             } else if args.get("latest").and_then(|v| v.as_bool()).unwrap_or(false) {
                 list.truncate(1);
             }

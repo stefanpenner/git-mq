@@ -58,6 +58,8 @@ pub struct QueueConfig {
     pub push_policy: String,
     #[serde(default)]
     pub direct_push: DirectPushPolicy,
+    #[serde(default)]
+    pub auto_drain: bool,
     pub poll_secs: u64,
 }
 
@@ -76,6 +78,7 @@ impl Default for QueueConfig {
             bisect: "binary".into(),
             push_policy: "auto".into(),
             direct_push: DirectPushPolicy::Block,
+            auto_drain: false,
             poll_secs: 10,
         }
     }
@@ -400,6 +403,11 @@ max_retries = 3
         let allow: MqConfig =
             toml::from_str("[queue]\ndirect_push = \"allow\"\n").expect("valid");
         assert_eq!(allow.queue.direct_push, DirectPushPolicy::Allow);
+        assert!(!allow.queue.auto_drain);
+
+        let auto_d: MqConfig =
+            toml::from_str("[queue]\nauto_drain = true\n").expect("valid");
+        assert!(auto_d.queue.auto_drain);
     }
 
     #[test]

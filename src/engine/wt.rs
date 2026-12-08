@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use crate::core::failure::{
     FailureReport, CARD_KIND_ABANDONED_WORKTREE,
@@ -23,6 +24,8 @@ use crate::engine::lock::{write_atomic, MqPaths, StateLock};
 pub const BASE_REF_PREFIX: &str = "refs/mq/base/";
 pub const ARCHIVE_REF_PREFIX: &str = "refs/mq/archived/";
 pub const WT_CARD_PREFIX: &str = "wt-";
+/// Grace window (5 minutes) during which recently-touched unmanaged worktrees are skipped by `wt adopt --scan`.
+pub const ACTIVE_WORKTREE_GRACE_SECS: u64 = 300;
 
 static ARCHIVE_IDX_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -188,8 +191,38 @@ pub fn archive_ref_name(lease_name: &str) -> String {
     format!("{ARCHIVE_REF_PREFIX}{lease_name}")
 }
 
-pub fn wt_card_id(lease_name: &str) -> String {
-    format!("{WT_CARD_PREFIX}{lease_name}")
+pub fn wt_card_id(name: &str) -> String {
+    if name.starts_with(WT_CARD_PREFIX) {
+        name.to_string()
+    } else {
+        format!("{WT_CARD_PREFIX}{name}")
+    }
+}
+
+/// Match a card or lease query against a failure report's `(item_id, lease_id)`,
+/// accepting either bare lease names or `wt-`-prefixed card IDs without double-prefixing.
+pub fn matches_card_or_lease(item_id: &str, lease_id: Option<&str>, query: &str) -> bool {
+    if item_id == query || lease_id == Some(query) {
+        return true;
+    }
+    if let Some(lid) = lease_id {
+        if wt_card_id(query) == item_id || wt_card_id(lid) == query {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_lease_name_unlocked(paths: &MqPaths, name: &str) -> Option<String> {
+    if read_lease_unlocked(paths, name).is_some() {
+        return Some(name.to_string());
+    }
+    if let Some(stripped) = name.strip_prefix(WT_CARD_PREFIX) {
+        if read_lease_unlocked(paths, stripped).is_some() {
+            return Some(stripped.to_string());
+        }
+    }
+    None
 }
 
 /// Validate a lease name so it is safe as both a filename and a git ref component.
@@ -624,7 +657,7 @@ pub fn wt_renew(
 ) -> Result<WorktreeLease> {
     let (cfg, _, _, _) = load_trusted_target_config(repo, false)?;
     let lease_name = match name {
-        Some(n) => n.to_string(),
+        Some(n) => resolve_lease_name_unlocked(paths, n).unwrap_or_else(|| n.to_string()),
         None => find_lease_by_worktree(paths, repo.root())
             .map(|l| l.name)
             .ok_or_else(|| anyhow!("current directory is not a managed leased worktree; pass <name> explicitly"))?,
@@ -1007,6 +1040,14 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
         }
     }
 
+    let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
+    let active_queue_shas: HashSet<String> = state
+        .items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
+        .map(|i| i.sha.clone())
+        .collect();
+
     let mut existing_leases = load_all_leases_unlocked(paths);
     let managed_paths: HashSet<PathBuf> = existing_leases
         .iter()
@@ -1039,6 +1080,18 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             continue;
         }
 
+        let head = run_git(&canon, &["rev-parse", "--verify", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| wt.head.clone());
+        // Protect active unmanaged workers: skip any worktree whose HEAD is currently Queued or
+        // Testing in state.json, or whose git index/HEAD was modified within the last 5 minutes.
+        if (!head.is_empty() && active_queue_shas.contains(&head))
+            || is_worktree_recently_modified(&canon, ACTIVE_WORKTREE_GRACE_SECS)
+        {
+            skipped.push(wt_display);
+            continue;
+        }
+
         // Case 2: Clean AND 0 unlanded commits -> auto-reap!
         let clean = is_worktree_clean_at(&canon).unwrap_or(false);
         let unlanded = has_unlanded_commits_at(&canon, &target_sha);
@@ -1065,9 +1118,6 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             .map(sanitize_lease_name)
             .unwrap_or_else(|| "wt".into());
         let name = unique_lease_name(&existing_leases, &base_name);
-        let head = run_git(&canon, &["rev-parse", "--verify", "HEAD"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| wt.head.clone());
         let base_sha = if !target_sha.is_empty() && !head.is_empty() {
             repo.merge_base(&target_sha, &head)
                 .unwrap_or_else(|| target_sha.clone())
@@ -1125,6 +1175,35 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
     })
 }
 
+fn is_worktree_recently_modified(wt_path: &Path, grace_secs: u64) -> bool {
+    if grace_secs == 0 {
+        return false;
+    }
+    let Ok(git_dir_raw) = run_git(wt_path, &["rev-parse", "--git-dir"]) else {
+        return false;
+    };
+    let gd_raw = PathBuf::from(git_dir_raw.trim());
+    let git_dir = if gd_raw.is_absolute() {
+        gd_raw
+    } else {
+        wt_path.join(gd_raw)
+    };
+    let now = SystemTime::now();
+    for entry in ["index", "HEAD"] {
+        let p = git_dir.join(entry);
+        if let Ok(meta) = fs::metadata(&p) {
+            if let Ok(mtime) = meta.modified() {
+                match now.duration_since(mtime) {
+                    Ok(age) if age.as_secs() < grace_secs => return true,
+                    Err(_) => return true, // future mtime -> treat as active
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
 fn unique_lease_name(existing: &[WorktreeLease], base: &str) -> String {
     if !existing
         .iter()
@@ -1160,8 +1239,13 @@ pub fn wt_rm(
     let lease = all_leases
         .iter()
         .find(|l| l.name == name)
+        .or_else(|| {
+            name.strip_prefix(WT_CARD_PREFIX)
+                .and_then(|stripped| all_leases.iter().find(|l| l.name == stripped))
+        })
         .cloned()
         .ok_or_else(|| anyhow!("lease '{name}' not found"))?;
+    let name = lease.name.as_str();
 
     if lease.state == LeaseState::Reaped {
         return Ok(WtRmReport {
@@ -1919,6 +2003,21 @@ mod tests {
         assert!(validate_lease_name("a..b").is_err());
         assert!(validate_lease_name("a/b").is_err());
         assert!(validate_lease_name("foo.lock").is_err());
+    }
+
+    #[test]
+    fn wt_card_id_avoids_double_prefix_and_matches_both() {
+        assert_eq!(wt_card_id("feat-a"), "wt-feat-a");
+        assert_eq!(wt_card_id("wt-feat-a"), "wt-feat-a");
+        assert_eq!(wt_card_id("wt-publish"), "wt-publish");
+
+        assert!(matches_card_or_lease("wt-feat-a", Some("feat-a"), "feat-a"));
+        assert!(matches_card_or_lease("wt-feat-a", Some("feat-a"), "wt-feat-a"));
+        assert!(matches_card_or_lease("wt-publish", Some("wt-publish"), "wt-publish"));
+        assert!(matches_card_or_lease("wt-publish", Some("wt-publish"), "publish"));
+        assert!(!matches_card_or_lease("wt-feat-a", Some("feat-a"), "feat-b"));
+        assert!(matches_card_or_lease("item-1234", None, "item-1234"));
+        assert!(!matches_card_or_lease("item-1234", None, "wt-item-1234"));
     }
 
     #[test]

@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::core::failure::{
@@ -13,8 +13,8 @@ use crate::engine::config::{load_trusted_config, load_trusted_target_config, MqC
 use crate::engine::drain::{
     drain_once, effective_queue_remote, effective_remote, BatchFailDetail, DrainOptions,
 };
-use crate::engine::git::{GitRepo, RebaseOutcome};
-use crate::engine::lock::{write_atomic, MqPaths, StateLock};
+use crate::engine::git::{GitRepo, PreflightResult, RebaseOutcome};
+use crate::engine::lock::{write_atomic, DrainLock, MqPaths, StateLock};
 use crate::engine::wt;
 
 pub fn now_unix() -> u64 {
@@ -36,6 +36,20 @@ pub struct SubmitOptions {
     pub session: Option<String>,
     pub local_only: bool,
     pub allow_dirty: bool,
+    pub no_preflight: bool,
+}
+
+/// Structured error returned when `git mq submit` rejects a conflicting branch during preflight.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
+#[error(
+    "preflight merge conflict against {target_branch} in {}: {next_action}",
+    conflicted_files.join(", ")
+)]
+pub struct PreflightConflictError {
+    pub target_branch: String,
+    pub target_sha: String,
+    pub conflicted_files: Vec<String>,
+    pub next_action: String,
 }
 
 /// Active or expired lease stored as a commit under `refs/mq/claimed/<id>`.
@@ -112,7 +126,7 @@ pub fn claim_failure(
     let candidates: Vec<FailureReport> = match id {
         Some(target) => failures
             .into_iter()
-            .filter(|f| f.item_id == target || f.lease_id.as_deref() == Some(target))
+            .filter(|f| wt::matches_card_or_lease(&f.item_id, f.lease_id.as_deref(), target))
             .collect(),
         None => failures,
     };
@@ -256,7 +270,11 @@ pub fn load_state(
             if !target_branch.is_empty() {
                 s.target_branch = target_branch.to_string();
             }
-            if !target_sha.is_empty() {
+            if !target_sha.is_empty()
+                && (s.target_sha.is_empty()
+                    || s.target_sha == target_sha
+                    || !repo.is_ancestor(target_sha, &s.target_sha))
+            {
                 s.target_sha = target_sha.to_string();
             }
             s.paused = paths.is_paused();
@@ -477,7 +495,8 @@ pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
 /// Enqueue a commit (default HEAD) into `refs/mq/queue/<id>` and `state.json`.
 pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Result<QueueItem> {
     paths.ensure_dirs()?;
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let (cfg, _, target_remote, target_branch) =
+        load_trusted_target_config(repo, opts.local_only)?;
 
     if !opts.allow_dirty && !repo.is_worktree_clean()? {
         bail!("working tree has uncommitted changes (commit first or pass --allow-dirty)");
@@ -494,6 +513,44 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
 
     // If running inside a managed leased worktree, validate base ancestry + linearity and inherit metadata.
     let leased_meta = wt::prepare_leased_submit(repo, paths, &sha, opts.branch.as_deref())?;
+
+    let mut effective_after: Vec<String> = Vec::new();
+    if let Some(ref meta) = leased_meta {
+        for dep in &meta.deps {
+            if !effective_after.contains(dep) {
+                effective_after.push(dep.clone());
+            }
+        }
+    }
+    for dep in &opts.after {
+        if !effective_after.contains(dep) {
+            effective_after.push(dep.clone());
+        }
+    }
+
+    let queue_remote = effective_queue_remote(repo, &cfg, opts.local_only);
+    let target_sha = latest_target_sha(repo, target_remote.as_deref(), &target_branch);
+
+    // Pure-Git ~50 ms conflict preflight when there are no unlanded --after dependencies.
+    if !opts.no_preflight
+        && !target_sha.is_empty()
+        && !has_unlanded_deps(repo, paths, &target_branch, cfg.queue.batch_size, &effective_after)
+    {
+        if let PreflightResult::Conflict { files } = repo.preflight_merge_clean(
+            &target_sha,
+            &sha,
+            leased_meta.as_ref().map(|m| m.base_sha.as_str()),
+        )? {
+            return Err(anyhow::Error::new(PreflightConflictError {
+                next_action: format!(
+                    "Run git mq sync to rebase onto {target_branch} and resolve conflicts"
+                ),
+                target_branch,
+                target_sha,
+                conflicted_files: files,
+            }));
+        }
+    }
 
     let raw_slug = opts.name.clone().unwrap_or_else(|| {
         if let Some(ref meta) = leased_meta {
@@ -514,18 +571,6 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         run_hook(&cfg.hooks.pre_submit, repo.root(), "MQ_SUBMIT_SHA", &sha)?;
     }
 
-    let target_remote = effective_remote(repo, &cfg, opts.local_only);
-    let queue_remote = effective_queue_remote(repo, &cfg, opts.local_only);
-    let target_branch = repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
-    let target_sha = repo
-        .rev_parse_opt(&format!("refs/heads/{target_branch}"))
-        .or_else(|| {
-            target_remote
-                .as_deref()
-                .and_then(|r| repo.rev_parse_opt(&format!("refs/remotes/{r}/{target_branch}")))
-        })
-        .unwrap_or_default();
-
     repo.publish_queue_ref(queue_remote.as_deref(), &ref_name, &sha)?;
 
     let effective_replaces = opts.replaces.clone().or_else(|| {
@@ -539,20 +584,6 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
         let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
         let _ = fs::remove_file(paths.failure_path(old_id));
-    }
-
-    let mut effective_after: Vec<String> = Vec::new();
-    if let Some(ref meta) = leased_meta {
-        for dep in &meta.deps {
-            if !effective_after.contains(dep) {
-                effective_after.push(dep.clone());
-            }
-        }
-    }
-    for dep in &opts.after {
-        if !effective_after.contains(dep) {
-            effective_after.push(dep.clone());
-        }
     }
 
     let effective_owner = opts
@@ -617,6 +648,78 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     )?;
 
     Ok(item)
+}
+
+/// True when any dependency in `deps` is not yet `Landed` (as a queue item or worktree lease).
+fn has_unlanded_deps(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    target_branch: &str,
+    batch_size: usize,
+    deps: &[String],
+) -> bool {
+    if deps.is_empty() {
+        return false;
+    }
+    let state = load_state(paths, repo, target_branch, "", batch_size);
+    let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+    deps.iter().any(|dep| {
+        if lease_ctx.is_landed(dep) {
+            return false;
+        }
+        let resolved = lease_ctx.resolve_id(dep);
+        !state
+            .items
+            .iter()
+            .any(|it| it.id == resolved && matches!(it.state, ItemState::Landed))
+    })
+}
+
+/// Non-blocking background auto-drain: if the queue is not paused and `DrainLock` is free,
+/// spawns a detached `current_exe() drain --once --until-empty` process logging to
+/// `.git/mq/logs/auto-drain.log` and returns immediately. If `DrainLock` is already held,
+/// does nothing and returns `Ok(false)` (zero error).
+pub fn maybe_spawn_auto_drain(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    local_only: bool,
+) -> Result<bool> {
+    if paths.is_paused() || DrainLock::is_held(paths) {
+        return Ok(false);
+    }
+    paths.ensure_dirs()?;
+    let exe = std::env::current_exe().context("cannot locate current git-mq executable")?;
+    let log_path = paths.logs_dir.join("auto-drain.log");
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open {}", log_path.display()))?;
+    let stderr_file = stdout_file.try_clone()?;
+
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(repo.main_root())
+        .args(["drain", "--once", "--until-empty"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    if local_only {
+        cmd.arg("--local-only");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let _child = cmd
+        .spawn()
+        .context("failed to spawn detached background git-mq drain")?;
+    Ok(true)
 }
 
 /// Re-enqueue a quarantined item back to `Queued` and restore its queue ref.

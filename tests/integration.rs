@@ -1683,16 +1683,18 @@ on_prune = "echo $MQ_LEASE_ID:$MQ_OUTCOME >> '{}'"
     git(&f.work, &["worktree", "add", "-b", "br-missing", missing_dir.to_str().unwrap(), "origin/main"]);
     fs::remove_dir_all(&missing_dir).unwrap();
 
-    // 2. Clean landed worktree (0 unlanded commits).
+    // 2. Clean landed worktree (0 unlanded commits, stale > 5 min).
     let clean_dir = f._tmp.path().join("clean-landed-wt");
     git(&f.work, &["worktree", "add", "-b", "br-clean", clean_dir.to_str().unwrap(), "origin/main"]);
+    backdate_worktree_git_files(&clean_dir, 600);
 
-    // 3. Dirty / unlanded unmanaged worktree.
+    // 3. Dirty / unlanded unmanaged worktree (stale > 5 min).
     let dirty_dir = f._tmp.path().join("dirty-orphan-wt");
     git(&f.work, &["worktree", "add", "-b", "br-dirty", dirty_dir.to_str().unwrap(), "origin/main"]);
     fs::write(dirty_dir.join("orphan.txt"), "unsaved-work\n").unwrap();
     git(&dirty_dir, &["add", "orphan.txt"]);
     git(&dirty_dir, &["commit", "-m", "unlanded orphan"]);
+    backdate_worktree_git_files(&dirty_dir, 600);
 
     // 4. Protected worktree (clean, but protected in .mq.toml!).
     let protected_dir = f._tmp.path().join("protected-wt");
@@ -1881,6 +1883,7 @@ run = "exit 0"
             "origin/main",
         ],
     );
+    backdate_worktree_git_files(&clean_reap, 600);
 
     let gone_wt = f._tmp.path().join("gone-wt");
     git(
@@ -1973,5 +1976,383 @@ run = "exit 0"
     assert!(
         claimable.is_empty(),
         "no missing worktree may ever be adopted as Claimable; scan={scan}"
+    );
+}
+
+fn backdate_worktree_git_files(wt_dir: &Path, age_secs: u64) {
+    let raw_gd = git(wt_dir, &["rev-parse", "--git-dir"]);
+    let gd = PathBuf::from(raw_gd.trim());
+    let git_dir = if gd.is_absolute() { gd } else { wt_dir.join(gd) };
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    for entry in ["index", "HEAD"] {
+        let p = git_dir.join(entry);
+        if p.exists() {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn t29_wt_adopt_scan_protects_live_queued_and_recent_worktrees_and_avoids_double_wt_prefix() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    // 1. Unmanaged worktree whose HEAD is currently Queued in state.json (even backdated > 5 min!)
+    let queued_wt = f._tmp.path().join("unmanaged-queued");
+    git(
+        &f.work,
+        &["worktree", "add", "-b", "br-queued", queued_wt.to_str().unwrap(), "origin/main"],
+    );
+    fs::write(queued_wt.join("q.txt"), "queued work\n").unwrap();
+    git(&queued_wt, &["add", "q.txt"]);
+    git(&queued_wt, &["commit", "-m", "queued work"]);
+    let _q_id = f.submit("br-queued", "br-queued", &[]);
+    backdate_worktree_git_files(&queued_wt, 600);
+
+    // 2. Unmanaged worktree whose HEAD matches a Testing item in state.json (even backdated > 5 min!)
+    let testing_wt = f._tmp.path().join("unmanaged-testing");
+    git(
+        &f.work,
+        &["worktree", "add", "-b", "br-testing", testing_wt.to_str().unwrap(), "origin/main"],
+    );
+    fs::write(testing_wt.join("t.txt"), "testing work\n").unwrap();
+    git(&testing_wt, &["add", "t.txt"]);
+    git(&testing_wt, &["commit", "-m", "testing work"]);
+    let t_id = f.submit("br-testing", "br-testing", &[]);
+    // Mark t_id as Testing in state.json to simulate an active drain.
+    let state_path = f.work.join(".git/mq/state.json");
+    let mut state_val: Value =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    for it in state_val["items"].as_array_mut().unwrap() {
+        if it["id"].as_str() == Some(t_id.as_str()) {
+            it["state"] = serde_json::json!({ "state": "testing" });
+        }
+    }
+    fs::write(&state_path, serde_json::to_vec_pretty(&state_val).unwrap()).unwrap();
+    backdate_worktree_git_files(&testing_wt, 600);
+
+    // 3. Freshly modified unmanaged worktree (mtime < 300s, NOT in state.json).
+    let fresh_wt = f._tmp.path().join("fresh-worker");
+    git(
+        &f.work,
+        &["worktree", "add", "-b", "br-fresh", fresh_wt.to_str().unwrap(), "origin/main"],
+    );
+    fs::write(fresh_wt.join("fresh.txt"), "active edits\n").unwrap();
+
+    // 4. Stale unmanaged worktree whose folder name already starts with `wt-` (backdated > 5 min).
+    let wt_prefixed = f._tmp.path().join("wt-stale-orphan");
+    git(
+        &f.work,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-wt-prefixed",
+            wt_prefixed.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    fs::write(wt_prefixed.join("orphan.txt"), "stale work\n").unwrap();
+    git(&wt_prefixed, &["add", "orphan.txt"]);
+    git(&wt_prefixed, &["commit", "-m", "stale orphan"]);
+    backdate_worktree_git_files(&wt_prefixed, 600);
+
+    let scan = f.mq_json(&["wt", "adopt", "--scan"]);
+    let skipped: Vec<&str> = scan["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        skipped.iter().any(|p| p.ends_with("unmanaged-queued")),
+        "queued unmanaged worktree must be skipped; scan={scan}"
+    );
+    assert!(
+        skipped.iter().any(|p| p.ends_with("unmanaged-testing")),
+        "testing unmanaged worktree must be skipped; scan={scan}"
+    );
+    assert!(
+        skipped.iter().any(|p| p.ends_with("fresh-worker")),
+        "recently-modified unmanaged worktree must be skipped; scan={scan}"
+    );
+    assert!(queued_wt.exists());
+    assert!(testing_wt.exists());
+    assert!(fresh_wt.exists());
+
+    // Only `wt-stale-orphan` was adopted as Claimable, and its card ID must NOT have double `wt-wt-` prefix!
+    assert_eq!(
+        scan["adopted_claimable"],
+        serde_json::json!(["wt-stale-orphan"]),
+        "scan={scan}"
+    );
+    let fails = f.mq_json(&["failures", "--all"]);
+    let card = fails
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["lease_id"].as_str() == Some("wt-stale-orphan"))
+        .expect("abandoned card for wt-stale-orphan");
+    assert_eq!(
+        card["item_id"].as_str().unwrap(),
+        "wt-stale-orphan",
+        "must not double-prefix wt-wt-: card={card}"
+    );
+    assert!(
+        !card["item_id"].as_str().unwrap().starts_with("wt-wt-"),
+        "no wt-wt- prefix allowed"
+    );
+
+    // `failures --id` and `claim` both resolve cleanly without double prefix.
+    let by_id = f.mq_json(&["failures", "--id", "wt-stale-orphan"]);
+    assert_eq!(by_id.as_array().unwrap().len(), 1);
+    let claimed = f.mq_json(&["claim", "wt-stale-orphan", "--owner", "fixer-1"]);
+    assert_eq!(claimed["status"], "claimed");
+    assert_eq!(claimed["lease"]["item_id"], "wt-stale-orphan");
+}
+
+#[test]
+fn t30_submit_preflight_rejects_conflict_and_respects_no_preflight_and_after_deps() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    // Record base SHA, then land a change to shared.txt on origin/main.
+    let orig_base = git(&f.work, &["rev-parse", "origin/main"]);
+    f.commit_branch("land-first", &[("shared.txt", "line-from-main\n")]);
+    f.submit("land-first", "land-first", &[]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 1);
+
+    // Create a conflicting branch based on orig_base touching shared.txt differently.
+    git(&f.work, &["checkout", "-B", "conflict-br", orig_base.trim()]);
+    fs::write(f.work.join("shared.txt"), "line-from-conflict-br\n").unwrap();
+    git(&f.work, &["add", "shared.txt"]);
+    git(&f.work, &["commit", "-m", "conflicting edit"]);
+    git(&f.work, &["checkout", "main"]);
+
+    // 1. Default `submit` MUST refuse BEFORE enqueuing with conflicted_files and next_action!
+    let (code, stdout, stderr) = f.mq(&["submit", "--branch", "conflict-br", "--name", "conflict-br"]);
+    assert_eq!(code, 1, "preflight must reject conflicting branch; stdout={stdout} stderr={stderr}");
+    let val: Value = serde_json::from_str(&stdout).expect("json preflight rejection");
+    assert_eq!(val["status"], "preflight_conflict");
+    assert!(
+        val["conflicted_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("shared.txt")),
+        "expected shared.txt in conflicted_files; val={val}"
+    );
+    let next = val["next_action"].as_str().unwrap();
+    assert!(
+        next.contains("git mq sync") && next.contains("main"),
+        "next_action must guide user to git mq sync onto main: {next}"
+    );
+
+    // Verify NOTHING was enqueued (0 queued items, 0 local queue refs).
+    let st = f.mq_json(&["status"]);
+    assert_eq!(st["counts"]["queued"], 0, "conflict must not be enqueued; st={st}");
+    let qrefs = git(&f.work, &["for-each-ref", "refs/mq/queue/"]);
+    assert!(qrefs.trim().is_empty(), "no queue ref should be created on preflight reject");
+
+    // 2. `--no-preflight` overrides and enqueues cleanly.
+    let forced_id = f.submit("conflict-br", "conflict-forced", &["--no-preflight"]);
+    assert!(!forced_id.is_empty());
+    let _ = f.mq_json(&["cancel", &forced_id]);
+
+    // 3. Unlanded `--after` dependency skips preflight cleanly and allows enqueuing!
+    f.commit_branch("dep-br", &[("dep.txt", "dep\n")]);
+    let dep_id = f.submit("dep-br", "dep-br", &[]);
+    let stacked_id = f.submit("conflict-br", "conflict-after-dep", &["--after", &dep_id]);
+    assert!(!stacked_id.is_empty());
+}
+
+#[test]
+fn t31_auto_drain_config_and_submit_drain_flag_nonblocking_and_lock_safe() {
+    let tmp = TempDir::new().unwrap();
+    let marker = tmp.path().join("gate-ran");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "slow-ok"
+run = "sleep 0.4 && touch '{}'"
+"#,
+        marker.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    // 1. `submit --drain` returns immediately (before the 0.4s gate finishes) and lands in background!
+    f.commit_branch("feat-auto-1", &[("auto1.txt", "1\n")]);
+    let t0 = std::time::Instant::now();
+    let sub1 = f.mq_json(&["submit", "--branch", "feat-auto-1", "--name", "auto1", "--drain"]);
+    let elapsed = t0.elapsed();
+    let id1 = sub1["id"].as_str().unwrap().to_string();
+    assert_eq!(sub1["auto_drain_spawned"], true, "sub1={sub1}");
+    assert!(
+        !marker.exists(),
+        "submit --drain must return before background gate finishes (elapsed={elapsed:?})"
+    );
+
+    // Wait for background auto-drain to land id1.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let st = f.mq_json(&["status"]);
+        if st["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["id"].as_str() == Some(id1.as_str()) && it["state"]["state"] == "landed")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for auto-drain to land {id1}; status={st}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(f.work.join(".git/mq/logs/auto-drain.log").exists());
+
+    // 2. Holding DrainLock while running `submit --drain` MUST succeed with zero error and NOT spawn.
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+    let lock_guard = git_mq::engine::lock::DrainLock::acquire_blocking(&paths)
+        .expect("acquire drain lock");
+    f.commit_branch("feat-auto-locked", &[("auto_locked.txt", "2\n")]);
+    let sub_locked = f.mq_json(&[
+        "submit",
+        "--branch",
+        "feat-auto-locked",
+        "--name",
+        "auto-locked",
+        "--drain",
+    ]);
+    assert_eq!(sub_locked["state"]["state"], "queued");
+    assert!(
+        sub_locked.get("auto_drain_spawned").is_none(),
+        "must not spawn when DrainLock is already held; sub_locked={sub_locked}"
+    );
+    drop(lock_guard);
+    let _ = f.mq_json(&["drain", "--once"]);
+
+    // 3. `[queue] auto_drain = true` in `.mq.toml` drains automatically WITHOUT `--drain` flag!
+    let auto_cfg = r#"
+[queue]
+batch_size = 4
+auto_drain = true
+
+[[gates]]
+name = "fast-ok"
+run = "exit 0"
+"#;
+    f.commit_branch("enable-auto-drain", &[(".mq.toml", auto_cfg)]);
+    f.submit("enable-auto-drain", "enable-auto", &[]);
+    let dr_cfg = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr_cfg["landed"].as_array().unwrap().len(), 1);
+
+    f.commit_branch("feat-auto-cfg", &[("auto_cfg.txt", "3\n")]);
+    let sub_cfg = f.mq_json(&["submit", "--branch", "feat-auto-cfg", "--name", "auto-cfg"]);
+    let id_cfg = sub_cfg["id"].as_str().unwrap().to_string();
+    assert_eq!(sub_cfg["auto_drain_spawned"], true, "sub_cfg={sub_cfg}");
+
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let st = f.mq_json(&["status"]);
+        if st["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|it| it["id"].as_str() == Some(id_cfg.as_str()) && it["state"]["state"] == "landed")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "timed out waiting for [queue].auto_drain to land {id_cfg}; status={st}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn t32_status_anchors_target_sha_to_origin_when_local_main_is_stale() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    let local_main_before = git(&f.work, &["rev-parse", "refs/heads/main"]);
+
+    // Land 2 commits onto origin/main while leaving local `refs/heads/main` stale!
+    f.commit_branch("adv-1", &[("adv1.txt", "1\n")]);
+    f.submit("adv-1", "adv-1", &[]);
+    let dr1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr1["landed"].as_array().unwrap().len(), 1);
+
+    f.commit_branch("adv-2", &[("adv2.txt", "2\n")]);
+    f.submit("adv-2", "adv-2", &[]);
+    let dr2 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr2["landed"].as_array().unwrap().len(), 1);
+
+    let origin_main = git(&f.work, &["rev-parse", "refs/remotes/origin/main"]);
+    let local_main = git(&f.work, &["rev-parse", "refs/heads/main"]);
+    assert_eq!(local_main, local_main_before, "local main must remain stale");
+    assert_ne!(local_main, origin_main, "origin/main must be ahead of local main");
+
+    // Submit another branch from stale checkout and run `status` on stale local main.
+    f.commit_branch("adv-3", &[("adv3.txt", "3\n")]);
+    let _id3 = f.submit("adv-3", "adv-3", &[]);
+
+    let st = f.mq_json(&["status"]);
+    assert_eq!(
+        st["target_sha"].as_str().unwrap(),
+        origin_main.trim(),
+        "status target_sha must anchor to origin/main, not stale local main; st={st}"
+    );
+    assert_eq!(
+        st["behind_target"].as_u64().unwrap(),
+        2,
+        "stale local main checkout must report behind_target=2 relative to origin/main; st={st}"
+    );
+
+    // Persisted state.json on disk must also stay anchored to origin/main!
+    let raw_state: Value =
+        serde_json::from_str(&fs::read_to_string(f.work.join(".git/mq/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        raw_state["target_sha"].as_str().unwrap(),
+        origin_main.trim(),
+        "state.json target_sha must never be overwritten with stale local main"
     );
 }

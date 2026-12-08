@@ -10,6 +10,14 @@ pub enum ApplyResult {
     Conflict { files: Vec<String>, stderr: String },
 }
 
+/// Result of pure-Git in-memory `git merge-tree --write-tree` conflict preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightResult {
+    Clean,
+    Conflict { files: Vec<String> },
+    Skipped,
+}
+
 /// Outcome of `git mq sync` rebasing the current worktree onto the target tip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RebaseOutcome {
@@ -156,6 +164,50 @@ impl GitRepo {
 
     pub fn delete_local_ref(&self, ref_name: &str) {
         let _ = run_git(&self.root, &["update-ref", "-d", ref_name]);
+    }
+
+    /// Pure-Git in-memory conflict preflight using `git merge-tree --write-tree`.
+    /// Zero worktree mutation (~50 ms). Returns `PreflightResult::Skipped` cleanly if the
+    /// installed Git version lacks `merge-tree --write-tree` / `--merge-base`.
+    pub fn preflight_merge_clean(
+        &self,
+        target_ref: &str,
+        head_sha: &str,
+        base_sha: Option<&str>,
+    ) -> Result<PreflightResult> {
+        let mut args: Vec<&str> = vec!["merge-tree", "--write-tree", "--name-only"];
+        if let Some(base) = base_sha {
+            args.push("--merge-base");
+            args.push(base);
+        }
+        args.push(target_ref);
+        args.push(head_sha);
+
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args(&args)
+            .output()
+            .context("failed to execute git merge-tree")?;
+
+        if out.status.success() {
+            return Ok(PreflightResult::Clean);
+        }
+
+        // Exit code 1 means merge conflict; exit code 129 (or usage/unknown option) means older git.
+        if out.status.code() != Some(1) {
+            return Ok(PreflightResult::Skipped);
+        }
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut files = parse_merge_tree_conflicts(&stdout);
+        if files.is_empty() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("unknown option") || stderr.contains("usage:") {
+                return Ok(PreflightResult::Skipped);
+            }
+            files.push("(unknown conflicted file)".into());
+        }
+        Ok(PreflightResult::Conflict { files })
     }
 
     /// Create a clean local merge commit combining 2+ parent commits in the object database
@@ -726,6 +778,10 @@ impl GitRepo {
                 for r in delete_queue_refs {
                     let _ = self.delete_ref(del_rem, r);
                 }
+                let _ = run_git(
+                    &self.root,
+                    &["update-ref", &format!("refs/remotes/{rem}/{target_branch}"), candidate_sha],
+                );
                 return Ok(PushOutcome::Pushed);
             }
 
@@ -932,6 +988,32 @@ fn conflicted_files(wt_path: &Path) -> Vec<String> {
     run_git(wt_path, &["diff", "--name-only", "--diff-filter=U"])
         .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(ToOwned::to_owned).collect())
         .unwrap_or_default()
+}
+
+/// Parse conflicted file paths from `git merge-tree --write-tree --name-only` stdout.
+/// Format: line 0 = tree OID, lines 1..blank = conflicted file names, after blank = info messages.
+fn parse_merge_tree_conflicts(stdout: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in stdout.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if !files.iter().any(|f| f == trimmed) {
+            files.push(trimmed.to_string());
+        }
+    }
+    if files.is_empty() {
+        for line in stdout.lines() {
+            if let Some(idx) = line.find("Merge conflict in ") {
+                let path = line[idx + "Merge conflict in ".len()..].trim();
+                if !path.is_empty() && !files.iter().any(|f| f == path) {
+                    files.push(path.to_string());
+                }
+            }
+        }
+    }
+    files
 }
 
 fn is_lease_or_race_error(stderr: &str) -> bool {

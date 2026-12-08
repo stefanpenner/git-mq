@@ -128,12 +128,21 @@ pub struct SubmitArgs {
     pub local_only: bool,
     #[arg(long)]
     pub allow_dirty: bool,
+    /// Skip the in-memory `git merge-tree` conflict preflight check before enqueuing.
+    #[arg(long)]
+    pub no_preflight: bool,
+    /// Spawn a detached background drain if no drainer currently holds DrainLock.
+    #[arg(long)]
+    pub drain: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct DrainArgs {
     #[arg(long)]
     pub once: bool,
+    /// Internal: loop `drain --once` until no ready queued items remain (used by auto-drain).
+    #[arg(long, hide = true)]
+    pub until_empty: bool,
     #[arg(long)]
     pub push: bool,
     #[arg(long)]

@@ -9,8 +9,8 @@ use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_target_config, render_default_config};
 use crate::engine::daemon::{
     cancel_item, claim_failure, has_active_claim, latest_target_sha, load_failures, load_state,
-    now_unix, retry_item, run_daemon_loop, set_queue_paused, submit_item, sync_worktree,
-    SubmitOptions,
+    maybe_spawn_auto_drain, now_unix, retry_item, run_daemon_loop, set_queue_paused, submit_item,
+    sync_worktree, PreflightConflictError, SubmitOptions,
 };
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
 use crate::engine::git::GitRepo;
@@ -131,7 +131,9 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
     let session = args
         .session
         .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty()));
-    let item = submit_item(
+    let local_only = args.local_only;
+    let force_drain = args.drain;
+    let item = match submit_item(
         repo,
         paths,
         &SubmitOptions {
@@ -142,10 +144,46 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             replaces: args.replaces,
             owner,
             session,
-            local_only: args.local_only,
+            local_only,
             allow_dirty: args.allow_dirty,
+            no_preflight: args.no_preflight,
         },
-    )?;
+    ) {
+        Ok(it) => it,
+        Err(err) => {
+            if let Some(conflict) = err.downcast_ref::<PreflightConflictError>() {
+                let payload = serde_json::json!({
+                    "status": "preflight_conflict",
+                    "target_branch": conflict.target_branch,
+                    "target_sha": conflict.target_sha,
+                    "conflicted_files": conflict.conflicted_files,
+                    "next_action": conflict.next_action,
+                });
+                if json {
+                    println!("{}", serde_json::to_string(&payload)?);
+                } else {
+                    eprintln!(
+                        "preflight conflict against {} ({})\nnext: {}",
+                        conflict.target_branch,
+                        conflict.conflicted_files.join(", "),
+                        conflict.next_action
+                    );
+                }
+                return Ok(1);
+            }
+            return Err(err);
+        }
+    };
+
+    let auto_drain_cfg = load_trusted_target_config(repo, local_only)
+        .map(|(cfg, _, _, _)| cfg.queue.auto_drain)
+        .unwrap_or(false);
+    let auto_drain_spawned = if auto_drain_cfg || force_drain {
+        maybe_spawn_auto_drain(repo, paths, local_only).unwrap_or(false)
+    } else {
+        false
+    };
+
     let mut payload = serde_json::json!({
         "id": item.id,
         "slug": item.slug,
@@ -156,6 +194,9 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         "state": item.state,
         "next_action": format!("Run `git mq watch {}` to wait for land or quarantine.", item.id),
     });
+    if auto_drain_spawned {
+        payload["auto_drain_spawned"] = serde_json::json!(true);
+    }
     if let Some(ref base) = item.base_sha {
         payload["base_sha"] = serde_json::json!(base);
     }
@@ -178,7 +219,37 @@ fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Re
         local_only: args.local_only,
         config_override: args.config,
     };
-    if args.once {
+    if args.once && args.until_empty {
+        loop {
+            if paths.is_paused() {
+                break;
+            }
+            match drain_once(repo, paths, &opts) {
+                Ok(rep) => {
+                    let settled = !rep.landed.is_empty() || !rep.quarantined.is_empty();
+                    let _ = emit(&rep, json, || {
+                        format!(
+                            "batch #{}: landed={} quarantined={} verify_calls={} target={}@{}",
+                            rep.batch_number,
+                            rep.landed.len(),
+                            rep.quarantined.len(),
+                            rep.verify_calls,
+                            rep.target_branch,
+                            &rep.target_sha[..8.min(rep.target_sha.len())]
+                        )
+                    });
+                    if rep.paused || rep.pending_approval || !settled {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Another drainer already holds DrainLock or transient failure; exit cleanly.
+                    break;
+                }
+            }
+        }
+        Ok(0)
+    } else if args.once {
         let rep = drain_once(repo, paths, &opts)?;
         emit(&rep, json, || {
             format!(
@@ -202,8 +273,8 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
     let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
     let _ = wt::auto_renew_if_active(repo, paths, &cfg);
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
-    let behind_target = repo.commits_behind(&target_sha);
     let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
+    let behind_target = repo.commits_behind(&state.target_sha);
     let stats = state.compute_stats();
     let queued = state.items.iter().filter(|i| matches!(i.state, ItemState::Queued)).count();
     let testing = state.items.iter().filter(|i| matches!(i.state, ItemState::Testing)).count();
@@ -358,7 +429,7 @@ fn cmd_failures(
         reports.retain(|r| !has_active_claim(repo, &cfg, remote.as_deref(), &r.item_id, now));
     }
     if let Some(target_id) = id {
-        reports.retain(|r| r.item_id == target_id);
+        reports.retain(|r| wt::matches_card_or_lease(&r.item_id, r.lease_id.as_deref(), target_id));
     } else if latest {
         reports.truncate(1);
     }
