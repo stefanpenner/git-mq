@@ -10,7 +10,10 @@ When ten, fifty, or a hundred agents work in parallel, integration becomes the b
 Either agents burn tokens rebasing, polling builds, and fighting to push.
 Or they skip testing combined changes, and branches that pass alone break `main` together.
 
-`git-mq` is a local merge queue inside Git.
+GitHub Actions and GitHub Merge Queue run after the fact, on cold remote runners behind PRs and cloud queues.
+When agents land dozens of commits an hour, waiting on PRs and cold CI stalls the fleet and burns tokens polling remote logs.
+
+`git-mq` moves the merge queue left, into Git itself.
 An agent finishes a branch, runs `git mq submit`, and moves on.
 One runner applies queued branches onto a single warm worktree, runs your checks once for the batch, and pushes atomically to `main`.
 If a batch fails, it bisects the batch, lands the passing branches, and quarantines the one commit that broke with a 2 KB JSON failure card.
