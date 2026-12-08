@@ -12,15 +12,8 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
-  <img alt="git-mq local workflow: parallel or stacked agent worktrees submit into a local Git refs queue, verified in speculative batches on one warm worktree; passing batches push verified origin/main and clean worktrees, failures auto-bisect into small error cards claimed by agents" src="docs/flow-light.svg" width="920">
+  <img alt="git-mq local workflow: parallel or stacked agent worktrees submit into a local Git refs queue, verified in speculative batches on one warm worktree; passing batches push verified origin/main and clean worktrees, failures auto-bisect into small error cards claimed by agents" src="docs/flow-light.svg" width="1060">
 </picture>
-
-| Cloud workflow | Local workflow (`git-mq`) |
-|---|---|
-| Open a PR, wait for cold CI (5–15 min) | `git mq submit` (local ref, ~50 ms conflict check) |
-| Stacked PRs | `git mq worktree new api --from auth` (lands in order) |
-| GitHub Merge Queue | `git mq drain` (batches 4–16+ branches on 1 warm worktree) |
-| Poll CI logs, clean up stale branches | small error cards (`git mq claim`), cleaned up on land |
 
 Measured on a 400-target Linux + Windows Rust/Bazel repo: cold CI took 5–15 min per PR; `git-mq` with Bazel RBE verified a 4-branch batch in 2–90 s (`< 2 s` on warm cache hits).
 
