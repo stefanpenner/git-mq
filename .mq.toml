@@ -1,0 +1,16 @@
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+adaptive_batch = true
+push_policy = "auto"
+
+[[gates]]
+name = "clippy"
+run = "cargo clippy --all-targets -- -D warnings && cargo clippy --no-default-features --all-targets -- -D warnings"
+
+[[gates]]
+name = "test"
+run = "cargo test && cargo test --no-default-features"
+needs = ["clippy"]
+paths = ["src/**", "tests/**", "Cargo.toml"]

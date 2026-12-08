@@ -1,0 +1,119 @@
+pub mod commands;
+pub mod mcp;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+/// Shift merge queues left: zero-token, git-native, formally verified merge queue.
+#[derive(Debug, Parser)]
+#[command(name = "git-mq", version, about)]
+pub struct Cli {
+    /// Emit compact JSON output (automatic when stdout is not a TTY).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create a starter .mq.toml configuration file.
+    Init {
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Pin a commit (default HEAD) and enqueue it for landing.
+    Submit(SubmitArgs),
+    /// Verify queued batches, bisect failures, and push passing commits atomically.
+    Drain(DrainArgs),
+    /// Show queue state, active batch, and explicit next_action guidance.
+    Status,
+    /// Show latency, failure-rate, conflict-rate, and throughput metrics.
+    Stats,
+    /// Print <=2 KB failure cards for quarantined items.
+    Failures {
+        #[arg(long)]
+        latest: bool,
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Re-enqueue a quarantined item.
+    Retry {
+        id: String,
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// Cancel a queued item and delete its queue ref.
+    Cancel {
+        id: String,
+        #[arg(long)]
+        local_only: bool,
+    },
+    /// Block passively until an item lands (exit 0) or is quarantined (exit 1).
+    Watch {
+        id: String,
+        #[arg(long, default_value_t = 250)]
+        poll_ms: u64,
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+    },
+    /// Pause queue draining without stopping submissions.
+    Pause,
+    /// Resume queue draining.
+    Resume,
+    /// Check repository, config, git, and worktree health.
+    Doctor,
+    /// Start a stdio JSON-RPC 2.0 MCP server for tool-calling agents.
+    Mcp,
+    /// Open the live interactive terminal dashboard.
+    #[cfg(feature = "tui")]
+    Ui,
+}
+
+#[derive(Debug, Args)]
+pub struct SubmitArgs {
+    #[arg(long)]
+    pub branch: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long, default_value = "normal")]
+    pub priority: String,
+    #[arg(long)]
+    pub after: Vec<String>,
+    #[arg(long)]
+    pub local_only: bool,
+    #[arg(long)]
+    pub allow_dirty: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DrainArgs {
+    #[arg(long)]
+    pub once: bool,
+    #[arg(long)]
+    pub push: bool,
+    #[arg(long)]
+    pub batch_size: Option<usize>,
+    #[arg(long)]
+    pub verify_cmd: Option<String>,
+    #[arg(long)]
+    pub worktree: Option<PathBuf>,
+    #[arg(long)]
+    pub local_only: bool,
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+pub fn use_json(explicit_json: bool) -> bool {
+    explicit_json || !std::io::stdout().is_terminal()
+}
+
+pub fn run(cli: Cli) -> Result<i32> {
+    let json = use_json(cli.json);
+    commands::dispatch(cli.command, json)
+}

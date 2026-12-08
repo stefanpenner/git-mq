@@ -1,0 +1,457 @@
+use anyhow::{bail, Result};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use crate::core::bisect::{run_bisect, BatchCheck};
+use crate::core::scheduler::{adaptive_batch_size, select_batch};
+use crate::core::state::{
+    ActiveBatch, BisectNode, GateProgress, ItemState, Priority, QuarantineReason, QueueItem,
+    QueueState,
+};
+use crate::engine::config::{load_trusted_config, MqConfig};
+use crate::engine::daemon::{load_state, now_unix, quarantine_item, record_landed, save_state};
+use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
+use crate::engine::lock::{DrainLock, MqPaths};
+use crate::engine::runner::run_gates;
+
+/// Options for `git mq drain`.
+#[derive(Debug, Clone, Default)]
+pub struct DrainOptions {
+    pub once: bool,
+    pub push: bool,
+    pub batch_size: Option<usize>,
+    pub verify_cmd: Option<String>,
+    pub worktree: Option<PathBuf>,
+    pub local_only: bool,
+    pub config_override: Option<PathBuf>,
+}
+
+/// Summary returned by one drain cycle.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DrainReport {
+    pub target_branch: String,
+    pub target_sha: String,
+    pub batch_number: u64,
+    pub landed: Vec<String>,
+    pub quarantined: Vec<String>,
+    pub verify_calls: usize,
+    pub paused: bool,
+    pub pending_approval: bool,
+    pub next_action: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchFailDetail {
+    pub reason: QuarantineReason,
+    pub gate: String,
+    pub exit_code: Option<i32>,
+    pub summary: String,
+    pub tail: String,
+    pub log_path: String,
+    pub base_sha: String,
+}
+
+/// Resolve whether remote sync should be used.
+pub fn effective_remote(repo: &GitRepo, cfg: &MqConfig, local_only: bool) -> Option<String> {
+    if local_only {
+        return None;
+    }
+    if repo.has_remote(&cfg.queue.remote) {
+        Some(cfg.queue.remote.clone())
+    } else {
+        None
+    }
+}
+
+/// Run a single locked drain pass: reconcile refs, schedule batch, bisect & land atomically.
+pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Result<DrainReport> {
+    paths.ensure_dirs()?;
+
+    let Some(_lock) = DrainLock::try_acquire(paths)? else {
+        bail!("another git-mq drain process holds the lock");
+    };
+
+    let (boot_cfg, _) =
+        load_trusted_config(repo, None, opts.config_override.as_deref(), opts.verify_cmd.as_deref())?;
+    let remote = effective_remote(repo, &boot_cfg, opts.local_only);
+    let target_branch =
+        repo.detect_target_branch(remote.as_deref(), &boot_cfg.queue.target_branch)?;
+
+    let mut total_landed: Vec<String> = Vec::new();
+    let mut total_quarantined: Vec<String> = Vec::new();
+    let mut total_calls: usize = 0;
+    let mut pending_approval = false;
+
+    for _attempt in 0..4 {
+        let mut base_sha = match remote.as_deref() {
+            Some(rem) => repo.fetch_queue_and_target(
+                rem,
+                &target_branch,
+                &boot_cfg.queue.normalized_ref_prefix(),
+            )?,
+            None => repo.rev_parse(&format!("refs/heads/{target_branch}"))?,
+        };
+
+        // TRUST INVARIANT: always load `.mq.toml` from the trusted target branch commit `base_sha`.
+        let (cfg, _) = load_trusted_config(
+            repo,
+            Some(&base_sha),
+            opts.config_override.as_deref(),
+            opts.verify_cmd.as_deref(),
+        )?;
+
+        let mut state = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
+        state.paused = paths.is_paused();
+        state.target_branch = target_branch.clone();
+        state.target_sha = base_sha.clone();
+        state.updated_at = now_unix();
+
+        reconcile_queue_refs(repo, &cfg, &mut state)?;
+
+        if state.paused {
+            save_state(paths, &state)?;
+            return Ok(DrainReport {
+                target_branch,
+                target_sha: base_sha,
+                batch_number: state.batch_counter,
+                landed: total_landed,
+                quarantined: total_quarantined,
+                verify_calls: total_calls,
+                paused: true,
+                pending_approval: false,
+                next_action: state.next_action(),
+            });
+        }
+
+        let configured_batch = opts.batch_size.unwrap_or(cfg.queue.batch_size).max(1);
+        let eff_batch = adaptive_batch_size(
+            configured_batch,
+            cfg.queue.adaptive_batch,
+            state.consecutive_failures,
+        );
+        state.effective_batch_size = eff_batch;
+
+        let plan = select_batch(&state.items, eff_batch);
+        quarantine_dep_issues(repo, paths, &cfg, remote.as_deref(), &mut state, &base_sha, &plan.dep_failed, QuarantineReason::DepFailed, "dependency item was quarantined", &mut total_quarantined)?;
+        quarantine_dep_issues(repo, paths, &cfg, remote.as_deref(), &mut state, &base_sha, &plan.dep_cycles, QuarantineReason::DepCycle, "dependency cycle detected in --after graph", &mut total_quarantined)?;
+
+        if plan.batch.is_empty() {
+            state.active_batch = None;
+            save_state(paths, &state)?;
+            break;
+        }
+
+        state.batch_counter += 1;
+        let batch_number = state.batch_counter;
+        let batch_items: Vec<QueueItem> = plan
+            .batch
+            .iter()
+            .filter_map(|id| state.items.iter().find(|i| &i.id == id).cloned())
+            .collect();
+
+        for id in &plan.batch {
+            if let Some(it) = state.items.iter_mut().find(|i| &i.id == id) {
+                it.state = ItemState::Testing;
+            }
+        }
+        state.active_batch = Some(ActiveBatch {
+            batch_number,
+            items: plan.batch.clone(),
+            base_sha: base_sha.clone(),
+            started_at: now_unix(),
+            gates: cfg
+                .gates
+                .iter()
+                .map(|g| GateProgress {
+                    name: g.name.clone(),
+                    status: "pending".into(),
+                    elapsed_secs: 0,
+                })
+                .collect(),
+            current_gate: None,
+            bisect_tree: Some(BisectNode {
+                items: plan.batch.clone(),
+                outcome: "testing".into(),
+                children: Vec::new(),
+            }),
+        });
+        save_state(paths, &state)?;
+
+        let wt_path = resolve_worktree_path(opts, &cfg, paths);
+        let mut stale_lease_hit = false;
+        let allow_push = cfg.queue.push_policy != "approve" || opts.push;
+        let mut quarantined_in_bisect: HashSet<String> = HashSet::new();
+
+        let outcome = run_bisect(
+            &batch_items,
+            cfg.queue.bisect_mode(),
+            &|it| it.id.clone(),
+            &mut |sub: &[QueueItem]| {
+                if let Some(fail) = check_dep_respect(sub, &state, &mut quarantined_in_bisect, &base_sha) {
+                    return BatchCheck::Failed(fail);
+                }
+
+                let (trusted_cfg, _) = match load_trusted_config(
+                    repo,
+                    Some(&base_sha),
+                    opts.config_override.as_deref(),
+                    opts.verify_cmd.as_deref(),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return fail_simple(QuarantineReason::Unknown, "config", e.to_string(), &base_sha),
+                };
+
+                if let Err(e) = repo.prepare_warm_worktree(&wt_path, &base_sha) {
+                    return fail_simple(QuarantineReason::Unknown, "worktree", e.to_string(), &base_sha);
+                }
+
+                let mut candidate_sha = base_sha.clone();
+                for item in sub {
+                    match repo.apply_item(&wt_path, &item.sha, &trusted_cfg.queue.strategy) {
+                        Ok(ApplyResult::Applied { head_sha, .. }) => candidate_sha = head_sha,
+                        Ok(ApplyResult::Conflict { files, stderr }) => {
+                            if sub.len() == 1 {
+                                quarantined_in_bisect.insert(item.id.clone());
+                            }
+                            let summary = if files.is_empty() {
+                                "conflict during apply".into()
+                            } else {
+                                format!("rebase conflict in {}", files.join(", "))
+                            };
+                            return BatchCheck::Failed(BatchFailDetail {
+                                reason: QuarantineReason::RebaseConflict,
+                                gate: "rebase".into(),
+                                exit_code: None,
+                                summary,
+                                tail: stderr,
+                                log_path: String::new(),
+                                base_sha: base_sha.clone(),
+                            });
+                        }
+                        Err(e) => {
+                            return fail_simple(QuarantineReason::RebaseConflict, "rebase", e.to_string(), &base_sha);
+                        }
+                    }
+                }
+
+                let changed = repo.changed_paths(&wt_path, &base_sha, &candidate_sha).unwrap_or_default();
+                let dag = match run_gates(&trusted_cfg.gates, &wt_path, &paths.logs_dir, &paths.current_log, batch_number, &changed) {
+                    Ok(d) => d,
+                    Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", e.to_string(), &base_sha),
+                };
+
+                if let Some(active) = state.active_batch.as_mut() {
+                    active.gates = dag
+                        .results
+                        .iter()
+                        .map(|r| GateProgress {
+                            name: r.name.clone(),
+                            status: if r.skipped { "skipped" } else if r.passed { "passed" } else { "failed" }.into(),
+                            elapsed_secs: r.elapsed_secs.round() as u64,
+                        })
+                        .collect();
+                    let _ = save_state(paths, &state);
+                }
+
+                if !dag.passed {
+                    if sub.len() == 1 {
+                        quarantined_in_bisect.insert(sub[0].id.clone());
+                    }
+                    let fg = dag.failed_gate.unwrap();
+                    return BatchCheck::Failed(BatchFailDetail {
+                        reason: if fg.timed_out { QuarantineReason::Timeout } else { QuarantineReason::GateFailed },
+                        gate: fg.name,
+                        exit_code: fg.exit_code,
+                        summary: fg.summary,
+                        tail: fg.tail,
+                        log_path: fg.log_path.display().to_string(),
+                        base_sha: base_sha.clone(),
+                    });
+                }
+
+                if !allow_push {
+                    pending_approval = true;
+                    return BatchCheck::Aborted;
+                }
+
+                let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
+                match repo.atomic_push_and_cleanup(remote.as_deref(), &target_branch, &base_sha, &candidate_sha, &del_refs) {
+                    Ok(PushOutcome::Pushed) => {
+                        record_landed(repo, paths, &trusted_cfg, &target_branch, batch_number, sub, &candidate_sha, dag.total_secs, &mut state);
+                        base_sha = candidate_sha;
+                        BatchCheck::PassedAndLanded
+                    }
+                    Ok(PushOutcome::StaleLease(_)) => {
+                        stale_lease_hit = true;
+                        BatchCheck::Aborted
+                    }
+                    Err(e) => fail_simple(QuarantineReason::Unknown, "push", e.to_string(), &base_sha),
+                }
+            },
+        );
+
+        total_calls += outcome.verify_calls;
+        total_landed.extend(outcome.landed.iter().map(|i| i.id.clone()));
+        for (it, detail) in &outcome.quarantined {
+            quarantine_item(repo, paths, &cfg, remote.as_deref(), &mut state, &it.id, detail)?;
+            total_quarantined.push(it.id.clone());
+        }
+        for it in &outcome.remaining {
+            if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
+                if matches!(rec.state, ItemState::Testing) {
+                    rec.state = ItemState::Queued;
+                }
+            }
+        }
+
+        if !outcome.quarantined.is_empty() {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        } else if !outcome.landed.is_empty() {
+            state.consecutive_failures = 0;
+        }
+
+        state.last_bisect_tree = Some(outcome.tree);
+        state.active_batch = None;
+        state.updated_at = now_unix();
+        save_state(paths, &state)?;
+
+        if stale_lease_hit {
+            continue;
+        }
+        break;
+    }
+
+    let final_state = load_state(paths, repo, &target_branch, "", boot_cfg.queue.batch_size);
+    Ok(DrainReport {
+        target_branch,
+        target_sha: final_state.target_sha.clone(),
+        batch_number: final_state.batch_counter,
+        landed: total_landed,
+        quarantined: total_quarantined,
+        verify_calls: total_calls,
+        paused: final_state.paused,
+        pending_approval,
+        next_action: final_state.next_action(),
+    })
+}
+
+fn resolve_worktree_path(opts: &DrainOptions, cfg: &MqConfig, paths: &MqPaths) -> PathBuf {
+    opts.worktree
+        .clone()
+        .or_else(|| {
+            if cfg.worktree.path.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&cfg.worktree.path))
+            }
+        })
+        .unwrap_or_else(|| paths.default_worktree.clone())
+}
+
+fn fail_simple(reason: QuarantineReason, gate: &str, summary: String, base_sha: &str) -> BatchCheck<BatchFailDetail> {
+    BatchCheck::Failed(BatchFailDetail {
+        reason,
+        gate: gate.into(),
+        exit_code: None,
+        summary,
+        tail: String::new(),
+        log_path: String::new(),
+        base_sha: base_sha.to_string(),
+    })
+}
+
+fn check_dep_respect(
+    sub: &[QueueItem],
+    state: &QueueState,
+    quarantined_in_bisect: &mut HashSet<String>,
+    base_sha: &str,
+) -> Option<BatchFailDetail> {
+    let mut seen_in_sub: HashSet<&str> = HashSet::new();
+    for item in sub {
+        for dep in &item.after {
+            let dep_landed = state.items.iter().any(|x| x.id == *dep && matches!(x.state, ItemState::Landed));
+            if quarantined_in_bisect.contains(dep) || (!dep_landed && !seen_in_sub.contains(dep.as_str())) {
+                if sub.len() == 1 {
+                    quarantined_in_bisect.insert(item.id.clone());
+                }
+                return Some(BatchFailDetail {
+                    reason: QuarantineReason::DepFailed,
+                    gate: "scheduler".into(),
+                    exit_code: None,
+                    summary: format!("upstream dependency '{dep}' failed"),
+                    tail: String::new(),
+                    log_path: String::new(),
+                    base_sha: base_sha.to_string(),
+                });
+            }
+        }
+        seen_in_sub.insert(item.id.as_str());
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quarantine_dep_issues(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    remote: Option<&str>,
+    state: &mut QueueState,
+    base_sha: &str,
+    ids: &[String],
+    reason: QuarantineReason,
+    summary: &str,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    for id in ids {
+        quarantine_item(
+            repo,
+            paths,
+            cfg,
+            remote,
+            state,
+            id,
+            &BatchFailDetail {
+                reason,
+                gate: "scheduler".into(),
+                exit_code: None,
+                summary: summary.into(),
+                tail: String::new(),
+                log_path: String::new(),
+                base_sha: base_sha.to_string(),
+            },
+        )?;
+        out.push(id.clone());
+    }
+    Ok(())
+}
+
+fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) -> Result<()> {
+    let prefix = cfg.queue.normalized_ref_prefix();
+    let refs = repo.list_refs(&prefix)?;
+    let known: HashSet<String> = state.items.iter().map(|i| i.id.clone()).collect();
+    let ts = now_unix();
+
+    for (ref_name, sha) in refs {
+        let id = ref_name.strip_prefix(&prefix).unwrap_or(&ref_name).to_string();
+        if !known.contains(&id) {
+            state.items.push(QueueItem {
+                id: id.clone(),
+                slug: id.clone(),
+                sha,
+                branch: id,
+                ref_name,
+                priority: Priority::Normal,
+                after: Vec::new(),
+                submitted_at: ts,
+                state: ItemState::Queued,
+                landed_sha: None,
+                finished_at: None,
+                verify_secs: None,
+                failure_summary: None,
+                repro_cmd: None,
+            });
+        }
+    }
+    Ok(())
+}

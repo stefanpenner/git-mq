@@ -1,0 +1,258 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+use crate::core::bisect::BisectMode;
+use crate::engine::git::GitRepo;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MqConfig {
+    #[serde(default)]
+    pub queue: QueueConfig,
+    #[serde(default)]
+    pub gates: Vec<GateConfig>,
+    #[serde(default)]
+    pub worktree: WorktreeConfig,
+    #[serde(default)]
+    pub hooks: HooksConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueueConfig {
+    pub remote: String,
+    pub target_branch: String,
+    pub ref_prefix: String,
+    pub failed_prefix: String,
+    pub batch_size: usize,
+    pub adaptive_batch: bool,
+    pub strategy: String,
+    pub bisect: String,
+    pub push_policy: String,
+    pub poll_secs: u64,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            remote: "origin".into(),
+            target_branch: "auto".into(),
+            ref_prefix: "refs/mq/queue/".into(),
+            failed_prefix: "refs/mq/failed/".into(),
+            batch_size: 4,
+            adaptive_batch: true,
+            strategy: "cherry-pick".into(),
+            bisect: "binary".into(),
+            push_policy: "auto".into(),
+            poll_secs: 10,
+        }
+    }
+}
+
+impl QueueConfig {
+    pub fn bisect_mode(&self) -> BisectMode {
+        BisectMode::parse_str(&self.bisect)
+    }
+
+    pub fn normalized_ref_prefix(&self) -> String {
+        if self.ref_prefix.ends_with('/') {
+            self.ref_prefix.clone()
+        } else {
+            format!("{}/", self.ref_prefix)
+        }
+    }
+
+    pub fn normalized_failed_prefix(&self) -> String {
+        if self.failed_prefix.ends_with('/') {
+            self.failed_prefix.clone()
+        } else {
+            format!("{}/", self.failed_prefix)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateConfig {
+    pub name: String,
+    pub run: String,
+    #[serde(default)]
+    pub needs: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default = "default_workers")]
+    pub workers: usize,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub summary_env: Option<String>,
+    #[serde(default)]
+    pub retry_exit_codes: Vec<i32>,
+    #[serde(default)]
+    pub max_retries: u32,
+}
+
+fn default_workers() -> usize {
+    1
+}
+
+fn default_timeout_secs() -> u64 {
+    1800
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeConfig {
+    pub mode: String,
+    pub path: String,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            mode: "persistent".into(),
+            path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub pre_submit: String,
+    pub post_land: String,
+    pub on_fail: String,
+}
+
+/// Source from which the active configuration was loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    TrustedTargetCommit(String),
+    OperatorFile(String),
+    RepoWorkingTree,
+    Defaults,
+}
+
+/// Load `.mq.toml` from the TRUSTED target branch commit (`base_sha`), NEVER from a candidate.
+/// Falls back to an operator-specified override path or defaults if the target commit has no `.mq.toml`.
+pub fn load_trusted_config(
+    repo: &GitRepo,
+    base_sha: Option<&str>,
+    operator_override: Option<&Path>,
+    verify_cmd_override: Option<&str>,
+) -> Result<(MqConfig, ConfigSource)> {
+    let (mut cfg, src) = if let Some(path) = operator_override {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read operator config {}", path.display()))?;
+        let parsed: MqConfig = toml::from_str(&raw)
+            .with_context(|| format!("invalid TOML in {}", path.display()))?;
+        (parsed, ConfigSource::OperatorFile(path.display().to_string()))
+    } else if let Some(sha) = base_sha {
+        if let Some(raw) = repo.show_file(sha, ".mq.toml")? {
+            let parsed: MqConfig = toml::from_str(&raw)
+                .with_context(|| format!("invalid .mq.toml in trusted target commit {sha}"))?;
+            (parsed, ConfigSource::TrustedTargetCommit(sha.to_string()))
+        } else {
+            // Target branch commit has no .mq.toml; fall back to defaults (never untrusted candidate).
+            (MqConfig::default(), ConfigSource::Defaults)
+        }
+    } else {
+        let local_path = repo.root().join(".mq.toml");
+        if local_path.exists() {
+            let raw = std::fs::read_to_string(&local_path)
+                .with_context(|| format!("failed to read {}", local_path.display()))?;
+            let parsed: MqConfig = toml::from_str(&raw)
+                .with_context(|| format!("invalid TOML in {}", local_path.display()))?;
+            (parsed, ConfigSource::RepoWorkingTree)
+        } else {
+            (MqConfig::default(), ConfigSource::Defaults)
+        }
+    };
+
+    if let Some(cmd) = verify_cmd_override {
+        cfg.gates = vec![GateConfig {
+            name: "verify".into(),
+            run: cmd.to_string(),
+            needs: Vec::new(),
+            paths: Vec::new(),
+            workers: 1,
+            timeout_secs: default_timeout_secs(),
+            summary_env: None,
+            retry_exit_codes: Vec::new(),
+            max_retries: 0,
+        }];
+    }
+
+    Ok((cfg, src))
+}
+
+/// Render a clean starter `.mq.toml` for `git mq init`.
+pub fn render_default_config(verify_cmd: Option<&str>) -> String {
+    let cmd = verify_cmd.unwrap_or("cargo test");
+    format!(
+        r#"[queue]
+remote = "origin"
+target_branch = "auto"
+ref_prefix = "refs/mq/queue/"
+failed_prefix = "refs/mq/failed/"
+batch_size = 4
+adaptive_batch = true
+strategy = "cherry-pick"
+bisect = "binary"
+push_policy = "auto"
+poll_secs = 10
+
+[[gates]]
+name = "verify"
+run = "{cmd}"
+timeout_secs = 1800
+retry_exit_codes = [75]
+max_retries = 2
+
+[worktree]
+mode = "persistent"
+path = ""
+
+[hooks]
+pre_submit = ""
+post_land = ""
+on_fail = ""
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_dag_config() {
+        let raw = r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+push_policy = "approve"
+
+[[gates]]
+name = "fast"
+run = "echo fast"
+
+[[gates]]
+name = "slow"
+run = "echo slow"
+needs = ["fast"]
+paths = ["src/**"]
+workers = 2
+retry_exit_codes = [34, 75]
+max_retries = 3
+"#;
+        let cfg: MqConfig = toml::from_str(raw).expect("valid toml");
+        assert_eq!(cfg.queue.batch_size, 4);
+        assert_eq!(cfg.queue.push_policy, "approve");
+        assert_eq!(cfg.gates.len(), 2);
+        assert_eq!(cfg.gates[1].needs, vec!["fast"]);
+        assert_eq!(cfg.gates[1].paths, vec!["src/**"]);
+        assert_eq!(cfg.gates[1].retry_exit_codes, vec![34, 75]);
+        assert_eq!(cfg.gates[1].max_retries, 3);
+    }
+}

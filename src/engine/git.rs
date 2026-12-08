@@ -1,0 +1,489 @@
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Result of applying a single queued item onto the candidate HEAD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyResult {
+    Applied { head_sha: String, skipped_already_landed: bool },
+    Conflict { files: Vec<String>, stderr: String },
+}
+
+/// Outcome of the atomic CAS target push + queue-ref deletion transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushOutcome {
+    Pushed,
+    StaleLease(String),
+}
+
+/// Typed wrapper around the `git` binary scoped to a single repository.
+#[derive(Debug, Clone)]
+pub struct GitRepo {
+    root: PathBuf,
+    common_dir: PathBuf,
+}
+
+impl GitRepo {
+    pub fn discover(start_dir: &Path) -> Result<Self> {
+        let top = run_git(start_dir, &["rev-parse", "--show-toplevel"])
+            .context("not inside a git repository")?;
+        let common = run_git(start_dir, &["rev-parse", "--git-common-dir"])?;
+        let root = PathBuf::from(top.trim());
+        let common_path = PathBuf::from(common.trim());
+        let common_dir = if common_path.is_absolute() {
+            common_path
+        } else {
+            start_dir.join(common_path)
+        };
+        let common_dir = std::fs::canonicalize(&common_dir).unwrap_or(common_dir);
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        Ok(Self { root, common_dir })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
+    pub fn repo_name(&self) -> String {
+        self.root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string()
+    }
+
+    pub fn has_remote(&self, remote: &str) -> bool {
+        Command::new("git")
+            .current_dir(&self.root)
+            .args(["remote", "get-url", remote])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    pub fn current_branch(&self) -> Result<String> {
+        let out = run_git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        Ok(out.trim().to_string())
+    }
+
+    pub fn is_worktree_clean(&self) -> Result<bool> {
+        let out = run_git(&self.root, &["status", "--porcelain"])?;
+        Ok(out.trim().is_empty())
+    }
+
+    pub fn rev_parse(&self, spec: &str) -> Result<String> {
+        let out = run_git(&self.root, &["rev-parse", "--verify", spec])?;
+        Ok(out.trim().to_string())
+    }
+
+    pub fn rev_parse_opt(&self, spec: &str) -> Option<String> {
+        self.rev_parse(spec).ok()
+    }
+
+    /// Read a file directly from a specific git commit (`<rev>:<path>`) without touching the worktree.
+    pub fn show_file(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        let spec = format!("{rev}:{path}");
+        let output = Command::new("git")
+            .current_dir(&self.root)
+            .args(["show", &spec])
+            .output()
+            .context("failed to execute git show")?;
+        if output.status.success() {
+            Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Detect the target branch (`main` / `master` / remote HEAD / current branch).
+    pub fn detect_target_branch(&self, remote: Option<&str>, configured: &str) -> Result<String> {
+        if configured != "auto" && !configured.trim().is_empty() {
+            return Ok(configured.trim().to_string());
+        }
+        if let Some(rem) = remote {
+            let sym = format!("refs/remotes/{rem}/HEAD");
+            if let Ok(out) = run_git(&self.root, &["symbolic-ref", "--short", &sym]) {
+                let s = out.trim();
+                let prefix = format!("{rem}/");
+                if let Some(branch) = s.strip_prefix(&prefix) {
+                    return Ok(branch.to_string());
+                }
+            }
+            for cand in ["main", "master"] {
+                if self.rev_parse_opt(&format!("refs/remotes/{rem}/{cand}")).is_some() {
+                    return Ok(cand.to_string());
+                }
+            }
+        }
+        for cand in ["main", "master"] {
+            if self.rev_parse_opt(&format!("refs/heads/{cand}")).is_some() {
+                return Ok(cand.to_string());
+            }
+        }
+        self.current_branch()
+    }
+
+    /// Fetch the target branch and all `refs/mq/*` refs from `remote`.
+    pub fn fetch_queue_and_target(
+        &self,
+        remote: &str,
+        target_branch: &str,
+        ref_prefix: &str,
+    ) -> Result<String> {
+        let target_spec = format!("+refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}");
+        let mq_spec = format!("+{ref_prefix}*:{ref_prefix}*");
+        let _ = run_git(&self.root, &["fetch", "--prune", remote, &target_spec]);
+        // Fetch mq queue refs (may not exist yet on fresh remote; tolerate empty match).
+        let _ = Command::new("git")
+            .current_dir(&self.root)
+            .args(["fetch", "--prune", remote, &mq_spec])
+            .output();
+        self.rev_parse(&format!("refs/remotes/{remote}/{target_branch}"))
+            .or_else(|_| self.rev_parse(&format!("refs/heads/{target_branch}")))
+    }
+
+    /// Resolve the current tip SHA of the target branch (remote if active, else local).
+    pub fn resolve_target_sha(&self, remote: Option<&str>, target_branch: &str) -> Result<String> {
+        if let Some(rem) = remote {
+            self.fetch_queue_and_target(rem, target_branch, "refs/mq/queue/")
+        } else {
+            self.rev_parse(&format!("refs/heads/{target_branch}"))
+        }
+    }
+
+    /// Create or update a local ref (`refs/mq/queue/<id>`) and optionally push it to `remote`.
+    pub fn publish_queue_ref(
+        &self,
+        remote: Option<&str>,
+        ref_name: &str,
+        sha: &str,
+    ) -> Result<()> {
+        run_git(&self.root, &["update-ref", ref_name, sha])?;
+        if let Some(rem) = remote {
+            let spec = format!("{sha}:{ref_name}");
+            run_git(&self.root, &["push", rem, &spec])
+                .with_context(|| format!("failed to push queue ref {ref_name} to {rem}"))?;
+        }
+        Ok(())
+    }
+
+    /// List all refs matching `prefix` as `(full_ref_name, sha)`.
+    pub fn list_refs(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let out = run_git(
+            &self.root,
+            &["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+        )?;
+        let mut refs = Vec::new();
+        for line in out.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(name), Some(sha)) = (parts.next(), parts.next()) {
+                refs.push((name.to_string(), sha.to_string()));
+            }
+        }
+        Ok(refs)
+    }
+
+    /// Move a queue ref to `refs/mq/failed/<id>` and remove the active queue ref.
+    pub fn move_to_failed_ref(
+        &self,
+        remote: Option<&str>,
+        queue_ref: &str,
+        failed_ref: &str,
+        sha: &str,
+    ) -> Result<()> {
+        let _ = run_git(&self.root, &["update-ref", failed_ref, sha]);
+        let _ = run_git(&self.root, &["update-ref", "-d", queue_ref]);
+        if let Some(rem) = remote {
+            let add = format!("{sha}:{failed_ref}");
+            let del = format!(":{queue_ref}");
+            let _ = Command::new("git")
+                .current_dir(&self.root)
+                .args(["push", rem, &add, &del])
+                .output();
+        }
+        Ok(())
+    }
+
+    /// Delete a queue or failed ref locally and on `remote`.
+    pub fn delete_ref(&self, remote: Option<&str>, ref_name: &str) -> Result<()> {
+        let _ = run_git(&self.root, &["update-ref", "-d", ref_name]);
+        if let Some(rem) = remote {
+            let del = format!(":{ref_name}");
+            let _ = Command::new("git")
+                .current_dir(&self.root)
+                .args(["push", rem, &del])
+                .output();
+        }
+        Ok(())
+    }
+
+    /// Ensure the persistent warm detached worktree exists and is cleanly reset to `base_sha`.
+    pub fn prepare_warm_worktree(&self, wt_path: &Path, base_sha: &str) -> Result<()> {
+        if !wt_path.join(".git").exists() {
+            if let Some(parent) = wt_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if wt_path.exists() {
+                std::fs::remove_dir_all(wt_path)?;
+            }
+            let _ = Command::new("git")
+                .current_dir(&self.root)
+                .args(["worktree", "prune"])
+                .output();
+            let wt_str = wt_path.to_str().ok_or_else(|| anyhow!("non-utf8 worktree path"))?;
+            run_git(&self.root, &["worktree", "add", "--detach", "--force", wt_str, base_sha])?;
+        } else {
+            let _ = Command::new("git")
+                .current_dir(wt_path)
+                .args(["cherry-pick", "--abort"])
+                .output();
+            let _ = Command::new("git")
+                .current_dir(wt_path)
+                .args(["rebase", "--abort"])
+                .output();
+            run_git(wt_path, &["checkout", "--detach", "--force", base_sha])?;
+            run_git(wt_path, &["reset", "--hard", base_sha])?;
+            // Clean untracked files while preserving gitignored build caches (target/, node_modules/).
+            run_git(wt_path, &["clean", "-fd"])?;
+        }
+        Ok(())
+    }
+
+    /// Apply commits unique to `item_sha` (relative to `orig_base` or merge-base) onto the worktree HEAD.
+    /// Uses `git cherry` for patch-id idempotency so already-landed commits are never double-applied.
+    pub fn apply_item(
+        &self,
+        wt_path: &Path,
+        item_sha: &str,
+        strategy: &str,
+    ) -> Result<ApplyResult> {
+        let head_sha = run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
+
+        // Check `git cherry HEAD <item_sha>`: `+ <sha>` needs applying, `- <sha>` is already landed.
+        let cherry_out = run_git(wt_path, &["cherry", &head_sha, item_sha])?;
+        let mut to_apply: Vec<String> = Vec::new();
+        for line in cherry_out.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(sign), Some(sha)) = (parts.next(), parts.next()) {
+                if sign == "+" {
+                    to_apply.push(sha.to_string());
+                }
+            }
+        }
+
+        if to_apply.is_empty() {
+            return Ok(ApplyResult::Applied {
+                head_sha,
+                skipped_already_landed: true,
+            });
+        }
+
+        if strategy == "ff-only" {
+            let out = Command::new("git")
+                .current_dir(wt_path)
+                .args(["merge", "--ff-only", item_sha])
+                .output()?;
+            if out.status.success() {
+                let new_head = run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
+                return Ok(ApplyResult::Applied {
+                    head_sha: new_head,
+                    skipped_already_landed: false,
+                });
+            }
+            return Ok(ApplyResult::Conflict {
+                files: Vec::new(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+
+        let mut args: Vec<&str> = vec!["cherry-pick"];
+        if strategy == "squash" {
+            args.push("--no-commit");
+        }
+        for sha in &to_apply {
+            args.push(sha.as_str());
+        }
+
+        let out = Command::new("git")
+            .current_dir(wt_path)
+            .args(&args)
+            .output()
+            .context("failed to run git cherry-pick")?;
+
+        if !out.status.success() {
+            let files = conflicted_files(wt_path);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let _ = Command::new("git")
+                .current_dir(wt_path)
+                .args(["cherry-pick", "--abort"])
+                .output();
+            let _ = run_git(wt_path, &["reset", "--hard", &head_sha]);
+            return Ok(ApplyResult::Conflict { files, stderr });
+        }
+
+        if strategy == "squash" {
+            let subject = run_git(wt_path, &["log", "-1", "--format=%s", item_sha])?
+                .trim()
+                .to_string();
+            run_git(wt_path, &["commit", "-m", &subject])?;
+        }
+
+        let new_head = run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
+        Ok(ApplyResult::Applied {
+            head_sha: new_head,
+            skipped_already_landed: false,
+        })
+    }
+
+    /// List files changed between `base_sha` and `head_sha` inside `wt_path`.
+    pub fn changed_paths(&self, wt_path: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<String>> {
+        let range = format!("{base_sha}..{head_sha}");
+        let out = run_git(wt_path, &["diff", "--name-only", &range])?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    /// Single atomic CAS linearization point:
+    /// `git push --atomic --force-with-lease=refs/heads/<target>:<base_sha> <remote> <new_sha>:refs/heads/<target> :<ref1> ...`
+    pub fn atomic_push_and_cleanup(
+        &self,
+        remote: Option<&str>,
+        target_branch: &str,
+        expected_base_sha: &str,
+        candidate_sha: &str,
+        delete_queue_refs: &[String],
+    ) -> Result<PushOutcome> {
+        let target_ref = format!("refs/heads/{target_branch}");
+
+        if let Some(rem) = remote {
+            let lease = format!("--force-with-lease={target_ref}:{expected_base_sha}");
+            let target_push = format!("{candidate_sha}:{target_ref}");
+            let mut args = vec!["push", "--atomic", &lease, rem, &target_push];
+            let del_specs: Vec<String> = delete_queue_refs
+                .iter()
+                .map(|r| format!(":{r}"))
+                .collect();
+            for d in &del_specs {
+                args.push(d.as_str());
+            }
+
+            let out = Command::new("git")
+                .current_dir(&self.root)
+                .args(&args)
+                .output()
+                .context("failed to run git push --atomic")?;
+
+            if out.status.success() {
+                // Mirror ref cleanup locally as well.
+                for r in delete_queue_refs {
+                    let _ = run_git(&self.root, &["update-ref", "-d", r]);
+                }
+                let _ = run_git(
+                    &self.root,
+                    &["update-ref", &format!("refs/remotes/{rem}/{target_branch}"), candidate_sha],
+                );
+                return Ok(PushOutcome::Pushed);
+            }
+
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            // Fallback for older remotes without --atomic support.
+            if stderr.contains("does not support atomic") {
+                let fb = Command::new("git")
+                    .current_dir(&self.root)
+                    .args(["push", &lease, rem, &target_push])
+                    .output()?;
+                if !fb.status.success() {
+                    let fb_err = String::from_utf8_lossy(&fb.stderr).into_owned();
+                    if is_lease_or_race_error(&fb_err) {
+                        return Ok(PushOutcome::StaleLease(fb_err));
+                    }
+                    bail!("git push failed: {fb_err}");
+                }
+                for r in delete_queue_refs {
+                    let _ = self.delete_ref(Some(rem), r);
+                }
+                return Ok(PushOutcome::Pushed);
+            }
+
+            if is_lease_or_race_error(&stderr) {
+                return Ok(PushOutcome::StaleLease(stderr));
+            }
+            bail!("git push --atomic failed: {stderr}");
+        }
+
+        // Local-only mode: single atomic `git update-ref --stdin` transaction with CAS check!
+        let mut child = Command::new("git")
+            .current_dir(&self.root)
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn git update-ref --stdin")?;
+
+        {
+            let stdin = child.stdin.as_mut().ok_or_else(|| anyhow!("missing stdin"))?;
+            writeln!(stdin, "start")?;
+            writeln!(stdin, "update {target_ref} {candidate_sha} {expected_base_sha}")?;
+            for r in delete_queue_refs {
+                writeln!(stdin, "delete {r}")?;
+            }
+            writeln!(stdin, "commit")?;
+        }
+        let out = child.wait_with_output()?;
+        if out.status.success() {
+            Ok(PushOutcome::Pushed)
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if stderr.contains("is at") || stderr.contains("but expected") || stderr.contains("cannot lock") {
+                Ok(PushOutcome::StaleLease(stderr))
+            } else {
+                bail!("local atomic update-ref failed: {stderr}");
+            }
+        }
+    }
+
+    /// Return a compact commit diff preview for `sha` (used by TUI `[Enter]`).
+    pub fn show_diff_summary(&self, sha: &str) -> Result<String> {
+        run_git(&self.root, &["show", "--stat", "--patch", "-n", "1", sha])
+    }
+}
+
+fn conflicted_files(wt_path: &Path) -> Vec<String> {
+    run_git(wt_path, &["diff", "--name-only", "--diff-filter=U"])
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(ToOwned::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn is_lease_or_race_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("stale info")
+        || lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("rejected")
+        || lower.contains("cannot lock ref")
+}
+
+pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to spawn git {}", args.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}

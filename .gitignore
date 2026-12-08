@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.swp
+.DS_Store
+/formal/tla/states/
+/formal/tla/*.out

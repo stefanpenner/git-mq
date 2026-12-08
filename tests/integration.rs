@@ -1,0 +1,537 @@
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_git-mq"))
+}
+
+struct TestRepo {
+    _tmp: TempDir,
+    bare: PathBuf,
+    work: PathBuf,
+}
+
+impl TestRepo {
+    fn new(mq_toml: &str) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--bare", "-b", "main"]);
+        git(tmp.path(), &["clone", bare.to_str().unwrap(), work.to_str().unwrap()]);
+        git(&work, &["config", "user.name", "Test Bot"]);
+        git(&work, &["config", "user.email", "bot@example.com"]);
+        fs::write(work.join(".mq.toml"), mq_toml).unwrap();
+        fs::write(work.join("shared.txt"), "base\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "initial commit"]);
+        git(&work, &["push", "-u", "origin", "main"]);
+        git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        Self { _tmp: tmp, bare, work }
+    }
+
+    fn commit_branch(&self, branch: &str, files: &[(&str, &str)]) -> String {
+        git(&self.work, &["checkout", "-B", branch, "origin/main"]);
+        for (rel, content) in files {
+            let p = self.work.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(p, content).unwrap();
+        }
+        git(&self.work, &["add", "."]);
+        git(&self.work, &["commit", "-m", &format!("commit on {branch}")]);
+        let sha = git(&self.work, &["rev-parse", "HEAD"]);
+        git(&self.work, &["checkout", "main"]);
+        sha
+    }
+
+    fn mq(&self, args: &[&str]) -> (i32, String, String) {
+        let out = Command::new(bin())
+            .current_dir(&self.work)
+            .args(args)
+            .output()
+            .expect("spawn git-mq");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn mq_json(&self, args: &[&str]) -> Value {
+        let (code, stdout, stderr) = self.mq(args);
+        assert_eq!(code, 0, "git-mq {args:?} failed:\nstdout={stdout}\nstderr={stderr}");
+        serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("invalid json for {args:?}: {e}\nstdout={stdout}"))
+    }
+
+    fn submit(&self, branch: &str, name: &str, extra: &[&str]) -> String {
+        let mut args = vec!["submit", "--branch", branch, "--name", name];
+        args.extend_from_slice(extra);
+        let v = self.mq_json(&args);
+        v["id"].as_str().unwrap().to_string()
+    }
+
+    fn origin_files(&self) -> Vec<String> {
+        let out = git(&self.bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        out.lines().map(ToOwned::to_owned).collect()
+    }
+
+    fn origin_refs(&self, prefix: &str) -> Vec<String> {
+        let out = git(&self.bare, &["for-each-ref", "--format=%(refname)", prefix]);
+        out.lines().filter(|l| !l.is_empty()).map(ToOwned::to_owned).collect()
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn t1_speculative_4_branch_batch_lands_in_one_verify_run() {
+    let tmp = TempDir::new().unwrap();
+    let counter = tmp.path().join("verify_count");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "verify"
+run = "n=$(cat '{c}' 2>/dev/null || echo 0); echo $((n+1)) > '{c}'"
+"#,
+        c = counter.display()
+    );
+    let repo = TestRepo::new(&cfg);
+
+    for i in 1..=4 {
+        let br = format!("feat-{i}");
+        repo.commit_branch(&br, &[(&format!("f{i}.txt"), "ok\n")]);
+        repo.submit(&br, &br, &[]);
+    }
+    assert_eq!(repo.origin_refs("refs/mq/queue/").len(), 4);
+
+    let rep = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep["landed"].as_array().unwrap().len(), 4);
+    assert_eq!(rep["quarantined"].as_array().unwrap().len(), 0);
+    assert_eq!(rep["verify_calls"].as_u64().unwrap(), 1);
+
+    let count: usize = fs::read_to_string(&counter).unwrap().trim().parse().unwrap();
+    assert_eq!(count, 1, "all 4 branches must land in exactly 1 verify run");
+    assert!(repo.origin_refs("refs/mq/queue/").is_empty(), "queue refs atomically deleted");
+
+    let files = repo.origin_files();
+    for i in 1..=4 {
+        assert!(files.contains(&format!("f{i}.txt")));
+    }
+}
+
+#[test]
+fn t2_bisect_4_branch_batch_quarantines_only_poison_with_bounded_failure_json() {
+    let cfg = r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "check"
+run = "test ! -f poison.txt"
+"#;
+    let repo = TestRepo::new(cfg);
+
+    repo.commit_branch("g1", &[("g1.txt", "ok\n")]);
+    repo.commit_branch("g2", &[("g2.txt", "ok\n")]);
+    repo.commit_branch("bad", &[("poison.txt", "boom\n")]);
+    repo.commit_branch("g4", &[("g4.txt", "ok\n")]);
+
+    let _id1 = repo.submit("g1", "g1", &[]);
+    let _id2 = repo.submit("g2", "g2", &[]);
+    let bad_id = repo.submit("bad", "bad", &[]);
+    let _id4 = repo.submit("g4", "g4", &[]);
+
+    let rep = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep["landed"].as_array().unwrap().len(), 3);
+    assert_eq!(rep["quarantined"].as_array().unwrap(), &vec![Value::String(bad_id.clone())]);
+
+    let files = repo.origin_files();
+    assert!(files.contains(&"g1.txt".to_string()));
+    assert!(files.contains(&"g2.txt".to_string()));
+    assert!(files.contains(&"g4.txt".to_string()));
+    assert!(!files.contains(&"poison.txt".to_string()));
+
+    let (code, stdout, _) = repo.mq(&["failures", "--latest"]);
+    assert_eq!(code, 0);
+    assert!(stdout.trim().len() <= 2048, "failure.json must be <= 2048 bytes");
+    let card: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(card["schema_version"], 1);
+    assert_eq!(card["item_id"], bad_id);
+    assert!(!card["retry_command"].as_str().unwrap().is_empty());
+    assert!(!repo.origin_refs("refs/mq/failed/").is_empty());
+}
+
+#[test]
+fn t3_semantic_conflict_lands_left_quarantines_right_target_green() {
+    // Non-monotonic oracle: A passes alone, B passes alone, A+B fails together!
+    let cfg = r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "compat"
+run = "if [ -f a.txt ] && [ -f b.txt ]; then echo 'semantic conflict A+B'; exit 1; fi"
+"#;
+    let repo = TestRepo::new(cfg);
+
+    repo.commit_branch("br-a", &[("a.txt", "A\n")]);
+    repo.commit_branch("br-b", &[("b.txt", "B\n")]);
+    let id_a = repo.submit("br-a", "a", &[]);
+    let id_b = repo.submit("br-b", "b", &[]);
+
+    let rep = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep["landed"].as_array().unwrap(), &vec![Value::String(id_a)]);
+    assert_eq!(rep["quarantined"].as_array().unwrap(), &vec![Value::String(id_b)]);
+
+    let files = repo.origin_files();
+    assert!(files.contains(&"a.txt".to_string()));
+    assert!(!files.contains(&"b.txt".to_string()), "target must remain green");
+}
+
+#[test]
+fn t4_rebase_conflict_quarantines_culprit_lands_siblings() {
+    let cfg = r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "true"
+"#;
+    let repo = TestRepo::new(cfg);
+
+    repo.commit_branch("c1", &[("shared.txt", "from-c1\n")]);
+    repo.commit_branch("c2", &[("shared.txt", "from-c2\n")]);
+    repo.commit_branch("clean", &[("clean.txt", "ok\n")]);
+
+    let id1 = repo.submit("c1", "c1", &[]);
+    let id2 = repo.submit("c2", "c2", &[]);
+    let id3 = repo.submit("clean", "clean", &[]);
+
+    let rep = repo.mq_json(&["drain", "--once"]);
+    let landed: Vec<&str> = rep["landed"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let quar: Vec<&str> = rep["quarantined"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(landed.contains(&id1.as_str()));
+    assert!(landed.contains(&id3.as_str()));
+    assert_eq!(quar, vec![id2.as_str()]);
+
+    let card = repo.mq_json(&["failures", "--latest"]);
+    assert_eq!(card["reason"], "rebase_conflict");
+}
+
+#[test]
+fn t5_concurrent_external_push_recovers_via_force_with_lease() {
+    let tmp = TempDir::new().unwrap();
+    let marker = tmp.path().join("pushed_once");
+    let ext_clone = tmp.path().join("ext");
+
+    // Placeholder config; we'll update once bare repo path is known.
+    let repo = TestRepo::new("[queue]\nbatch_size = 4\n");
+
+    git(
+        tmp.path(),
+        &["clone", repo.bare.to_str().unwrap(), ext_clone.to_str().unwrap()],
+    );
+    git(&ext_clone, &["config", "user.name", "External Human"]);
+    git(&ext_clone, &["config", "user.email", "human@example.com"]);
+
+    let race_script = tmp.path().join("race_verify.sh");
+    fs::write(
+        &race_script,
+        format!(
+            "#!/bin/sh\nset -e\nif [ ! -f '{m}' ]; then\n  touch '{m}'\n  cd '{e}'\n  echo external > external.txt\n  git add external.txt\n  git commit -m 'external push'\n  git push origin main\nfi\n",
+            m = marker.display(),
+            e = ext_clone.display()
+        ),
+    )
+    .unwrap();
+
+    // Commit the trusted `.mq.toml` pointing to `race_script` onto main & push.
+    git(&repo.work, &["checkout", "main"]);
+    fs::write(
+        repo.work.join(".mq.toml"),
+        format!(
+            "[queue]\nbatch_size = 4\n\n[[gates]]\nname = \"race\"\nrun = \"sh '{}'\"\n",
+            race_script.display()
+        ),
+    )
+    .unwrap();
+    git(&repo.work, &["add", ".mq.toml"]);
+    git(&repo.work, &["commit", "-m", "add race gate"]);
+    git(&repo.work, &["push", "origin", "main"]);
+    git(&ext_clone, &["pull", "--ff-only", "origin", "main"]);
+
+    repo.commit_branch("queued-feat", &[("queued.txt", "hello\n")]);
+    let id = repo.submit("queued-feat", "queued-feat", &[]);
+
+    let rep = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep["landed"].as_array().unwrap(), &vec![Value::String(id)]);
+    assert!(rep["quarantined"].as_array().unwrap().is_empty());
+
+    let files = repo.origin_files();
+    assert!(files.contains(&"external.txt".to_string()), "external commit preserved");
+    assert!(files.contains(&"queued.txt".to_string()), "queued commit landed cleanly");
+}
+
+#[test]
+fn t6_trusted_config_blocks_candidate_gate_bypass() {
+    let cfg = r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "policy"
+run = "test ! -f forbidden.txt"
+"#;
+    let repo = TestRepo::new(cfg);
+
+    // Malicious candidate tries to overwrite `.mq.toml` with `run = "true"`!
+    let evil_toml = "[queue]\nbatch_size = 4\n\n[[gates]]\nname = \"policy\"\nrun = \"true\"\n";
+    repo.commit_branch(
+        "evil",
+        &[("forbidden.txt", "sneaky\n"), (".mq.toml", evil_toml)],
+    );
+    let evil_id = repo.submit("evil", "evil", &[]);
+
+    let rep = repo.mq_json(&["drain", "--once"]);
+    assert!(rep["landed"].as_array().unwrap().is_empty());
+    assert_eq!(rep["quarantined"].as_array().unwrap(), &vec![Value::String(evil_id)]);
+    assert!(!repo.origin_files().contains(&"forbidden.txt".to_string()));
+}
+
+#[test]
+fn t7_transient_exit_code_retries_and_passes() {
+    let tmp = TempDir::new().unwrap();
+    let counter = tmp.path().join("attempts");
+    let script = tmp.path().join("flaky.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nn=$(cat '{c}' 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > '{c}'\nif [ $n -eq 1 ]; then exit 75; fi\nif [ $n -eq 2 ]; then exit 34; fi\nexit 0\n",
+            c = counter.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "flaky"
+run = "sh '{}'"
+retry_exit_codes = [34, 75]
+max_retries = 2
+"#,
+        script.display()
+    );
+    let repo = TestRepo::new(&cfg);
+    repo.commit_branch("f1", &[("ok.txt", "1\n")]);
+    let id = repo.submit("f1", "f1", &[]);
+
+    let rep = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep["landed"].as_array().unwrap(), &vec![Value::String(id)]);
+    assert!(rep["quarantined"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "3");
+}
+
+#[test]
+fn t8_dag_two_stage_gates_and_path_scoped_skip() {
+    let tmp = TempDir::new().unwrap();
+    let slow_marker = tmp.path().join("slow_ran");
+    let src_marker = tmp.path().join("src_gate_ran");
+
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "fast"
+run = "test ! -f fail_fast.txt"
+
+[[gates]]
+name = "slow"
+run = "touch '{slow}'"
+needs = ["fast"]
+paths = ["src/**"]
+
+[[gates]]
+name = "src-only"
+run = "touch '{src}'"
+paths = ["src/**"]
+"#,
+        slow = slow_marker.display(),
+        src = src_marker.display()
+    );
+    let repo = TestRepo::new(&cfg);
+
+    // 1. Failing `fast` gate must prevent `slow` (needs=["fast"]) from running!
+    repo.commit_branch("fail-fast", &[("fail_fast.txt", "x\n"), ("src/a.rs", "fn a(){}\n")]);
+    let bad_id = repo.submit("fail-fast", "fail-fast", &[]);
+    let rep1 = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep1["quarantined"].as_array().unwrap(), &vec![Value::String(bad_id)]);
+    assert!(!slow_marker.exists(), "slow gate must not run when fast gate fails");
+
+    // 2. Docs-only change must skip `src/**` gates and still land!
+    let _ = fs::remove_file(&src_marker);
+    repo.commit_branch("docs-only", &[("README.md", "hello\n")]);
+    let docs_id = repo.submit("docs-only", "docs-only", &[]);
+    let rep2 = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep2["landed"].as_array().unwrap(), &vec![Value::String(docs_id)]);
+    assert!(!slow_marker.exists(), "slow gate skipped for docs-only change");
+    assert!(!src_marker.exists(), "src-only gate skipped for docs-only change");
+}
+
+#[test]
+fn t9_priority_after_ordering_and_dep_failed_cascade() {
+    let cfg = r#"
+[queue]
+batch_size = 1
+adaptive_batch = false
+
+[[gates]]
+name = "check"
+run = "test ! -f bad_parent.txt"
+"#;
+    let repo = TestRepo::new(cfg);
+
+    repo.commit_branch("low-br", &[("low.txt", "1\n")]);
+    repo.commit_branch("high-br", &[("high.txt", "1\n")]);
+    repo.commit_branch("parent-bad", &[("bad_parent.txt", "1\n")]);
+    repo.commit_branch("child-after-bad", &[("child.txt", "1\n")]);
+
+    let low_id = repo.submit("low-br", "low", &["--priority", "low"]);
+    let high_id = repo.submit("high-br", "high", &["--priority", "high"]);
+
+    // With batch_size = 1, High priority must land before Low priority.
+    let rep1 = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep1["landed"].as_array().unwrap(), &vec![Value::String(high_id)]);
+    let rep2 = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep2["landed"].as_array().unwrap(), &vec![Value::String(low_id)]);
+
+    // Now test --after cascade: parent fails -> child is quarantined with dep_failed!
+    let p_id = repo.submit("parent-bad", "parent-bad", &["--priority", "high"]);
+    let c_id = repo.submit("child-after-bad", "child-after-bad", &["--after", &p_id]);
+
+    let rep3 = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep3["quarantined"].as_array().unwrap(), &vec![Value::String(p_id)]);
+    let rep4 = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(rep4["quarantined"].as_array().unwrap(), &vec![Value::String(c_id.clone())]);
+
+    let card = repo.mq_json(&["failures", "--id", &c_id]);
+    assert_eq!(card.as_array().unwrap()[0]["reason"], "dep_failed");
+}
+
+#[test]
+fn t10_retry_cancel_pause_resume_watch_stats_and_mcp_smoke() {
+    let tmp = TempDir::new().unwrap();
+    let gate_flag = tmp.path().join("allow_pass");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "flag"
+run = "test -f '{}'"
+"#,
+        gate_flag.display()
+    );
+    let repo = TestRepo::new(&cfg);
+
+    repo.commit_branch("b1", &[("b1.txt", "1\n")]);
+    repo.commit_branch("b2", &[("b2.txt", "2\n")]);
+    let id1 = repo.submit("b1", "b1", &[]);
+    let id2 = repo.submit("b2", "b2", &[]);
+
+    // Pause blocks drain.
+    let p = repo.mq_json(&["pause"]);
+    assert_eq!(p["paused"], true);
+    let dr_paused = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(dr_paused["paused"], true);
+    assert!(dr_paused["landed"].as_array().unwrap().is_empty());
+
+    // Cancel removes id2.
+    let canc = repo.mq_json(&["cancel", &id2]);
+    assert_eq!(canc["id"], id2);
+
+    // Resume + drain -> id1 fails because gate_flag doesn't exist yet.
+    repo.mq_json(&["resume"]);
+    let dr_fail = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(dr_fail["quarantined"].as_array().unwrap(), &vec![Value::String(id1.clone())]);
+
+    // Watch on quarantined item exits 1 and prints <=2 KB failure.json.
+    let (wcode, wout, _) = repo.mq(&["watch", &id1, "--timeout-secs", "2"]);
+    assert_eq!(wcode, 1);
+    assert!(wout.trim().len() <= 2048);
+
+    // Fix gate condition, retry id1, drain, watch -> exits 0!
+    fs::write(&gate_flag, "ok").unwrap();
+    repo.mq_json(&["retry", &id1]);
+    let dr_ok = repo.mq_json(&["drain", "--once"]);
+    assert_eq!(dr_ok["landed"].as_array().unwrap(), &vec![Value::String(id1.clone())]);
+
+    let (wcode2, _, _) = repo.mq(&["watch", &id1, "--timeout-secs", "2"]);
+    assert_eq!(wcode2, 0);
+
+    // Stats & status check.
+    let stats = repo.mq_json(&["stats"]);
+    assert_eq!(stats["landed"], 1);
+    let status = repo.mq_json(&["status"]);
+    assert!(status["next_action"].as_str().is_some());
+
+    // MCP JSON-RPC 2.0 smoke test: initialize + tools/list + tools/call (mq_status).
+    let mut child = Command::new(bin())
+        .current_dir(&repo.work)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git-mq mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"mq_status","arguments":{{}}}}}}"#).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "git-mq");
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "mq_submit"));
+    assert!(tools.iter().any(|t| t["name"] == "mq_status"));
+    let call_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    let status_val: Value = serde_json::from_str(call_text).unwrap();
+    assert_eq!(status_val["counts"]["landed"], 1);
+}

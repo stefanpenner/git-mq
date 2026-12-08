@@ -1,0 +1,139 @@
+use serde::{Deserialize, Serialize};
+
+use crate::core::state::QuarantineReason;
+
+/// Strict serialized JSON size limit for every failure card (2048 bytes).
+pub const MAX_FAILURE_JSON_BYTES: usize = 2048;
+
+/// Fixed-schema v1 failure report designed for zero-noise agent handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureReport {
+    pub schema_version: u32,
+    pub item_id: String,
+    pub slug: String,
+    pub sha: String,
+    pub base_sha: String,
+    pub reason: QuarantineReason,
+    pub gate: String,
+    pub exit_code: Option<i32>,
+    pub summary: String,
+    pub tail: String,
+    pub retry_command: String,
+    pub next_action: String,
+    pub log_path: String,
+    pub failed_ref: String,
+    pub timestamp: u64,
+}
+
+/// Truncate `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+/// 1:1 mirror of `GitMq.truncateUtf8` in `formal/lean/MergeQueue.lean`.
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        let next = out.len() + ch.len_utf8();
+        if next <= max_bytes {
+            out.push(ch);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Keep the trailing UTF-8 bytes of `s` within `max_bytes` on a valid character boundary.
+pub fn tail_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let start = s.len().saturating_sub(max_bytes);
+    let mut idx = start;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    s[idx..].to_string()
+}
+
+impl FailureReport {
+    /// Serialize the failure report as compact JSON guaranteed `<= MAX_FAILURE_JSON_BYTES` (2048 bytes).
+    pub fn to_bounded_json(&self) -> String {
+        let mut report = self.clone();
+        report.schema_version = 1;
+
+        // First cap long free-text fields generously, then tighten deterministically until <= 2048 bytes.
+        let budgets: &[(usize, usize, usize)] = &[
+            (280, 900, 180),
+            (200, 600, 140),
+            (160, 350, 120),
+            (120, 180, 100),
+            (96, 80, 80),
+            (64, 0, 64),
+            (32, 0, 32),
+        ];
+
+        for &(sum_lim, tail_lim, act_lim) in budgets {
+            report.summary = truncate_utf8(&self.summary, sum_lim);
+            report.tail = tail_utf8(&self.tail, tail_lim);
+            report.next_action = truncate_utf8(&self.next_action, act_lim);
+            if let Ok(json) = serde_json::to_string(&report) {
+                if json.len() <= MAX_FAILURE_JSON_BYTES {
+                    return json;
+                }
+            }
+        }
+
+        // Extreme fallback if paths/IDs themselves are huge: trim all string fields proportionally.
+        report.tail.clear();
+        report.summary = truncate_utf8(&self.summary, 48);
+        report.next_action = truncate_utf8(&self.next_action, 48);
+        report.retry_command = truncate_utf8(&self.retry_command, 160);
+        report.log_path = truncate_utf8(&self.log_path, 160);
+        report.failed_ref = truncate_utf8(&self.failed_ref, 120);
+        report.item_id = truncate_utf8(&self.item_id, 64);
+        report.slug = truncate_utf8(&self.slug, 64);
+        report.gate = truncate_utf8(&self.gate, 48);
+        serde_json::to_string(&report).unwrap_or_else(|_| {
+            r#"{"schema_version":1,"reason":"unknown","summary":"failure report truncated"}"#.into()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_respects_multibyte_boundaries() {
+        let s = "hello 🚀 世界 café";
+        for max in 0..=s.len() + 4 {
+            let t = truncate_utf8(s, max);
+            assert!(t.len() <= max);
+            assert!(s.starts_with(&t));
+        }
+    }
+
+    #[test]
+    fn failure_json_never_exceeds_2048_bytes() {
+        let huge = FailureReport {
+            schema_version: 1,
+            item_id: "item-001".into(),
+            slug: "fix-auth".into(),
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            base_sha: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            reason: QuarantineReason::GateFailed,
+            gate: "test".into(),
+            exit_code: Some(1),
+            summary: "💥 ".repeat(500),
+            tail: "error line 🚀\n".repeat(1000),
+            retry_command: "git checkout -B fix-auth 01234567 && git rebase fedcba98 && git mq submit --name fix-auth".into(),
+            next_action: "Fix the failing gate and re-submit.".into(),
+            log_path: "/tmp/very/long/log/path.log".into(),
+            failed_ref: "refs/mq/failed/item-001".into(),
+            timestamp: 1_700_000_000,
+        };
+        let json = huge.to_bounded_json();
+        assert!(json.len() <= MAX_FAILURE_JSON_BYTES, "len was {}", json.len());
+        let parsed: FailureReport = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.item_id, "item-001");
+    }
+}

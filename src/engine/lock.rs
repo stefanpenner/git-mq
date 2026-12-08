@@ -1,0 +1,132 @@
+use anyhow::{Context, Result};
+use fs2::FileExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Standard filesystem paths under `<git-common-dir>/mq/`.
+#[derive(Debug, Clone)]
+pub struct MqPaths {
+    pub root: PathBuf,
+    pub state_file: PathBuf,
+    pub events_file: PathBuf,
+    pub lock_file: PathBuf,
+    pub paused_file: PathBuf,
+    pub default_worktree: PathBuf,
+    pub logs_dir: PathBuf,
+    pub current_log: PathBuf,
+    pub failures_dir: PathBuf,
+}
+
+impl MqPaths {
+    pub fn from_common_dir(common_dir: &Path) -> Self {
+        let root = common_dir.join("mq");
+        let logs_dir = root.join("logs");
+        let failures_dir = root.join("failures");
+        Self {
+            state_file: root.join("state.json"),
+            events_file: root.join("events.jsonl"),
+            lock_file: root.join("drain.lock"),
+            paused_file: root.join("paused"),
+            default_worktree: root.join("worktree"),
+            current_log: logs_dir.join("current.log"),
+            logs_dir,
+            failures_dir,
+            root,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        fs::create_dir_all(&self.root)?;
+        fs::create_dir_all(&self.logs_dir)?;
+        fs::create_dir_all(&self.failures_dir)?;
+        Ok(())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_file.exists()
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        self.ensure_dirs()?;
+        if paused {
+            fs::write(&self.paused_file, b"paused\n")?;
+        } else if self.paused_file.exists() {
+            fs::remove_file(&self.paused_file)?;
+        }
+        Ok(())
+    }
+
+    pub fn failure_path(&self, item_id: &str) -> PathBuf {
+        let safe: String = item_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        self.failures_dir.join(format!("{safe}.json"))
+    }
+}
+
+/// Exclusive OS kernel `flock` guard. Automatically released by the kernel even on `SIGKILL`.
+pub struct DrainLock {
+    file: File,
+}
+
+impl DrainLock {
+    pub fn try_acquire(paths: &MqPaths) -> Result<Option<Self>> {
+        paths.ensure_dirs()?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&paths.lock_file)
+            .with_context(|| format!("failed to open lock file {}", paths.lock_file.display()))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                Ok(Some(Self { file }))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub fn acquire_blocking(paths: &MqPaths) -> Result<Self> {
+        paths.ensure_dirs()?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&paths.lock_file)
+            .with_context(|| format!("failed to open lock file {}", paths.lock_file.display()))?;
+        file.lock_exclusive()
+            .with_context(|| format!("failed to lock {}", paths.lock_file.display()))?;
+        let _ = file.set_len(0);
+        let _ = writeln!(file, "{}", std::process::id());
+        let _ = file.flush();
+        Ok(Self { file })
+    }
+}
+
+impl Drop for DrainLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Atomically write bytes to `dest` via a sibling temp file + rename.
+pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}

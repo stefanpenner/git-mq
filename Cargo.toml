@@ -1,0 +1,38 @@
+[package]
+name = "git-mq"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Stefan Penner"]
+description = "Shift merge queues left: zero-token, git-native, formally verified merge queue for parallel coding agents and humans."
+homepage = "https://github.com/stefanpenner/git-mq"
+repository = "https://github.com/stefanpenner/git-mq"
+readme = "README.md"
+keywords = ["git", "merge-queue", "ci", "agents", "tui"]
+categories = ["command-line-utilities", "development-tools"]
+
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+fs2 = "0.4"
+globset = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+
+ratatui = { version = "0.29", optional = true }
+crossterm = { version = "0.28", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "none"

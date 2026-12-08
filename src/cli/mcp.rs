@@ -1,0 +1,236 @@
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+use crate::cli::commands::build_status_json;
+use crate::core::state::Priority;
+use crate::engine::config::load_trusted_config;
+use crate::engine::daemon::{
+    cancel_item, load_failures, load_state, retry_item, submit_item, SubmitOptions,
+};
+use crate::engine::git::GitRepo;
+use crate::engine::lock::MqPaths;
+
+/// Thin stdio JSON-RPC 2.0 MCP server exposing git-mq tools directly to coding agents.
+pub fn serve_stdio(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                writeln!(out, "{err}")?;
+                out.flush()?;
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+
+        // Notifications have no `id` and expect no reply.
+        if id.is_none() || method.starts_with("notifications/") {
+            continue;
+        }
+        let req_id = id.unwrap();
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "git-mq",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                match dispatch_tool(repo, paths, name, &args) {
+                    Ok(payload) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string(&payload).unwrap_or_default()
+                            }]
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": e.to_string() }]
+                        }
+                    }),
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") }
+            }),
+        };
+
+        writeln!(out, "{response}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "mq_submit",
+            "description": "Pin a commit (default HEAD) and enqueue it in git-mq.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string" },
+                    "name": { "type": "string" },
+                    "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
+                    "after": { "type": "array", "items": { "type": "string" } },
+                    "local_only": { "type": "boolean" },
+                    "allow_dirty": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "mq_status",
+            "description": "Return compact queue status, active batch, and next_action.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mq_failures",
+            "description": "Return <=2 KB failure cards for quarantined items.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "latest": { "type": "boolean" },
+                    "id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "mq_stats",
+            "description": "Return queue latency, failure rate, conflict rate, and throughput.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mq_retry",
+            "description": "Re-enqueue a quarantined item by id.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "local_only": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "mq_cancel",
+            "description": "Cancel a queued item by id.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "local_only": { "type": "boolean" }
+                }
+            }
+        }
+    ])
+}
+
+fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "mq_submit" => {
+            let prio = args
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .and_then(Priority::parse_str)
+                .unwrap_or(Priority::Normal);
+            let after: Vec<String> = args
+                .get("after")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let item = submit_item(
+                repo,
+                paths,
+                &SubmitOptions {
+                    branch: args.get("branch").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    name: args.get("name").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    priority: prio,
+                    after,
+                    local_only: args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false),
+                    allow_dirty: args.get("allow_dirty").and_then(|v| v.as_bool()).unwrap_or(false),
+                },
+            )?;
+            Ok(serde_json::to_value(item)?)
+        }
+        "mq_status" => build_status_json(repo, paths),
+        "mq_failures" => {
+            let mut list = load_failures(paths)?;
+            if let Some(id) = args.get("id").and_then(|v| v.as_str()) {
+                list.retain(|r| r.item_id == id);
+            } else if args.get("latest").and_then(|v| v.as_bool()).unwrap_or(false) {
+                list.truncate(1);
+            }
+            Ok(serde_json::to_value(list)?)
+        }
+        "mq_stats" => {
+            let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+            let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
+            let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
+            Ok(serde_json::to_value(state.compute_stats())?)
+        }
+        "mq_retry" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument 'id'"))?;
+            let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(retry_item(repo, paths, id, local_only)?)?)
+        }
+        "mq_cancel" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument 'id'"))?;
+            let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(cancel_item(repo, paths, id, local_only)?)?)
+        }
+        _ => anyhow::bail!("unknown tool '{name}'"),
+    }
+}

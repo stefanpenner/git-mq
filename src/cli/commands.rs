@@ -1,0 +1,364 @@
+use anyhow::{anyhow, bail, Result};
+use serde::Serialize;
+use std::fs;
+use std::time::{Duration, Instant};
+
+use crate::cli::{Command, DrainArgs, SubmitArgs};
+use crate::core::state::{ItemState, Priority};
+use crate::engine::config::{load_trusted_config, render_default_config};
+use crate::engine::daemon::{
+    cancel_item, load_failures, load_state, retry_item, run_daemon_loop, save_state, submit_item,
+    SubmitOptions,
+};
+use crate::engine::drain::{drain_once, effective_remote, DrainOptions};
+use crate::engine::git::GitRepo;
+use crate::engine::lock::MqPaths;
+
+pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
+    let cwd = std::env::current_dir()?;
+    let repo = GitRepo::discover(&cwd)?;
+    let paths = MqPaths::from_common_dir(repo.common_dir());
+
+    match cmd {
+        Command::Init { verify_cmd, force } => cmd_init(&repo, verify_cmd.as_deref(), force, json),
+        Command::Submit(args) => cmd_submit(&repo, &paths, args, json),
+        Command::Drain(args) => cmd_drain(&repo, &paths, args, json),
+        Command::Status => cmd_status(&repo, &paths, json),
+        Command::Stats => cmd_stats(&repo, &paths, json),
+        Command::Failures { latest, id } => cmd_failures(&paths, latest, id.as_deref(), json),
+        Command::Retry { id, local_only } => {
+            let item = retry_item(&repo, &paths, &id, local_only)?;
+            emit(&item, json, || format!("re-enqueued {} ({})", item.id, item.sha))?;
+            Ok(0)
+        }
+        Command::Cancel { id, local_only } => {
+            let item = cancel_item(&repo, &paths, &id, local_only)?;
+            emit(&item, json, || format!("cancelled {}", item.id))?;
+            Ok(0)
+        }
+        Command::Watch {
+            id,
+            poll_ms,
+            timeout_secs,
+        } => cmd_watch(&repo, &paths, &id, poll_ms, timeout_secs, json),
+        Command::Pause => {
+            paths.set_paused(true)?;
+            let mut st = load_state(&paths, &repo, "", "", 4);
+            st.paused = true;
+            save_state(&paths, &st)?;
+            emit(
+                &serde_json::json!({"paused": true, "next_action": st.next_action()}),
+                json,
+                || "queue paused".into(),
+            )?;
+            Ok(0)
+        }
+        Command::Resume => {
+            paths.set_paused(false)?;
+            let mut st = load_state(&paths, &repo, "", "", 4);
+            st.paused = false;
+            save_state(&paths, &st)?;
+            emit(
+                &serde_json::json!({"paused": false, "next_action": st.next_action()}),
+                json,
+                || "queue resumed".into(),
+            )?;
+            Ok(0)
+        }
+        Command::Doctor => cmd_doctor(&repo, &paths, json),
+        Command::Mcp => {
+            crate::cli::mcp::serve_stdio(&repo, &paths)?;
+            Ok(0)
+        }
+        #[cfg(feature = "tui")]
+        Command::Ui => {
+            crate::tui::run_tui(&repo, &paths)?;
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_init(repo: &GitRepo, verify_cmd: Option<&str>, force: bool, json: bool) -> Result<i32> {
+    let dest = repo.root().join(".mq.toml");
+    if dest.exists() && !force {
+        bail!(".mq.toml already exists (pass --force to overwrite)");
+    }
+    fs::write(&dest, render_default_config(verify_cmd))?;
+    let payload = serde_json::json!({
+        "created": dest.display().to_string(),
+        "next_action": "Commit .mq.toml on your target branch, then run `git mq submit`."
+    });
+    emit(&payload, json, || format!("wrote {}", dest.display()))?;
+    Ok(0)
+}
+
+fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> Result<i32> {
+    let priority = Priority::parse_str(&args.priority)
+        .ok_or_else(|| anyhow!("invalid priority '{}' (use low|normal|high|urgent)", args.priority))?;
+    let item = submit_item(
+        repo,
+        paths,
+        &SubmitOptions {
+            branch: args.branch,
+            name: args.name,
+            priority,
+            after: args.after,
+            local_only: args.local_only,
+            allow_dirty: args.allow_dirty,
+        },
+    )?;
+    let payload = serde_json::json!({
+        "id": item.id,
+        "slug": item.slug,
+        "sha": item.sha,
+        "ref_name": item.ref_name,
+        "priority": item.priority,
+        "after": item.after,
+        "state": item.state,
+        "next_action": format!("Run `git mq watch {}` to wait for land or quarantine.", item.id),
+    });
+    emit(&payload, json, || {
+        format!("submitted {} ({}) -> {}", item.id, &item.sha[..8.min(item.sha.len())], item.ref_name)
+    })?;
+    Ok(0)
+}
+
+fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Result<i32> {
+    let opts = DrainOptions {
+        once: args.once,
+        push: args.push,
+        batch_size: args.batch_size,
+        verify_cmd: args.verify_cmd,
+        worktree: args.worktree,
+        local_only: args.local_only,
+        config_override: args.config,
+    };
+    if args.once {
+        let rep = drain_once(repo, paths, &opts)?;
+        emit(&rep, json, || {
+            format!(
+                "batch #{}: landed={} quarantined={} verify_calls={} target={}@{}",
+                rep.batch_number,
+                rep.landed.len(),
+                rep.quarantined.len(),
+                rep.verify_calls,
+                rep.target_branch,
+                &rep.target_sha[..8.min(rep.target_sha.len())]
+            )
+        })?;
+        Ok(0)
+    } else {
+        run_daemon_loop(repo, paths, &opts)?;
+        Ok(0)
+    }
+}
+
+pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::Value> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let remote = effective_remote(repo, &cfg, false);
+    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let target_sha = repo
+        .rev_parse_opt(&format!("refs/heads/{target_branch}"))
+        .unwrap_or_default();
+    let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
+    let stats = state.compute_stats();
+    let queued = state.items.iter().filter(|i| matches!(i.state, ItemState::Queued)).count();
+    let testing = state.items.iter().filter(|i| matches!(i.state, ItemState::Testing)).count();
+    let landed = state.items.iter().filter(|i| matches!(i.state, ItemState::Landed)).count();
+    let quarantined = state
+        .items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
+        .count();
+    Ok(serde_json::json!({
+        "repo": state.repo_name,
+        "target_branch": state.target_branch,
+        "target_sha": state.target_sha,
+        "paused": state.paused,
+        "daemon_pid": state.daemon_pid,
+        "counts": {
+            "queued": queued,
+            "testing": testing,
+            "landed": landed,
+            "quarantined": quarantined
+        },
+        "active_batch": state.active_batch,
+        "stats": stats,
+        "next_action": state.next_action(),
+        "items": state.items,
+    }))
+}
+
+fn cmd_status(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
+    let val = build_status_json(repo, paths)?;
+    emit(&val, json, || {
+        let counts = &val["counts"];
+        format!(
+            "{} ({}) paused={} queued={} testing={} landed={} quarantined={}\nnext: {}",
+            val["repo"].as_str().unwrap_or("repo"),
+            val["target_branch"].as_str().unwrap_or("main"),
+            val["paused"].as_bool().unwrap_or(false),
+            counts["queued"],
+            counts["testing"],
+            counts["landed"],
+            counts["quarantined"],
+            val["next_action"].as_str().unwrap_or("")
+        )
+    })?;
+    Ok(0)
+}
+
+fn cmd_stats(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
+    let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
+    let stats = state.compute_stats();
+    emit(&stats, json, || {
+        format!(
+            "submitted={} landed={} quarantined={} avg_wait={:.1}s avg_verify={:.1}s fail_rate={:.1}% conflict_rate={:.1}% landed/hr={:.1}",
+            stats.total_submitted,
+            stats.landed,
+            stats.quarantined,
+            stats.avg_queue_wait_secs,
+            stats.avg_verify_secs,
+            stats.failure_rate * 100.0,
+            stats.conflict_rate * 100.0,
+            stats.landed_per_hr
+        )
+    })?;
+    Ok(0)
+}
+
+fn cmd_failures(paths: &MqPaths, latest: bool, id: Option<&str>, json: bool) -> Result<i32> {
+    let mut reports = load_failures(paths)?;
+    if let Some(target_id) = id {
+        reports.retain(|r| r.item_id == target_id);
+    } else if latest {
+        reports.truncate(1);
+    }
+    if latest && reports.len() == 1 {
+        let rep = &reports[0];
+        if json {
+            println!("{}", rep.to_bounded_json());
+        } else {
+            println!(
+                "FAIL {} [{}] gate={}: {}\nrepro: {}",
+                rep.item_id, rep.reason, rep.gate, rep.summary, rep.retry_command
+            );
+        }
+        return Ok(0);
+    }
+    emit(&reports, json, || {
+        if reports.is_empty() {
+            "no quarantined failures".into()
+        } else {
+            reports
+                .iter()
+                .map(|r| {
+                    format!(
+                        "FAIL {} [{}] gate={}: {}\n  repro: {}",
+                        r.item_id, r.reason, r.gate, r.summary, r.retry_command
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    })?;
+    Ok(0)
+}
+
+fn cmd_watch(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    id: &str,
+    poll_ms: u64,
+    timeout_secs: Option<u64>,
+    json: bool,
+) -> Result<i32> {
+    let start = Instant::now();
+    loop {
+        let state = load_state(paths, repo, "", "", 4);
+        if let Some(item) = state.items.iter().find(|i| i.id == id) {
+            match &item.state {
+                ItemState::Landed => {
+                    emit(item, json, || {
+                        format!(
+                            "landed {} -> {}",
+                            item.id,
+                            item.landed_sha.as_deref().unwrap_or("")
+                        )
+                    })?;
+                    return Ok(0);
+                }
+                ItemState::Quarantined(_) => {
+                    let fail_path = paths.failure_path(id);
+                    if let Ok(raw) = fs::read_to_string(&fail_path) {
+                        println!("{raw}");
+                    } else {
+                        emit(item, json, || {
+                            format!(
+                                "quarantined {}: {}",
+                                item.id,
+                                item.failure_summary.as_deref().unwrap_or("failed")
+                            )
+                        })?;
+                    }
+                    return Ok(1);
+                }
+                ItemState::Queued | ItemState::Testing => {}
+            }
+        }
+        if let Some(limit) = timeout_secs {
+            if start.elapsed() >= Duration::from_secs(limit) {
+                bail!("watch timed out waiting for '{id}'");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(poll_ms.max(25)));
+    }
+}
+
+fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
+    let (cfg, src) = load_trusted_config(repo, None, None, None)?;
+    let remote = effective_remote(repo, &cfg, false);
+    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let target_sha = repo
+        .rev_parse_opt(&format!("refs/heads/{target_branch}"))
+        .unwrap_or_default();
+    let trusted_cfg_on_target = if !target_sha.is_empty() {
+        repo.show_file(&target_sha, ".mq.toml")?.is_some()
+    } else {
+        false
+    };
+    let report = serde_json::json!({
+        "ok": true,
+        "repo_root": repo.root().display().to_string(),
+        "common_dir": repo.common_dir().display().to_string(),
+        "remote": remote,
+        "target_branch": target_branch,
+        "target_sha": target_sha,
+        "config_source": format!("{src:?}"),
+        "trusted_config_on_target": trusted_cfg_on_target,
+        "gates_count": cfg.gates.len(),
+        "paused": paths.is_paused(),
+        "worktree_exists": paths.default_worktree.join(".git").exists(),
+    });
+    emit(&report, json, || {
+        format!(
+            "doctor OK: repo={} target={} gates={} trusted_cfg_on_target={}",
+            repo.root().display(),
+            target_branch,
+            cfg.gates.len(),
+            trusted_cfg_on_target
+        )
+    })?;
+    Ok(0)
+}
+
+fn emit<T: Serialize, F: FnOnce() -> String>(val: &T, json: bool, human: F) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(val)?);
+    } else {
+        println!("{}", human());
+    }
+    Ok(())
+}
