@@ -6,9 +6,9 @@
 Git worktrees stop parallel coding agents from overwriting each other's files.
 They do not stop those branches from colliding at `main`.
 
-Once you run three or four agents at once, integration becomes the bottleneck.
-Either agents spend tokens polling builds, rebasing after races, and fighting over who gets to push next.
-Or they skip testing combined changes, and two branches that pass alone break `main` together.
+When ten, fifty, or a hundred agents work in parallel, integration becomes the bottleneck.
+Either agents burn tokens polling builds, rebasing after races, and fighting over who pushes next.
+Or they skip testing combined changes, and branches that pass alone break `main` together.
 
 `git-mq` shifts the merge queue left, into Git itself.
 An agent finishes a branch, runs `git mq submit`, and moves on.
@@ -18,7 +18,7 @@ If a batch fails, the runner bisects it, lands the passing branches, and hands b
 ## What changes in practice
 
 - **Zero tokens spent on landing.** Agents commit and submit. Deterministic Rust code handles rebasing, batching, waiting, bisecting, and pushing.
-- **One test run per batch.** Four finished branches share one full build and test pass instead of four sequential runs.
+- **One test run per batch.** Finished branches share one full build and test pass (batch size 4 by default, tunable to 16+ for large fleets) instead of running sequentially one commit at a time.
 - **One warm build cache.** The runner reuses a single detached worktree, so incremental build graphs (Cargo, Bazel Skyframe, Turborepo) stay hot between batches.
 - **Broken combinations never reach `main`.** When branch A passes alone, branch B passes alone, and A + B fails, bisect lands A, tests B on top of A, and quarantines B.
 - **No duplicate repair work.** Fixer agents claim failures with an atomic Git compare-and-swap lease (`git mq claim --next`), so two agents never fix the same broken branch.
@@ -80,7 +80,7 @@ If your repo uses Bazel RBE (Buildbarn, BuildBuddy, NativeLink), Buck2, `sccache
 
 - The persistent worktree keeps your local analysis graph hot while remote workers execute compiles and tests in parallel.
 - Set `retry_exit_codes` (for example `[34, 36, 75]` for Bazel gRPC/CAS blips) so transient cluster errors retry with backoff instead of bisecting a good batch.
-- Expensive multi-platform gates (Linux, macOS, Windows) run once per four-branch batch instead of once per commit.
+- Expensive multi-platform gates (Linux, macOS, Windows) run once per batch instead of once per commit.
 
 ```toml
 [queue]
