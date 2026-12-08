@@ -4,3 +4,4 @@ Cargo.lock
 .DS_Store
 /formal/tla/states/
 /formal/tla/*.out
+/formal/tla/*_TTrace_*

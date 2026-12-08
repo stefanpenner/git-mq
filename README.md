@@ -3,51 +3,55 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Shift merge queues left.**
+Git worktrees stop parallel coding agents from overwriting each other's files.
+They do not stop those branches from colliding at `main`.
 
-Git worktrees let parallel coding agents write code without overwriting each other's files, but every branch still collides at `main`.
-Without a local merge queue, teams pay in two ways: agents burn tokens polling builds, rebasing, and coordinating merge slots — or two branches that pass alone break `main` when combined.
-`git-mq` moves the merge queue left, directly into Git (`refs/mq/*`).
-Each agent commits, runs `git mq submit`, and moves to its next task.
-One zero-token Rust runner stacks batches in a persistent warm worktree, runs your gates once, bisects failures automatically, and pushes passing work atomically.
+Once you run three or four agents at once, integration becomes the bottleneck.
+Either agents spend tokens polling builds, rebasing after races, and fighting over who gets to push next.
+Or they skip testing combined changes, and two branches that pass alone break `main` together.
 
-```text
-  agent worktrees ──► git mq submit ──► refs/mq/queue/*
-                                               │
-                                    git mq drain --once --push
-                                               │
-                           [warm worktree + DAG gates from target .mq.toml]
-                                     ├── PASS ──► git push --atomic target
-                                     └── FAIL ──► binary bisect ──► land good, quarantine culprit (<=2 KB failure.json)
-```
+`git-mq` shifts the merge queue left, into Git itself.
+An agent finishes a branch, runs `git mq submit`, and moves on.
+One runner applies queued branches onto a single warm worktree, runs your test suite once for the batch, and pushes atomically to `main`.
+If a batch fails, the runner bisects it, lands the passing branches, and hands back a 2 KB JSON failure card for the one commit that broke.
 
-## Impact: Without vs. With `git-mq`
+## What changes in practice
 
-| Dimension | Without `git-mq` | With `git-mq` |
-|---|---|---|
-| **LLM tokens spent landing** | High — boss/worker agents poll logs, negotiate locks, and re-rebase on races. | **Zero** — agents run `git mq submit` and stop; deterministic code owns landing. |
-| **Full test runs per 4 branches** | 4 sequential runs (or broken `main` when skipped). | **1 batched run** on the combined result. |
-| **Build cache warmth** | Cold analysis cache in every ephemeral worktree or cloud runner. | **1 persistent warm worktree** reuses incremental build graphs across batches. |
-| **Semantic conflicts (`A` passes, `B` passes, `A+B` breaks)** | Breaks `main` after merge. | Caught before push; bisect lands `A` and quarantines `B` cleanly. |
-| **Failure handoff to agents** | Agent tails multi-MB logs to guess what broke. | Emits one `<=2 KB` `failure.json` with `failing_gate`, `repro_cmd`, and `retry_command`. |
-| **Infrastructure required** | Hosted SaaS, GitHub App, Enterprise plan, or local SQLite DB. | **None** — single Rust binary + Git refs (`refs/mq/*`). |
+- **Zero tokens spent on landing.** Agents commit and submit. Deterministic Rust code handles rebasing, batching, waiting, bisecting, and pushing.
+- **One test run per batch.** Four finished branches share one full build and test pass instead of four sequential runs.
+- **One warm build cache.** The runner reuses a single detached worktree, so incremental build graphs (Cargo, Bazel Skyframe, Turborepo) stay hot between batches.
+- **Broken combinations never reach `main`.** When branch A passes alone, branch B passes alone, and A + B fails, bisect lands A, tests B on top of A, and quarantines B.
+- **No duplicate repair work.** Fixer agents claim failures with an atomic Git compare-and-swap lease (`git mq claim --next`), so two agents never fix the same broken branch.
+- **No extra service.** Queue state lives in Git refs (`refs/mq/queue/*`, `refs/mq/failed/*`, `refs/mq/claimed/*`). There is no server, no SQLite database, and no GitHub Enterprise requirement.
 
-## Install and Quickstart
+## Try it on your repo
 
 ```sh
 cargo install --git https://github.com/stefanpenner/git-mq
-# Add --no-default-features for a headless CLI without TUI dependencies.
+# Add --no-default-features to build without TUI dependencies.
 
-git mq init                     # Write .mq.toml
-git mq submit --name fix-auth   # Pin HEAD and enqueue the commit
-git mq drain --once --push      # Test a batch, bisect faults, push atomically
-git mq ui                       # Open the live terminal dashboard
+cd /path/to/your/repo
+git mq init                   # creates .mq.toml
+git add .mq.toml && git commit -m "Add .mq.toml" && git push
 ```
 
-## Configuration (`.mq.toml`)
+Now have each agent work in its own worktree and submit when ready:
 
-`git-mq` loads `.mq.toml` from the trusted target branch commit.
-Candidate branches cannot weaken your verification gates.
+```sh
+git mq submit --name fix-parser
+```
+
+Drain the queue whenever you want (from a shell, a hook, or a coordinator):
+
+```sh
+git mq drain --once --push    # test one batch, bisect if red, push atomically
+git mq ui                     # watch the queue, bisect tree, and live logs
+```
+
+## Config (`.mq.toml`)
+
+`git-mq` reads `.mq.toml` from the target branch commit, never from the candidate branch under test.
+A candidate commit cannot weaken your checks to get itself merged.
 
 ```toml
 [queue]
@@ -70,13 +74,13 @@ retry_exit_codes = [75]
 max_retries = 2
 ```
 
-## Bonus: Pairing With a Build/Test Compute Cloud
+## Using a build or test compute cloud
 
-If you use a remote build and test fabric — such as Bazel RBE (Buildbarn, BuildBuddy, NativeLink), Buck2, Turborepo Remote Cache, or `sccache` — `git-mq` acts as its zero-token admission controller:
+If your repo uses Bazel RBE (Buildbarn, BuildBuddy, NativeLink), Buck2, `sccache`, or a remote test farm, `git-mq` pairs directly with it:
 
-- **Warm local graph + parallel remote workers:** The persistent worktree keeps local analysis caches (such as Bazel Skyframe) hot between batches while remote workers fan out compiles and tests in parallel.
-- **Transient cluster errors never blame code:** Configure `retry_exit_codes` (for example Bazel exits `34` and `36` for transient gRPC/CAS blips) so `git-mq` retries with backoff instead of bisecting a healthy batch.
-- **Amortize expensive multi-platform gates:** Cross-platform Linux, macOS, and Windows RBE suites run once per 4-branch batch instead of once per agent commit.
+- The persistent worktree keeps your local analysis graph hot while remote workers execute compiles and tests in parallel.
+- Set `retry_exit_codes` (for example `[34, 36, 75]` for Bazel gRPC/CAS blips) so transient cluster errors retry with backoff instead of bisecting a good batch.
+- Expensive multi-platform gates (Linux, macOS, Windows) run once per four-branch batch instead of once per commit.
 
 ```toml
 [queue]
@@ -98,56 +102,39 @@ retry_exit_codes = [34, 36, 75]
 max_retries = 2
 ```
 
-## Agent Contract
+## Wiring coding agents
 
-Add these five lines to `AGENTS.md`.
-Every command writes compact JSON when stdout is not a TTY.
+Add five lines to `AGENTS.md`.
+Every command outputs compact JSON automatically when stdout is not a TTY.
 
 ```text
 1. Commit all changes in a clean worktree.
-2. Run `git mq submit --name <slug>` to enqueue your commit.
-3. Run `git mq watch <id>` to wait for land or quarantine.
-4. Run `git mq status` to read queue state, `behind_target`, and `next_action` (run `git mq sync` to rebase).
-5. Run `git mq claim --next --owner <agent>` to atomically lease one failure card (`<=2 KB`), fix it, and run `git mq submit --replaces <id>` (or `git mq discard <id>`).
+2. Run `git mq submit --name <slug>` to enqueue your branch.
+3. Run `git mq watch <id>` if you need to wait for land or quarantine.
+4. Run `git mq status` to check queue state and `behind_target` (run `git mq sync` to rebase).
+5. Run `git mq claim --next --owner <agent>` to lease one failure card (<=2 KB), fix it, and run `git mq submit --replaces <id>` (or `git mq discard <id>`).
 ```
 
-Run `git mq mcp` to expose queue tools over stdio JSON-RPC 2.0.
-The server provides `mq_submit`, `mq_status`, `mq_sync`, `mq_claim`, `mq_failures`, `mq_stats`, `mq_retry`, and `mq_cancel`.
+To expose the same commands to MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
 
-## How Local Agents Pick Up Landed Changes
+### How local agents pick up landed commits
 
-- **Shared `.git` across linked worktrees:** All linked Git worktrees share one `refs/remotes/origin/*` store. When `git mq drain` fetches or pushes `origin/main`, every local worktree sees the new target commit immediately with zero extra network calls.
-- **Fresh worktrees start current:** Starting each task in a fresh worktree off `origin/main` includes every landed commit automatically.
-- **Automatic cherry-pick on drain:** Short-lived agents do not need to rebase before submitting; `git mq drain` applies their commits onto the latest target tip.
-- **One-command sync (`git mq sync`):** `git mq status` reports `behind_target` for the current worktree. Run `git mq sync` at any checkpoint to rebase cleanly onto the latest target (or abort cleanly with conflicting file names as JSON).
-- **Event-driven wakeups (`[hooks] post_land`):** Configure `post_land` to notify active long-running workers with `MQ_LANDED_JSON` (`target_branch`, `sha`, `items`) only when an upstream landing changes their area.
+- Linked Git worktrees share one `refs/remotes/origin/*` store. When `git mq drain` fetches or pushes `origin/main`, every local worktree sees the new commit immediately.
+- New worktrees created from `origin/main` start current automatically.
+- Existing worktrees can run `git mq sync` at any checkpoint to rebase cleanly onto the latest target.
+- Set `[hooks] post_land` if you want a script to notify long-running workers with `MQ_LANDED_JSON` when a landing touches shared files.
 
-## Human TUI
+## Terminal UI (`git mq ui`)
 
-Run `git mq ui` to watch the queue in real time.
-The dashboard attaches to `state.json` and `events.jsonl` without interrupting active runs.
+`git mq ui` attaches to `state.json` and `events.jsonl` without disturbing running checks.
 
-- `d` drains one batch.
-- `p` pauses or resumes the queue.
-- `b` opens the live bisect tree.
-- `l` tails live gate logs.
-- `f` opens the `<=2 KB` `failure.json` card.
-- `r` retries a quarantined item.
-- `x` cancels a queued item.
-- `y` copies the reproduction command.
-- `Enter` shows the commit diff.
-- `q` exits the dashboard.
+Keys: `d` drain once, `p` pause/resume, `b` bisect tree, `l` live gate log, `f` failure card, `r` retry, `x` discard, `y` copy repro command, `Enter` commit diff, `q` quit.
 
-## Formal Verification
+## Formal verification
 
-`formal/lean/MergeQueue.lean` proves core algorithms in Lean 4 with zero `sorry`.
-Proofs cover bisect termination, item conservation, monotonic soundness, semantic-conflict safety, and UTF-8 bounds.
+Core algorithms are proved in Lean 4 (`formal/lean/MergeQueue.lean`, zero `sorry`): bisect termination and call bound, exact item conservation, monotonic soundness, semantic-conflict safety, and UTF-8 truncation bounds.
 
-`formal/tla/MergeQueue.tla` checks concurrency and crash safety in TLC.
-The model checks `flock` exclusion, `SIGKILL` crashes, atomic pushes, trusted config reads, `--after` dependencies, and liveness.
-
-`formal/tla/ClaimLease.tla` checks multi-agent failure claims in TLC.
-The model proves at most one active fixer holds a lease per failure, stale fixers cannot overwrite stolen leases, and TTL expiry guarantees recovery after a fixer crash.
+Concurrency and crash recovery are model-checked in TLA+ (`formal/tla/MergeQueue.tla` and `formal/tla/ClaimLease.tla`): `flock` exclusion, `SIGKILL` crashes, atomic CAS pushes, trusted config reads, `--after` dependencies, single-owner claim leases, TTL takeover, and liveness.
 
 ```sh
 ./formal/verify.sh
