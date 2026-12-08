@@ -6,7 +6,8 @@ use crate::cli::commands::build_status_json;
 use crate::core::state::Priority;
 use crate::engine::config::load_trusted_config;
 use crate::engine::daemon::{
-    cancel_item, load_failures, load_state, retry_item, submit_item, sync_worktree, SubmitOptions,
+    cancel_item, claim_failure, load_failures, load_state, retry_item, submit_item, sync_worktree,
+    SubmitOptions,
 };
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
@@ -154,6 +155,19 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "mq_claim",
+            "description": "Atomically claim one quarantined failure via Git CAS lease so only one agent fixes it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "ttl": { "type": "integer" },
+                    "local_only": { "type": "boolean" }
+                }
+            }
+        },
+        {
             "name": "mq_sync",
             "description": "Rebase the current clean worktree onto the latest target branch tip.",
             "inputSchema": {
@@ -203,6 +217,7 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                     name: args.get("name").and_then(|v| v.as_str()).map(ToOwned::to_owned),
                     priority: prio,
                     after,
+                    replaces: args.get("replaces").and_then(|v| v.as_str()).map(ToOwned::to_owned),
                     local_only: args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false),
                     allow_dirty: args.get("allow_dirty").and_then(|v| v.as_bool()).unwrap_or(false),
                 },
@@ -232,6 +247,13 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                 .ok_or_else(|| anyhow::anyhow!("missing required argument 'id'"))?;
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(serde_json::to_value(retry_item(repo, paths, id, local_only)?)?)
+        }
+        "mq_claim" => {
+            let id = args.get("id").and_then(|v| v.as_str());
+            let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("agent");
+            let ttl = args.get("ttl").and_then(|v| v.as_u64()).unwrap_or(1800);
+            let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(claim_failure(repo, paths, id, owner, ttl, local_only)?)?)
         }
         "mq_sync" => {
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);

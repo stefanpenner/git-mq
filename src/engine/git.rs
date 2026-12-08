@@ -490,6 +490,114 @@ impl GitRepo {
         Ok(RebaseOutcome::Conflict { files, stderr })
     }
 
+    /// Create a tiny orphan empty-tree commit carrying `payload` as its commit message.
+    /// Valid on every Git server (unlike pushing bare blob SHAs to refs).
+    pub fn create_lease_commit(&self, payload: &str) -> Result<String> {
+        let mut tree_child = Command::new("git")
+            .current_dir(&self.root)
+            .args(["hash-object", "-t", "tree", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn git hash-object -t tree")?;
+        drop(tree_child.stdin.take());
+        let tree_out = tree_child.wait_with_output()?;
+        if !tree_out.status.success() {
+            bail!(
+                "git hash-object -t tree failed: {}",
+                String::from_utf8_lossy(&tree_out.stderr).trim()
+            );
+        }
+        let empty_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_AUTHOR_NAME", "git-mq")
+            .env("GIT_AUTHOR_EMAIL", "git-mq@local")
+            .env("GIT_COMMITTER_NAME", "git-mq")
+            .env("GIT_COMMITTER_EMAIL", "git-mq@local")
+            .args(["commit-tree", &empty_tree, "-m", payload])
+            .output()
+            .context("spawn git commit-tree")?;
+        if !out.status.success() {
+            bail!(
+                "git commit-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Fetch refs under `prefix` from `remote` into local mirror refs (best-effort).
+    pub fn fetch_ref_prefix(&self, remote: &str, prefix: &str) {
+        let spec = format!("+{prefix}*:{prefix}*");
+        let _ = Command::new("git")
+            .current_dir(&self.root)
+            .args(["fetch", "--prune", "--no-tags", remote, &spec])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// Read the raw commit message body stored on a lease ref, returning `(sha, body)`.
+    pub fn read_lease_ref(&self, ref_name: &str) -> Option<(String, String)> {
+        let sha = self.rev_parse_opt(ref_name)?;
+        let body = run_git(&self.root, &["log", "-1", "--format=%B", &sha]).ok()?;
+        Some((sha, body.trim().to_string()))
+    }
+
+    /// Atomic compare-and-swap on a ref (`expected_old == None` requires ref not to exist).
+    /// Returns `Ok(true)` iff this caller won the CAS.
+    pub fn cas_update_ref(
+        &self,
+        remote: Option<&str>,
+        ref_name: &str,
+        new_sha: &str,
+        expected_old: Option<&str>,
+    ) -> Result<bool> {
+        if let Some(rem) = remote {
+            let lease_arg = match expected_old {
+                Some(old) => format!("--force-with-lease={ref_name}:{old}"),
+                None => format!("--force-with-lease={ref_name}:"),
+            };
+            let refspec = format!("{new_sha}:{ref_name}");
+            let out = Command::new("git")
+                .current_dir(&self.root)
+                .args(["push", "--atomic", &lease_arg, rem, &refspec])
+                .output()
+                .context("spawn git push --force-with-lease for claim")?;
+            if out.status.success() {
+                let _ = run_git(&self.root, &["update-ref", ref_name, new_sha]);
+                return Ok(true);
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if is_lease_or_race_error(&stderr) || stderr.contains("already exists") {
+                return Ok(false);
+            }
+            bail!("git push claim CAS failed: {}", stderr.trim());
+        }
+
+        let old_arg = expected_old.unwrap_or("0000000000000000000000000000000000000000");
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args(["update-ref", ref_name, new_sha, old_arg])
+            .output()
+            .context("spawn git update-ref CAS")?;
+        if out.status.success() {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_lease_or_race_error(&stderr)
+            || stderr.contains("is at")
+            || stderr.contains("but expected")
+            || stderr.contains("already exists")
+        {
+            return Ok(false);
+        }
+        bail!("git update-ref claim CAS failed: {}", stderr.trim());
+    }
+
     /// Return a compact commit diff preview for `sha` (used by TUI `[Enter]`).
     pub fn show_diff_summary(&self, sha: &str) -> Result<String> {
         run_git(&self.root, &["show", "--stat", "--patch", "-n", "1", sha])

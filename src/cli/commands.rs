@@ -7,8 +7,8 @@ use crate::cli::{Command, DrainArgs, SubmitArgs};
 use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_config, render_default_config};
 use crate::engine::daemon::{
-    cancel_item, latest_target_sha, load_failures, load_state, retry_item, run_daemon_loop,
-    save_state, submit_item, sync_worktree, SubmitOptions,
+    cancel_item, claim_failure, has_active_claim, latest_target_sha, load_failures, load_state,
+    now_unix, retry_item, run_daemon_loop, save_state, submit_item, sync_worktree, SubmitOptions,
 };
 use crate::engine::drain::{drain_once, effective_remote, DrainOptions};
 use crate::engine::git::GitRepo;
@@ -26,7 +26,16 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         Command::Status => cmd_status(&repo, &paths, json),
         Command::Sync { local_only } => cmd_sync(&repo, local_only, json),
         Command::Stats => cmd_stats(&repo, &paths, json),
-        Command::Failures { latest, id } => cmd_failures(&paths, latest, id.as_deref(), json),
+        Command::Failures { latest, id, all } => {
+            cmd_failures(&repo, &paths, latest, id.as_deref(), all, json)
+        }
+        Command::Claim {
+            id,
+            next: _,
+            owner,
+            ttl,
+            local_only,
+        } => cmd_claim(&repo, &paths, id.as_deref(), &owner, ttl, local_only, json),
         Command::Retry { id, local_only } => {
             let item = retry_item(&repo, &paths, &id, local_only)?;
             emit(&item, json, || format!("re-enqueued {} ({})", item.id, item.sha))?;
@@ -104,6 +113,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             name: args.name,
             priority,
             after: args.after,
+            replaces: args.replaces,
             local_only: args.local_only,
             allow_dirty: args.allow_dirty,
         },
@@ -269,8 +279,42 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_failures(paths: &MqPaths, latest: bool, id: Option<&str>, json: bool) -> Result<i32> {
+fn cmd_claim(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    id: Option<&str>,
+    owner: &str,
+    ttl_secs: u64,
+    local_only: bool,
+    json: bool,
+) -> Result<i32> {
+    let rep = claim_failure(repo, paths, id, owner, ttl_secs, local_only)?;
+    let code = if rep.status == "claimed" { 0 } else { 1 };
+    emit(&rep, json, || match rep.status.as_str() {
+        "claimed" => {
+            let lid = rep.lease.as_ref().map(|l| l.item_id.as_str()).unwrap_or("");
+            format!("claimed {lid} (owner={owner}, ttl={ttl_secs}s)\nnext: {}", rep.next_action)
+        }
+        _ => format!("{}: {}", rep.status, rep.next_action),
+    })?;
+    Ok(code)
+}
+
+fn cmd_failures(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    latest: bool,
+    id: Option<&str>,
+    show_all: bool,
+    json: bool,
+) -> Result<i32> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let remote = effective_remote(repo, &cfg, false);
+    let now = now_unix();
     let mut reports = load_failures(paths)?;
+    if !show_all && id.is_none() {
+        reports.retain(|r| !has_active_claim(repo, &cfg, remote.as_deref(), &r.item_id, now));
+    }
     if let Some(target_id) = id {
         reports.retain(|r| r.item_id == target_id);
     } else if latest {

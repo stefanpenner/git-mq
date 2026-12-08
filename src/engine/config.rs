@@ -24,6 +24,7 @@ pub struct QueueConfig {
     pub target_branch: String,
     pub ref_prefix: String,
     pub failed_prefix: String,
+    pub claimed_prefix: String,
     pub batch_size: usize,
     pub adaptive_batch: bool,
     pub strategy: String,
@@ -39,6 +40,7 @@ impl Default for QueueConfig {
             target_branch: "auto".into(),
             ref_prefix: "refs/mq/queue/".into(),
             failed_prefix: "refs/mq/failed/".into(),
+            claimed_prefix: "refs/mq/claimed/".into(),
             batch_size: 4,
             adaptive_batch: true,
             strategy: "cherry-pick".into(),
@@ -67,6 +69,14 @@ impl QueueConfig {
             self.failed_prefix.clone()
         } else {
             format!("{}/", self.failed_prefix)
+        }
+    }
+
+    pub fn normalized_claimed_prefix(&self) -> String {
+        if self.claimed_prefix.ends_with('/') {
+            self.claimed_prefix.clone()
+        } else {
+            format!("{}/", self.claimed_prefix)
         }
     }
 }

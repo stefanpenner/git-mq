@@ -621,3 +621,62 @@ run = "exit 0"
         .iter()
         .any(|v| v.as_str() == Some("a.txt")));
 }
+
+#[test]
+fn t12_atomic_claim_mutex_and_ttl_takeover() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "no-poison"
+run = "test ! -f POISON"
+"#,
+    );
+    f.commit_branch("bad-fix", &[("POISON", "boom\n")]);
+    let sub = f.mq_json(&["submit", "--branch", "bad-fix", "--name", "bad-fix"]);
+    let bad_id = sub["id"].as_str().unwrap().to_string();
+    let _ = f.mq_json(&["drain", "--once", "--push"]);
+
+    // Spawn 6 concurrent OS threads racing to claim the single quarantined failure.
+    let work = f.work.clone();
+    let handles: Vec<_> = (0..6)
+        .map(|idx| {
+            let dir = work.clone();
+            std::thread::spawn(move || {
+                let owner = format!("agent-{idx}");
+                let out = Command::new(bin())
+                    .current_dir(&dir)
+                    .args(["--json", "claim", "--next", "--owner", &owner, "--ttl", "1"])
+                    .output()
+                    .unwrap();
+                let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+                (out.status.code().unwrap_or(-1), val)
+            })
+        })
+        .collect();
+
+    let results: Vec<(i32, Value)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winners: Vec<_> = results.iter().filter(|(code, v)| *code == 0 && v["status"] == "claimed").collect();
+    let losers: Vec<_> = results.iter().filter(|(code, _)| *code == 1).collect();
+    assert_eq!(winners.len(), 1, "exactly 1 concurrent agent must win CAS claim: {results:?}");
+    assert_eq!(losers.len(), 5, "all 5 losing agents must exit 1: {results:?}");
+    assert_eq!(winners[0].1["failure"]["item_id"], bad_id);
+
+    // Wait for the 1s TTL to expire, then a second agent steals the expired lease atomically.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let (code, stdout, stderr) = f.mq(&["--json", "claim", &bad_id, "--owner", "agent-takeover", "--ttl", "60"]);
+    assert_eq!(code, 0, "expired lease must be stealable: stdout={stdout} stderr={stderr}");
+    let stolen: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(stolen["status"], "claimed");
+    assert_eq!(stolen["lease"]["owner"], "agent-takeover");
+
+    // Replacing the failed item with a fixed submit releases both claim and failure card.
+    f.commit_branch("good-fix", &[("fixed.txt", "ok\n")]);
+    let _ = f.mq_json(&["submit", "--branch", "good-fix", "--name", "good-fix", "--replaces", &bad_id]);
+    let fails = f.mq_json(&["failures", "--all"]);
+    assert_eq!(fails.as_array().unwrap().len(), 0, "replaced failure must be cleared");
+}

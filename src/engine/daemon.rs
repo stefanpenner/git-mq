@@ -26,8 +26,178 @@ pub struct SubmitOptions {
     pub name: Option<String>,
     pub priority: Priority,
     pub after: Vec<String>,
+    pub replaces: Option<String>,
     pub local_only: bool,
     pub allow_dirty: bool,
+}
+
+/// Active or expired lease stored as a commit under `refs/mq/claimed/<id>`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ClaimLease {
+    pub item_id: String,
+    pub owner: String,
+    pub claimed_at: u64,
+    pub expires_at: u64,
+    #[serde(default)]
+    pub lease_sha: String,
+}
+
+/// Structured outcome of `git mq claim`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ClaimReport {
+    pub status: String,
+    pub lease: Option<ClaimLease>,
+    pub failure: Option<FailureReport>,
+    pub next_action: String,
+}
+
+/// Read the current lease on `item_id`, if any (syncing remote claimed refs first).
+pub fn read_claim(
+    repo: &GitRepo,
+    cfg: &MqConfig,
+    remote: Option<&str>,
+    item_id: &str,
+) -> Option<ClaimLease> {
+    let ref_name = format!("{}{item_id}", cfg.queue.normalized_claimed_prefix());
+    if let Some(rem) = remote {
+        repo.fetch_ref_prefix(rem, &cfg.queue.normalized_claimed_prefix());
+    }
+    let (sha, body) = repo.read_lease_ref(&ref_name)?;
+    let mut lease: ClaimLease = serde_json::from_str(&body).ok()?;
+    lease.lease_sha = sha;
+    Some(lease)
+}
+
+/// True when `item_id` currently has an unexpired active claim.
+pub fn has_active_claim(
+    repo: &GitRepo,
+    cfg: &MqConfig,
+    remote: Option<&str>,
+    item_id: &str,
+    now: u64,
+) -> bool {
+    read_claim(repo, cfg, remote, item_id)
+        .map(|l| l.expires_at > now)
+        .unwrap_or(false)
+}
+
+/// Atomically claim one quarantined failure (specific `id` or oldest unclaimed `--next`).
+/// Mirrors `formal/tla/ClaimLease.tla`: CAS create on fresh, CAS steal on expired TTL.
+pub fn claim_failure(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    id: Option<&str>,
+    owner: &str,
+    ttl_secs: u64,
+    local_only: bool,
+) -> Result<ClaimReport> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let remote = effective_remote(repo, &cfg, local_only);
+    let claimed_prefix = cfg.queue.normalized_claimed_prefix();
+    if let Some(rem) = remote.as_deref() {
+        repo.fetch_ref_prefix(rem, &claimed_prefix);
+    }
+
+    let failures = load_failures(paths)?;
+    let candidates: Vec<FailureReport> = match id {
+        Some(target) => failures.into_iter().filter(|f| f.item_id == target).collect(),
+        None => failures,
+    };
+    if candidates.is_empty() {
+        return Ok(ClaimReport {
+            status: "none_available".into(),
+            lease: None,
+            failure: None,
+            next_action: "No quarantined failures available to claim.".into(),
+        });
+    }
+
+    let now = now_unix();
+    let ttl = ttl_secs.max(1);
+    let mut last_owner: Option<ClaimLease> = None;
+
+    for fail in candidates {
+        let ref_name = format!("{claimed_prefix}{}", fail.item_id);
+        let existing = repo.read_lease_ref(&ref_name).and_then(|(sha, body)| {
+            serde_json::from_str::<ClaimLease>(&body).ok().map(|mut l| {
+                l.lease_sha = sha;
+                l
+            })
+        });
+
+        let expected_old = match existing {
+            Some(ref cur) if cur.expires_at > now => {
+                last_owner = Some(cur.clone());
+                continue;
+            }
+            Some(ref expired) => Some(expired.lease_sha.as_str()),
+            None => None,
+        };
+
+        let mut lease = ClaimLease {
+            item_id: fail.item_id.clone(),
+            owner: owner.to_string(),
+            claimed_at: now,
+            expires_at: now.saturating_add(ttl),
+            lease_sha: String::new(),
+        };
+        let payload = serde_json::to_string(&lease)?;
+        let commit_sha = repo.create_lease_commit(&payload)?;
+        if repo.cas_update_ref(remote.as_deref(), &ref_name, &commit_sha, expected_old)? {
+            lease.lease_sha = commit_sha;
+            let _ = append_event(
+                paths,
+                &EventRecord {
+                    ts: now,
+                    kind: "claimed".into(),
+                    item_id: Some(fail.item_id.clone()),
+                    batch_number: None,
+                    sha: Some(fail.sha.clone()),
+                    duration_secs: None,
+                    detail: Some(format!("owner={owner} ttl={ttl}s")),
+                },
+            );
+            let next_action = format!(
+                "{} Then run `git mq submit --replaces {} --name {}`.",
+                fail.retry_command, fail.item_id, fail.slug
+            );
+            return Ok(ClaimReport {
+                status: "claimed".into(),
+                lease: Some(lease),
+                failure: Some(fail),
+                next_action,
+            });
+        }
+        // Lost the CAS race to another concurrent fixer; refresh and continue.
+        if let Some(rem) = remote.as_deref() {
+            repo.fetch_ref_prefix(rem, &claimed_prefix);
+        }
+        if let Some((sha, body)) = repo.read_lease_ref(&ref_name) {
+            if let Ok(mut cur) = serde_json::from_str::<ClaimLease>(&body) {
+                cur.lease_sha = sha;
+                last_owner = Some(cur);
+            }
+        }
+    }
+
+    if let Some(cur) = last_owner {
+        Ok(ClaimReport {
+            status: "already_claimed".into(),
+            lease: Some(cur.clone()),
+            failure: None,
+            next_action: format!(
+                "Item '{}' is actively claimed by '{}' until unix {}. Pick another task.",
+                cur.item_id, cur.owner, cur.expires_at
+            ),
+        })
+    } else {
+        Ok(ClaimReport {
+            status: "none_available".into(),
+            lease: None,
+            failure: None,
+            next_action: "No unclaimed failures remain.".into(),
+        })
+    }
 }
 
 /// Load `state.json` from `<git-common-dir>/mq/state.json` or initialize a clean default.
@@ -259,8 +429,22 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
 
     repo.publish_queue_ref(remote.as_deref(), &ref_name, &sha)?;
 
+    if let Some(ref old_id) = opts.replaces {
+        let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
+        let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
+        let _ = repo.delete_ref(remote.as_deref(), &old_failed);
+        let _ = repo.delete_ref(remote.as_deref(), &old_claimed);
+        let _ = fs::remove_file(paths.failure_path(old_id));
+    }
+
     let _lock = DrainLock::acquire_blocking(paths)?;
     let mut state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
+    if let Some(ref old_id) = opts.replaces {
+        if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
+            old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
+            old_item.failure_summary = Some(format!("replaced by {id}"));
+        }
+    }
 
     let item = QueueItem {
         id: id.clone(),
@@ -322,8 +506,11 @@ pub fn retry_item(
         .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
 
     let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+    let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
     repo.publish_queue_ref(remote.as_deref(), &item.ref_name, &item.sha)?;
     repo.delete_ref(remote.as_deref(), &failed_ref)?;
+    let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
+    let _ = fs::remove_file(paths.failure_path(&item.id));
 
     item.state = ItemState::Queued;
     item.finished_at = None;
@@ -368,8 +555,10 @@ pub fn cancel_item(
         .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
 
     let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+    let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
     repo.delete_ref(remote.as_deref(), &item.ref_name)?;
     repo.delete_ref(remote.as_deref(), &failed_ref)?;
+    let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
     let _ = fs::remove_file(paths.failure_path(&item.id));
     item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
     item.finished_at = Some(now_unix());

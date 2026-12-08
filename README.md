@@ -108,11 +108,11 @@ Every command writes compact JSON when stdout is not a TTY.
 2. Run `git mq submit --name <slug>` to enqueue your commit.
 3. Run `git mq watch <id>` to wait for land or quarantine.
 4. Run `git mq status` to read queue state, `behind_target`, and `next_action` (run `git mq sync` to rebase).
-5. Run `git mq failures --latest` to read a <=2 KB failure card with `retry_command`.
+5. Run `git mq claim --next --owner <agent>` to atomically lease one failure card (`<=2 KB`), fix it, and run `git mq submit --replaces <id>` (or `git mq discard <id>`).
 ```
 
 Run `git mq mcp` to expose queue tools over stdio JSON-RPC 2.0.
-The server provides `mq_submit`, `mq_status`, `mq_sync`, `mq_failures`, `mq_stats`, `mq_retry`, and `mq_cancel`.
+The server provides `mq_submit`, `mq_status`, `mq_sync`, `mq_claim`, `mq_failures`, `mq_stats`, `mq_retry`, and `mq_cancel`.
 
 ## How Local Agents Pick Up Landed Changes
 
@@ -145,6 +145,9 @@ Proofs cover bisect termination, item conservation, monotonic soundness, semanti
 
 `formal/tla/MergeQueue.tla` checks concurrency and crash safety in TLC.
 The model checks `flock` exclusion, `SIGKILL` crashes, atomic pushes, trusted config reads, `--after` dependencies, and liveness.
+
+`formal/tla/ClaimLease.tla` checks multi-agent failure claims in TLC.
+The model proves at most one active fixer holds a lease per failure, stale fixers cannot overwrite stolen leases, and TTL expiry guarantees recovery after a fixer crash.
 
 ```sh
 ./formal/verify.sh

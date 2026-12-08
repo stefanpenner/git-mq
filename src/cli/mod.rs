@@ -40,12 +40,27 @@ pub enum Command {
     },
     /// Show latency, failure-rate, conflict-rate, and throughput metrics.
     Stats,
-    /// Print <=2 KB failure cards for quarantined items.
+    /// Print <=2 KB failure cards for quarantined items (hides actively claimed unless --all).
     Failures {
         #[arg(long)]
         latest: bool,
         #[arg(long)]
         id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Atomically claim a quarantined failure via Git CAS lease (prevents duplicate fixer work).
+    Claim {
+        /// Specific failure ID to claim (omit or pass --next for oldest unclaimed failure).
+        id: Option<String>,
+        #[arg(long)]
+        next: bool,
+        #[arg(long, default_value = "agent")]
+        owner: String,
+        #[arg(long, default_value_t = 1800)]
+        ttl: u64,
+        #[arg(long)]
+        local_only: bool,
     },
     /// Re-enqueue a quarantined item.
     Retry {
@@ -91,6 +106,8 @@ pub struct SubmitArgs {
     pub priority: String,
     #[arg(long)]
     pub after: Vec<String>,
+    #[arg(long)]
+    pub replaces: Option<String>,
     #[arg(long)]
     pub local_only: bool,
     #[arg(long)]
