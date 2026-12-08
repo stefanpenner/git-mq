@@ -5,20 +5,32 @@
 
 **Shift merge queues left.**
 
-`git-mq` is a zero-token, git-native, formally verified merge queue for parallel coding agents and humans.
-It stores queue state in Git refs (`refs/mq/*`).
-It tests candidate commits in batches on one persistent warm worktree.
-It bisects failures automatically and pushes passing commits atomically to your target branch.
+Git worktrees let parallel coding agents write code without overwriting each other's files, but every branch still collides at `main`.
+Without a local merge queue, teams pay in two ways: agents burn tokens polling builds, rebasing, and coordinating merge slots — or two branches that pass alone break `main` when combined.
+`git-mq` moves the merge queue left, directly into Git (`refs/mq/*`).
+Each agent commits, runs `git mq submit`, and moves to its next task.
+One zero-token Rust runner stacks batches in a persistent warm worktree, runs your gates once, bisects failures automatically, and pushes passing work atomically.
 
 ```text
   agent worktrees ──► git mq submit ──► refs/mq/queue/*
                                                │
-                                    git mq drain --once
+                                    git mq drain --once --push
                                                │
                            [warm worktree + DAG gates from target .mq.toml]
                                      ├── PASS ──► git push --atomic target
                                      └── FAIL ──► binary bisect ──► land good, quarantine culprit (<=2 KB failure.json)
 ```
+
+## Impact: Without vs. With `git-mq`
+
+| Dimension | Without `git-mq` | With `git-mq` |
+|---|---|---|
+| **LLM tokens spent landing** | High — boss/worker agents poll logs, negotiate locks, and re-rebase on races. | **Zero** — agents run `git mq submit` and stop; deterministic code owns landing. |
+| **Full test runs per 4 branches** | 4 sequential runs (or broken `main` when skipped). | **1 batched run** on the combined result. |
+| **Build cache warmth** | Cold analysis cache in every ephemeral worktree or cloud runner. | **1 persistent warm worktree** reuses incremental build graphs across batches. |
+| **Semantic conflicts (`A` passes, `B` passes, `A+B` breaks)** | Breaks `main` after merge. | Caught before push; bisect lands `A` and quarantines `B` cleanly. |
+| **Failure handoff to agents** | Agent tails multi-MB logs to guess what broke. | Emits one `<=2 KB` `failure.json` with `failing_gate`, `repro_cmd`, and `retry_command`. |
+| **Infrastructure required** | Hosted SaaS, GitHub App, Enterprise plan, or local SQLite DB. | **None** — single Rust binary + Git refs (`refs/mq/*`). |
 
 ## Install and Quickstart
 
@@ -55,6 +67,34 @@ run = "cargo test"
 needs = ["lint"]
 paths = ["src/**", "tests/**", "Cargo.toml"]
 retry_exit_codes = [75]
+max_retries = 2
+```
+
+## Bonus: Pairing With a Build/Test Compute Cloud
+
+If you use a remote build and test fabric — such as Bazel RBE (Buildbarn, BuildBuddy, NativeLink), Buck2, Turborepo Remote Cache, or `sccache` — `git-mq` acts as its zero-token admission controller:
+
+- **Warm local graph + parallel remote workers:** The persistent worktree keeps local analysis caches (such as Bazel Skyframe) hot between batches while remote workers fan out compiles and tests in parallel.
+- **Transient cluster errors never blame code:** Configure `retry_exit_codes` (for example Bazel exits `34` and `36` for transient gRPC/CAS blips) so `git-mq` retries with backoff instead of bisecting a healthy batch.
+- **Amortize expensive multi-platform gates:** Cross-platform Linux, macOS, and Windows RBE suites run once per 4-branch batch instead of once per agent commit.
+
+```toml
+[queue]
+target_branch = "master"
+batch_size = 4
+adaptive_batch = true
+
+[[gates]]
+name = "audit"
+run = "bazel run --config=strict //tools:audit"
+
+[[gates]]
+name = "rbe-verify"
+run = "bazel test --config=remote-exec --config=strict //..."
+needs = ["audit"]
+timeout_secs = 1800
+summary_env = "MQ_SUMMARY_JSON"
+retry_exit_codes = [34, 36, 75]
 max_retries = 2
 ```
 
