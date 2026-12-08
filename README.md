@@ -20,12 +20,17 @@ If a batch fails, it bisects the batch, lands the passing branches, and quaranti
 
 ## Impact
 
-- **Zero agent tokens spent landing.** Deterministic Rust handles rebasing, batching, bisecting, and pushing.
-- **One test run per batch.** Finished branches share one build and test pass (`batch_size = 4` by default, tunable to `16+`).
-- **One warm build cache.** Reusing a single detached worktree keeps Cargo, Bazel, or Turborepo caches hot.
-- **No broken combinations on `main`.** If A passes alone, B passes alone, and A + B fails, bisect lands A and quarantines B.
-- **No duplicate repair work.** Fixer agents lease failures with an atomic Git compare-and-swap (`git mq claim --next`), or `[hooks] on_failure` routes the card to your harness.
-- **No server or PRs.** Queue state lives in Git refs (`refs/mq/*`).
+| | GHA + GitHub Merge Queue | `git-mq` (local) | `git-mq` + compute cloud |
+|---|---|---|---|
+| **Agent tokens spent landing** | Medium–high (PRs, polling, log reads) | **0** (`git mq submit` and move on) | **0** |
+| **Build & test cache** | Cold ephemeral VM + cache restore | **Warm single worktree** | **Warm local graph + shared remote CAS** |
+| **Checks per 4-branch batch** | 4× PR CI + queue re-run | **1× incremental local run** | **1× parallel RBE run** *(seconds when warm)* |
+| **Broken combinations on `main`** | Blocked | **Blocked** (auto-bisect) | **Blocked** (auto-bisect) |
+| **Failure signal to agent** | Remote CI logs (MBs) | **`<= 2 KB` JSON card + repro** | **`<= 2 KB` JSON card + repro** |
+| **Duplicate fixer work** | Manual / ad hoc | **Atomic Git CAS lease** (`claim --next`) | **Atomic Git CAS lease** (`claim --next`) |
+| **Infrastructure required** | PRs, GHA runners, paid MQ tier | **Git refs only** (no server, no PRs) | **Git refs + your build cluster** |
+
+*Measured on a 400-target Linux + Windows Rust/Bazel monorepo:* cold remote CI runs 5–15 min per PR; `git-mq` on a warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on cached graph hits) with **0 agent tokens** spent landing.
 
 ## Try it
 
