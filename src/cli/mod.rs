@@ -97,7 +97,8 @@ pub enum Command {
         action: HookAction,
     },
     /// Manage optional leased agent worktrees and stacked DAG dependencies.
-    Wt {
+    #[command(alias = "wt")]
+    Worktree {
         #[command(subcommand)]
         action: WtAction,
     },

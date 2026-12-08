@@ -95,7 +95,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         }
         Command::Doctor => cmd_doctor(&repo, &paths, json),
         Command::Hook { action } => cmd_hook(&repo, &paths, action, json),
-        Command::Wt { action } => cmd_wt(&repo, &paths, action, json),
+        Command::Worktree { action } => cmd_wt(&repo, &paths, action, json),
         Command::Mcp => {
             crate::cli::mcp::serve_stdio(&repo, &paths)?;
             Ok(0)

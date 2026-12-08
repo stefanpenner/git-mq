@@ -12,7 +12,7 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
 | Cloud workflow | Local workflow (`git-mq`) |
 |---|---|
 | Open a PR, wait for cold CI (5–15 min) | `git mq submit` (local ref, ~50 ms conflict check) |
-| Stacked PRs | `git mq wt new api --from auth` (stacked worktree, lands in order) |
+| Stacked PRs | `git mq worktree new api --from auth` (stacked worktree, lands in order) |
 | GitHub Merge Queue | `git mq drain` (batches 4–16+ branches on 1 warm worktree) |
 | Poll CI logs, clean up stale branches | `<= 2 KB` failure cards (`git mq claim`), worktrees cleaned up on land |
 
@@ -52,18 +52,18 @@ git mq ui                     # TUI: d drain, p pause, b bisect, l logs, f failu
 
 ## Stacked worktrees (optional)
 
-If you manage worktrees yourself, skip this. `git mq wt` does nothing unless you use it.
+If you manage worktrees yourself, skip this. `git mq worktree` (short alias: `git mq wt`) does nothing unless you use it.
 
-For stacked branches or agent checkouts that tend to pile up on disk, `git mq wt` tracks worktrees as TTL leases with a landing DAG by workspace name:
+For stacked branches or agent checkouts that tend to pile up on disk, `git mq worktree` tracks worktrees as TTL leases with a landing DAG by workspace name:
 
 ```sh
-git mq wt new auth --ttl 1800               # create leased worktree
-git mq wt new api --from auth               # stack on auth (implies --after auth)
-git mq wt new ui --from auth --from api     # diamond merge-base across both parents
-git mq wt dag                               # show live worktree + queue DAG
-git mq wt renew [name]                      # extend lease TTL (also renewed by status/sync)
-git mq wt adopt --scan                      # reap landed worktrees, turn dirty ones into claimable cards
-git mq wt rm <name> --archive               # snapshot to refs/mq/archived/<name>, then delete worktree
+git mq worktree new auth --ttl 1800               # create leased worktree
+git mq worktree new api --from auth               # stack on auth (implies --after auth)
+git mq worktree new ui --from auth --from api     # diamond merge-base across both parents
+git mq worktree dag                               # show live worktree + queue DAG
+git mq worktree renew [name]                      # extend lease TTL (also renewed by status/sync)
+git mq worktree adopt --scan                      # reap landed worktrees, turn dirty ones into claimable cards
+git mq worktree rm <name> --archive               # snapshot to refs/mq/archived/<name>, then delete worktree
 ```
 
 How it fits together:
@@ -91,7 +91,7 @@ adaptive_batch = true
 auto_drain = false      # true: spawn a background drain on submit when idle
 direct_push = "block"   # "block" (default), "block_during_drain", or "allow"
 
-[worktrees]             # optional (only used by `git mq wt`)
+[worktrees]             # optional (only used by `git mq worktree`)
 dir = ".worktrees"
 default_ttl_secs = 1800
 protect = []
