@@ -3,34 +3,18 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A Git-based, local-first merge queue with stacked worktrees.**
+**Local PRs, stacked worktrees, and a merge queue — stored in Git refs, for your coding agents.**
 
-Running parallel coding agents across Git worktrees solves file conflicts, not integration.
-You either let agents race to rebase and push directly to `main` (and watch two green branches break each other), or you route every branch through PRs and GitHub Actions — where cold runners, cache restores, and cloud queue waits add minutes and CI cost to every landing.
+Imagine having PRs, stacked PRs, and a merge queue locally for your agents — without cold CI VMs burning credits, agents polling megabytes of logs, or branches racing `main` and breaking each other.
 
-`git-mq` runs the merge queue where your code already lives, scaling cleanly from a handful of agents to a large fleet:
+| Cloud / human workflow | Local agent workflow (`git-mq`) |
+|---|---|
+| Open a PR + cold CI (5–15 min) | `git mq submit` (~50 ms conflict preflight, local ref) |
+| Stacked PRs | `git mq wt new api --from auth` (named DAG, survives `amend`/`reset`) |
+| GitHub Merge Queue | `git mq drain` (1 warm worktree, 4–16+ batch in 2–90 s, auto-bisect) |
+| Poll MB logs / stale branches | `<= 2 KB` claimable cards (`git mq claim --next`), auto-reap on land |
 
-- **Queue state stays local in Git (`refs/mq/*`).** No database, no hosted service, no PR ceremony, and no scratch-ref chatter on `origin` — only verified `main` is pushed.
-- **One warm worktree runs the checks.** Incremental build caches stay hot between batches instead of starting cold on ephemeral VMs.
-- **Easy to back with a build farm.** Gates are plain shell commands — point one at Bazel RBE, Buck2, or a remote test cluster so a whole batch of branches shares one parallel, multi-platform run.
-- **Speculative batching with auto-bisect.** Passing branches land together in one atomic push; a bad commit gets isolated without blocking its siblings.
-- **Stacked worktrees (`git mq wt`, optional).** Lease dependent worktrees (`--from`, `--after`) into a landing DAG that survives `amend`/`reset`, auto-reaps on land, and turns abandoned checkouts into `<= 2 KB` claimable cards.
-
-| | GitHub Actions + Merge Queue | `git-mq` |
-|---|---|---|
-| **Landing overhead** | minutes | **ms** |
-| **Verify a batch (4–16+ branches)** | minutes – tens of minutes | **seconds – minutes** |
-| **Infrastructure cost** | GHA minutes + MQ tier | **$0** (Git refs) |
-| **Agent landing overhead** | PR polling + MB logs | **0 tokens, `<= 2 KB` card** |
-
-*Measured on a 400-target Linux + Windows Rust/Bazel repo:* cold CI takes 5–15 min per PR; `git-mq` on one warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on warm cache hits).
-
-## When a batch fails
-
-1. **Auto-bisect.** `git-mq` bisects the failing batch, lands every passing branch onto `main`, and isolates the single commit that broke.
-2. **Quarantine with context.** The culprit moves to `refs/mq/failed/<id>` alongside a `<= 2 KB` JSON failure card containing the failing gate, repro command, bounded error tail, and the submitter's `--owner` / `--session` (`MQ_OWNER` / `MQ_SESSION`) metadata.
-3. **Single-owner handoff.** Either `[hooks] on_fail` wakes or resumes the original agent session (`MQ_SESSION`), or any idle fixer claims the failure atomically via `git mq claim --next --owner <agent>` (a TLA+-verified Git compare-and-swap lease with TTL takeover if a fixer crashes) and receives both the error card and the original session ID.
-4. **Fix or drop.** The fixer lands a replacement (`git mq submit --replaces <id>`) or drops the branch (`git mq discard <id>`), clearing the failure ref and claim automatically.
+*Measured on a 400-target Linux + Windows Rust/Bazel repo:* cold CI takes 5–15 min per PR; `git-mq` on one warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on warm cache hits), with `$0` queue infrastructure and only verified `main` pushed to `origin`.
 
 ## Try it
 
@@ -63,6 +47,31 @@ For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`. Commit `.mq.tom
 git mq drain --once --push    # test one batch, bisect if red, push atomically
 git mq ui                     # live TUI: d drain, p pause, b bisect, l logs, f failure, r retry, x discard
 ```
+
+## Stacked worktrees (optional)
+
+Repos that only want the merge queue can ignore this section completely — `git mq wt` is strictly opt-in and leaves zero state behind unless used.
+
+When coordinating parallel agent worktrees or stacked branches (`b --from a`, diamond `c --from a --from b`), `git mq wt` adds TTL-leased worktrees, cut-point refs (`refs/mq/base/<name>`), lossless archiving (`refs/mq/archived/<name>`), and unified abandonment recovery:
+
+```sh
+git mq wt new auth --ttl 1800                       # create leased worktree in .worktrees/auth
+git mq wt new api --from auth                       # stack on auth (auto-adds named DAG dep)
+git mq wt new ui --from auth --from api             # diamond merge-base across multiple parents
+git mq wt dag                                       # inspect live worktree + queue dependency DAG
+git mq wt renew [name]                              # extend lease TTL (also auto-renewed by status/sync)
+git mq wt adopt --scan                              # prune missing, reap landed clean, surface dirty as Claimable
+git mq wt rm <name> --archive                       # snapshot staged/unstaged/untracked to refs/mq/archived/<name> first
+```
+
+Inside a leased worktree, `git mq sync` restacks via `git rebase --onto` against live parent tips (or target once landed), `git mq submit` enforces cut-point ancestry and auto-wires named DAG dependencies, `git mq drain` sweeps expired leases (auto-reaping empty ones and turning dirty/unlanded ones into `<= 2 KB` claimable cards for `git mq claim --next`) and auto-reaps clean worktrees once landed. Configure `[worktrees]` (`dir`, `default_ttl_secs`, `protect`) and `[hooks]` (`on_prune`, `on_abandon`) in `.mq.toml`.
+
+## When a batch fails
+
+1. **Auto-bisect.** `git-mq` bisects the failing batch, lands every passing branch onto `main`, and isolates the single commit that broke.
+2. **Quarantine with context.** The culprit moves to `refs/mq/failed/<id>` alongside a `<= 2 KB` JSON failure card containing the failing gate, repro command, bounded error tail, and the submitter's `--owner` / `--session` (`MQ_OWNER` / `MQ_SESSION`) metadata.
+3. **Single-owner handoff.** Either `[hooks] on_fail` wakes or resumes the original agent session (`MQ_SESSION`), or any idle fixer claims the failure atomically via `git mq claim --next --owner <agent>` (a TLA+-verified Git compare-and-swap lease with TTL takeover if a fixer crashes) and receives both the error card and the original session ID.
+4. **Fix or drop.** The fixer lands a replacement (`git mq submit --replaces <id>`) or drops the branch (`git mq discard <id>`), clearing the failure ref and claim automatically.
 
 ## Config (`.mq.toml`)
 
@@ -132,24 +141,6 @@ queue_sync = "remote"
 - **What works today:** `submit`, `drain`, `retry`, `cancel`, and `claim` sync `refs/mq/queue/*`, `refs/mq/failed/*`, and atomic CAS `refs/mq/claimed/*` over `origin`, while still keeping `main` safe with `--force-with-lease`.
 - **Trade-offs vs. local:** adds `~300–800 ms` SSH/HTTPS push latency on `submit`/`claim`, requires network access, and writes ephemeral `refs/mq/*` refs to `origin`. Submission metadata (`priority`, `--after`, `--session`) and `<= 2 KB` failure cards are still local-only today.
 - **Where multi-machine could go:** See [PR #1](https://github.com/stefanpenner/git-mq/pull/1) for the full multi-machine RFC covering shared `refs/mq/meta/*` and `refs/mq/card/*`, failover `refs/mq/runner/lease`, LAN Git mirror scaling (`queue_remote`), and throughput math.
-
-## Stacked worktrees (optional)
-
-Repos that only want the merge queue can ignore this section completely — `git mq wt` is strictly opt-in and leaves zero state behind unless used.
-
-When coordinating parallel agent worktrees or stacked branches (`b --from a`, diamond `c --from a --from b`), `git mq wt` adds TTL-leased worktrees, cut-point refs (`refs/mq/base/<name>`), lossless archiving (`refs/mq/archived/<name>`), and unified abandonment recovery:
-
-```sh
-git mq wt new auth --ttl 1800                       # create leased worktree in .worktrees/auth
-git mq wt new api --from auth                       # stack on auth (auto-adds named DAG dep)
-git mq wt new ui --from auth --from api             # diamond merge-base across multiple parents
-git mq wt dag                                       # inspect live worktree + queue dependency DAG
-git mq wt renew [name]                              # extend lease TTL (also auto-renewed by status/sync)
-git mq wt adopt --scan                              # prune missing, reap landed clean, surface dirty as Claimable
-git mq wt rm <name> --archive                       # snapshot staged/unstaged/untracked to refs/mq/archived/<name> first
-```
-
-Inside a leased worktree, `git mq sync` restacks via `git rebase --onto` against live parent tips (or target once landed), `git mq submit` enforces cut-point ancestry and auto-wires named DAG dependencies, `git mq drain` sweeps expired leases (auto-reaping empty ones and turning dirty/unlanded ones into `<= 2 KB` claimable cards for `git mq claim --next`) and auto-reaps clean worktrees once landed. Configure `[worktrees]` (`dir`, `default_ttl_secs`, `protect`) and `[hooks]` (`on_prune`, `on_abandon`) in `.mq.toml`.
 
 ## Formal verification
 
