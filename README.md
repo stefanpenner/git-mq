@@ -7,30 +7,29 @@ Git worktrees stop parallel coding agents from overwriting each other's files.
 They do not stop those branches from colliding at `main`.
 
 When ten, fifty, or a hundred agents work in parallel, integration becomes the bottleneck.
-Either agents burn tokens rebasing, polling builds, and fighting to push.
-Or they skip testing combined changes, and branches that pass alone break `main` together.
+Agents either stall rebasing and fighting to push, or skip combined checks and break `main`.
 
-GitHub Actions and GitHub Merge Queue run after the fact, on cold remote runners behind PRs and cloud queues.
-When agents land dozens of commits an hour, waiting on PRs and cold CI stalls the fleet and burns tokens polling remote logs.
+GitHub Actions and GitHub Merge Queue run late, on cold ephemeral VMs behind PRs and cloud queues.
+At dozens of commits per hour, cold runners and PR round-trips choke throughput and rack up CI cost.
 
-`git-mq` moves the merge queue left, into Git itself.
+`git-mq` is a fast, low-cost merge queue built directly on Git refs.
 An agent finishes a branch, runs `git mq submit`, and moves on.
-One runner applies queued branches onto a single warm worktree, runs your checks once for the batch, and pushes atomically to `main`.
+One runner replays queued branches onto a single warm worktree, verifies the batch once (locally or on your build farm), and pushes atomically to `main`.
 If a batch fails, it bisects the batch, lands the passing branches, and quarantines the one commit that broke with a 2 KB JSON failure card.
 
 ## Impact
 
-| | GHA + GitHub Merge Queue | `git-mq` (local) | `git-mq` + compute cloud |
+| | GHA + GitHub Merge Queue | `git-mq` (local) | `git-mq` + build farm (RBE / Buck2) |
 |---|---|---|---|
-| **Agent tokens spent landing** | Medium–high (PRs, polling, log reads) | **0** (`git mq submit` and move on) | **0** |
-| **Build & test cache** | Cold ephemeral VM + cache restore | **Warm single worktree** | **Warm local graph + shared remote CAS** |
-| **Checks per 4-branch batch** | 4× PR CI + queue re-run | **1× incremental local run** | **1× parallel RBE run** *(seconds when warm)* |
+| **Build & test runner** | Cold ephemeral VM + cache restore | **One super-warm worktree** | **Warm local graph + parallel remote workers** |
+| **Checks per 4-branch batch** | 4× PR CI + queue re-run | **1× incremental run** | **1× parallel farm run** *(seconds when warm)* |
+| **Cost & infrastructure** | PRs, GHA minutes, paid MQ tier | **Git refs only** (free, local) | **Git refs + your existing cluster** |
 | **Broken combinations on `main`** | Blocked | **Blocked** (auto-bisect) | **Blocked** (auto-bisect) |
-| **Failure signal to agent** | Remote CI logs (MBs) | **`<= 2 KB` JSON card + repro** | **`<= 2 KB` JSON card + repro** |
-| **Duplicate fixer work** | Manual / ad hoc | **Atomic Git CAS lease** (`claim --next`) | **Atomic Git CAS lease** (`claim --next`) |
-| **Infrastructure required** | PRs, GHA runners, paid MQ tier | **Git refs only** (no server, no PRs) | **Git refs + your build cluster** |
+| **Failure handoff** | Remote CI logs (MBs) | **`<= 2 KB` JSON card + repro** | **`<= 2 KB` JSON card + repro** |
+| **Duplicate repair work** | Manual / ad hoc | **Atomic Git CAS lease** (`claim --next`) | **Atomic Git CAS lease** (`claim --next`) |
+| **Bonus: agent tokens spent landing** | Polling, rebasing, reading CI logs | **0** (`submit` and move on) | **0** |
 
-*Measured on a 400-target Linux + Windows Rust/Bazel monorepo:* cold remote CI runs 5–15 min per PR; `git-mq` on a warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on cached graph hits) with **0 agent tokens** spent landing.
+*Measured on a 400-target Linux + Windows Rust/Bazel monorepo:* cold CI takes 5–15 min per PR; `git-mq` on one warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on warm cache hits).
 
 ## Try it
 
