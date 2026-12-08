@@ -10,14 +10,14 @@ You either let agents race to rebase and push directly to `main` (and watch two 
 
 `git-mq` runs the merge queue where your code already lives, scaling cleanly from a handful of agents to a large fleet:
 
-- **Queue state lives in Git (`refs/mq/*`).** No database, no hosted service, no PR ceremony.
+- **Queue state stays local in Git (`refs/mq/*`).** No database, no hosted service, no PR ceremony, and no scratch-ref chatter on `origin` — only verified `main` is pushed.
 - **One warm worktree runs the checks.** Incremental build caches stay hot between batches instead of starting cold on ephemeral VMs.
 - **Easy to back with a build farm.** Gates are plain shell commands — point one at Bazel RBE, Buck2, or a remote test cluster so a whole batch of branches shares one parallel, multi-platform run.
 - **Speculative batching with auto-bisect.** Passing branches land together in one atomic push; a bad commit gets isolated without blocking its siblings.
 
 | | GitHub Actions + Merge Queue | `git-mq` |
 |---|---|---|
-| **Landing overhead** | minutes | **ms – seconds** |
+| **Landing overhead** | minutes | **ms** |
 | **Verify a batch (4–16+ branches)** | minutes – tens of minutes | **seconds – minutes** |
 | **Infrastructure cost** | GHA minutes + MQ tier | **$0** (Git refs) |
 | **Agent landing overhead** | PR polling + MB logs | **0 tokens, `<= 2 KB` card** |
@@ -69,7 +69,6 @@ git mq ui                     # live TUI: d drain, p pause, b bisect, l logs, f 
 ```toml
 [queue]
 target_branch = "auto"
-queue_sync = "local"     # "local" (default) or "remote"
 batch_size = 4
 adaptive_batch = true
 
@@ -83,15 +82,6 @@ run = "cargo test"
 needs = ["lint"]
 paths = ["src/**", "tests/**", "Cargo.toml"]
 ```
-
-## Local vs. remote queue sync (`queue_sync`)
-
-In both modes, `git mq drain --push` fetches `origin/main` and pushes verified commits to `origin/main` atomically with `--force-with-lease`. The `queue_sync` setting controls only where ephemeral `refs/mq/*` scratch refs live:
-
-| Mode | Pros | Cons |
-|---|---|---|
-| **`queue_sync = "local"`** *(default)* | `~15 ms` submits and claims (zero network); works offline; zero `refs/mq/*` noise or rate-limit burn on GitHub; still pushes verified `main` to `origin`. | Queue and claim refs live on one machine — other machines cannot see queued items or claim failures. |
-| **`queue_sync = "remote"`** *(opt-in)* | Agents on laptops, cloud devboxes, or teammates can submit into one shared queue drained by a dedicated warm runner box; atomic Git CAS claims work across machines. | Adds `~300–800 ms` SSH/HTTPS push latency on `submit`/`claim`, requires network access, and writes ephemeral `refs/mq/*` refs to `origin`. |
 
 ## Scaling with a build farm (Bazel RBE, Buck2, remote test farms)
 
@@ -117,6 +107,21 @@ Linked Git worktrees share one `refs/remotes/origin/*` store. When `git mq drain
 - New worktrees branched from `origin/main` start current automatically.
 - Existing worktrees run `git mq sync` to rebase cleanly at any checkpoint.
 - Set `[hooks] post_land` to notify long-running workers (`MQ_LANDED_JSON`) when shared files change.
+
+## Remote mode (experimental)
+
+By default, `git-mq` keeps `refs/mq/*` strictly local (`queue_sync = "local"`): `submit` and `claim` take milliseconds with zero network access, and only verified `main` commits are pushed to `origin`.
+
+If you want agents on multiple machines (e.g., laptops or cloud devboxes) to feed one dedicated warm runner box through `origin`, opt into remote ref sync in `.mq.toml`:
+
+```toml
+[queue]
+queue_sync = "remote"
+```
+
+- **What works today:** `submit`, `drain`, `retry`, `cancel`, and `claim` sync `refs/mq/queue/*`, `refs/mq/failed/*`, and atomic CAS `refs/mq/claimed/*` over `origin`, while still keeping `main` safe with `--force-with-lease`.
+- **Trade-offs vs. local:** adds `~300–800 ms` SSH/HTTPS push latency on `submit`/`claim`, requires network access, and writes ephemeral `refs/mq/*` refs to `origin`. Submission metadata (`priority`, `--after`, `--session`) and `<= 2 KB` failure cards are still local-only today.
+- **Where multi-machine could go:** See [PR #1](https://github.com/stefanpenner/git-mq/pull/1) for the full multi-machine RFC covering shared `refs/mq/meta/*` and `refs/mq/card/*`, failover `refs/mq/runner/lease`, LAN Git mirror scaling (`queue_remote`), and throughput math.
 
 ## Formal verification
 
