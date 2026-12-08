@@ -109,6 +109,10 @@ pub struct SubmitArgs {
     #[arg(long)]
     pub replaces: Option<String>,
     #[arg(long)]
+    pub owner: Option<String>,
+    #[arg(long)]
+    pub session: Option<String>,
+    #[arg(long)]
     pub local_only: bool,
     #[arg(long)]
     pub allow_dirty: bool,

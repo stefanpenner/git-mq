@@ -22,6 +22,10 @@ pub struct FailureReport {
     pub next_action: String,
     pub log_path: String,
     pub failed_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     pub timestamp: u64,
 }
 
@@ -91,6 +95,8 @@ impl FailureReport {
         report.item_id = truncate_utf8(&self.item_id, 64);
         report.slug = truncate_utf8(&self.slug, 64);
         report.gate = truncate_utf8(&self.gate, 48);
+        report.submitted_by = self.submitted_by.as_deref().map(|s| truncate_utf8(s, 64));
+        report.session = self.session.as_deref().map(|s| truncate_utf8(s, 96));
         serde_json::to_string(&report).unwrap_or_else(|_| {
             r#"{"schema_version":1,"reason":"unknown","summary":"failure report truncated"}"#.into()
         })
@@ -128,6 +134,8 @@ mod tests {
             next_action: "Fix the failing gate and re-submit.".into(),
             log_path: "/tmp/very/long/log/path.log".into(),
             failed_ref: "refs/mq/failed/item-001".into(),
+            submitted_by: Some("worker-1".into()),
+            session: Some("agy:conv-12345".into()),
             timestamp: 1_700_000_000,
         };
         let json = huge.to_bounded_json();

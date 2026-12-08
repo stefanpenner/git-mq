@@ -184,6 +184,8 @@ mod tests {
             verify_secs: None,
             failure_summary: None,
             repro_cmd: None,
+            submitted_by: None,
+            session: None,
         }
     }
 

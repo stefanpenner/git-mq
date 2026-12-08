@@ -116,6 +116,9 @@ fn tool_definitions() -> Value {
                     "name": { "type": "string" },
                     "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
                     "after": { "type": "array", "items": { "type": "string" } },
+                    "replaces": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "session": { "type": "string" },
                     "local_only": { "type": "boolean" },
                     "allow_dirty": { "type": "boolean" }
                 }
@@ -218,6 +221,16 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                     priority: prio,
                     after,
                     replaces: args.get("replaces").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                    owner: args
+                        .get("owner")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| std::env::var("MQ_OWNER").ok().filter(|v| !v.trim().is_empty())),
+                    session: args
+                        .get("session")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty())),
                     local_only: args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false),
                     allow_dirty: args.get("allow_dirty").and_then(|v| v.as_bool()).unwrap_or(false),
                 },

@@ -450,6 +450,8 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
                 verify_secs: None,
                 failure_summary: None,
                 repro_cmd: None,
+                submitted_by: None,
+                session: None,
             });
         }
     }

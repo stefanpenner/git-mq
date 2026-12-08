@@ -27,6 +27,8 @@ pub struct SubmitOptions {
     pub priority: Priority,
     pub after: Vec<String>,
     pub replaces: Option<String>,
+    pub owner: Option<String>,
+    pub session: Option<String>,
     pub local_only: bool,
     pub allow_dirty: bool,
 }
@@ -281,19 +283,25 @@ pub fn load_failures(paths: &MqPaths) -> Result<Vec<FailureReport>> {
 
 /// Execute a configured shell hook (`pre_submit`, `post_land`, or `on_fail`).
 pub fn run_hook(cmd: &str, cwd: &Path, env_key: &str, env_val: &str) -> Result<()> {
-    let status = if cfg!(windows) {
-        Command::new("cmd")
-            .args(["/C", cmd])
-            .current_dir(cwd)
-            .env(env_key, env_val)
-            .status()?
+    run_hook_envs(cmd, cwd, &[(env_key, env_val)])
+}
+
+/// Execute a configured shell hook with multiple environment variables.
+pub fn run_hook_envs(cmd: &str, cwd: &Path, envs: &[(&str, &str)]) -> Result<()> {
+    let mut command = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
     } else {
-        Command::new("sh")
-            .args(["-c", cmd])
-            .current_dir(cwd)
-            .env(env_key, env_val)
-            .status()?
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
     };
+    command.current_dir(cwd);
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let status = command.status()?;
     if !status.success() {
         bail!("hook '{cmd}' failed with status {status}");
     }
@@ -461,6 +469,8 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         verify_secs: None,
         failure_summary: None,
         repro_cmd: None,
+        submitted_by: opts.owner.clone(),
+        session: opts.session.clone(),
     };
 
     if let Some(existing) = state.items.iter_mut().find(|i| i.id == id) {
@@ -724,6 +734,8 @@ pub fn quarantine_item(
         next_action,
         log_path: detail.log_path.clone(),
         failed_ref: failed_ref.clone(),
+        submitted_by: item.submitted_by.clone(),
+        session: item.session.clone(),
         timestamp: ts,
     };
 
@@ -751,12 +763,18 @@ pub fn quarantine_item(
     )?;
 
     if !cfg.hooks.on_fail.trim().is_empty() {
-        let _ = run_hook(
-            &cfg.hooks.on_fail,
-            repo.root(),
-            "MQ_FAILURE_JSON",
-            &fail_path.display().to_string(),
-        );
+        let fail_path_str = fail_path.display().to_string();
+        let mut envs: Vec<(&str, &str)> = vec![
+            ("MQ_FAILURE_JSON", &fail_path_str),
+            ("MQ_ITEM_ID", &item.id),
+        ];
+        if let Some(ref owner) = item.submitted_by {
+            envs.push(("MQ_SUBMITTED_BY", owner));
+        }
+        if let Some(ref session) = item.session {
+            envs.push(("MQ_SESSION", session));
+        }
+        let _ = run_hook_envs(&cfg.hooks.on_fail, repo.root(), &envs);
     }
     Ok(())
 }

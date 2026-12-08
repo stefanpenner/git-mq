@@ -25,6 +25,7 @@ impl TestRepo {
         git(tmp.path(), &["clone", bare.to_str().unwrap(), work.to_str().unwrap()]);
         git(&work, &["config", "user.name", "Test Bot"]);
         git(&work, &["config", "user.email", "bot@example.com"]);
+        git(&work, &["config", "commit.gpgsign", "false"]);
         fs::write(work.join(".mq.toml"), mq_toml).unwrap();
         fs::write(work.join("shared.txt"), "base\n").unwrap();
         git(&work, &["add", "."]);
@@ -91,6 +92,7 @@ impl TestRepo {
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .expect("run git");
@@ -637,7 +639,17 @@ run = "test ! -f POISON"
 "#,
     );
     f.commit_branch("bad-fix", &[("POISON", "boom\n")]);
-    let sub = f.mq_json(&["submit", "--branch", "bad-fix", "--name", "bad-fix"]);
+    let sub = f.mq_json(&[
+        "submit",
+        "--branch",
+        "bad-fix",
+        "--name",
+        "bad-fix",
+        "--owner",
+        "worker-alpha",
+        "--session",
+        "agy:sess-001",
+    ]);
     let bad_id = sub["id"].as_str().unwrap().to_string();
     let _ = f.mq_json(&["drain", "--once", "--push"]);
 
@@ -665,6 +677,8 @@ run = "test ! -f POISON"
     assert_eq!(winners.len(), 1, "exactly 1 concurrent agent must win CAS claim: {results:?}");
     assert_eq!(losers.len(), 5, "all 5 losing agents must exit 1: {results:?}");
     assert_eq!(winners[0].1["failure"]["item_id"], bad_id);
+    assert_eq!(winners[0].1["failure"]["submitted_by"], "worker-alpha");
+    assert_eq!(winners[0].1["failure"]["session"], "agy:sess-001");
 
     // Wait for the 1s TTL to expire, then a second agent steals the expired lease atomically.
     std::thread::sleep(std::time::Duration::from_secs(2));

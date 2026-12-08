@@ -517,7 +517,7 @@ impl GitRepo {
             .env("GIT_AUTHOR_EMAIL", "git-mq@local")
             .env("GIT_COMMITTER_NAME", "git-mq")
             .env("GIT_COMMITTER_EMAIL", "git-mq@local")
-            .args(["commit-tree", &empty_tree, "-m", payload])
+            .args(["-c", "commit.gpgsign=false", "commit-tree", &empty_tree, "-m", payload])
             .output()
             .context("spawn git commit-tree")?;
         if !out.status.success() {

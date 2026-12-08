@@ -105,6 +105,12 @@ fn cmd_init(repo: &GitRepo, verify_cmd: Option<&str>, force: bool, json: bool) -
 fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> Result<i32> {
     let priority = Priority::parse_str(&args.priority)
         .ok_or_else(|| anyhow!("invalid priority '{}' (use low|normal|high|urgent)", args.priority))?;
+    let owner = args
+        .owner
+        .or_else(|| std::env::var("MQ_OWNER").ok().filter(|v| !v.trim().is_empty()));
+    let session = args
+        .session
+        .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty()));
     let item = submit_item(
         repo,
         paths,
@@ -114,6 +120,8 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             priority,
             after: args.after,
             replaces: args.replaces,
+            owner,
+            session,
             local_only: args.local_only,
             allow_dirty: args.allow_dirty,
         },
