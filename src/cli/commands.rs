@@ -168,7 +168,12 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
     let quarantined = state
         .items
         .iter()
-        .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
+        .filter(|i| {
+            matches!(
+                i.state,
+                ItemState::Quarantined(r) if r != crate::core::state::QuarantineReason::Cancelled
+            )
+        })
         .count();
     let next_action = if behind_target > 0 && queued == 0 && quarantined == 0 {
         format!(

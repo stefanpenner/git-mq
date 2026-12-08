@@ -367,7 +367,10 @@ pub fn cancel_item(
         .find(|i| i.id == item_id)
         .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
 
+    let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
     repo.delete_ref(remote.as_deref(), &item.ref_name)?;
+    repo.delete_ref(remote.as_deref(), &failed_ref)?;
+    let _ = fs::remove_file(paths.failure_path(&item.id));
     item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
     item.finished_at = Some(now_unix());
     item.failure_summary = Some("cancelled by user".into());

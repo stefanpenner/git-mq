@@ -53,7 +53,8 @@ pub enum Command {
         #[arg(long)]
         local_only: bool,
     },
-    /// Cancel a queued item and delete its queue ref.
+    /// Cancel or discard a queued or quarantined item and remove its refs/failure card.
+    #[command(alias = "discard")]
     Cancel {
         id: String,
         #[arg(long)]
