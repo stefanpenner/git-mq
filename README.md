@@ -93,6 +93,8 @@ In both modes, `git mq drain --push` fetches `origin/main` and pushes verified c
 | **`queue_sync = "local"`** *(default)* | `~15 ms` submits and claims (zero network); works offline; zero `refs/mq/*` noise or rate-limit burn on GitHub; still pushes verified `main` to `origin`. | Queue and claim refs live on one machine — other machines cannot see queued items or claim failures. |
 | **`queue_sync = "remote"`** *(opt-in)* | Agents on laptops, cloud devboxes, or teammates can submit into one shared queue drained by a dedicated warm runner box; atomic Git CAS claims work across machines. | Adds `~300–800 ms` SSH/HTTPS push latency on `submit`/`claim`, requires network access, and writes ephemeral `refs/mq/*` refs to `origin`. |
 
+See [docs/MULTI_MACHINE.md](docs/MULTI_MACHINE.md) for the multi-machine RFC (collaborators, shared metadata/failure cards, and failover runners).
+
 ## Scaling with a build farm (Bazel RBE, Buck2, remote test farms)
 
 `git-mq` pairs directly with remote execution:
