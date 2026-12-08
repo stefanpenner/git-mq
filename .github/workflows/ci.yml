@@ -35,6 +35,7 @@ jobs:
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
             | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          "$HOME/.elan/bin/lean" --version
       - name: Fetch tla2tools.jar
         run: |
           curl -sSfL -o /tmp/tla2tools.jar \
