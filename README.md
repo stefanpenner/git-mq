@@ -3,7 +3,7 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A fast, local merge queue stored in Git refs.**
+**A Git-based, local-first merge queue with stacked worktrees.**
 
 Running parallel coding agents across Git worktrees solves file conflicts, not integration.
 You either let agents race to rebase and push directly to `main` (and watch two green branches break each other), or you route every branch through PRs and GitHub Actions — where cold runners, cache restores, and cloud queue waits add minutes and CI cost to every landing.
@@ -14,6 +14,7 @@ You either let agents race to rebase and push directly to `main` (and watch two 
 - **One warm worktree runs the checks.** Incremental build caches stay hot between batches instead of starting cold on ephemeral VMs.
 - **Easy to back with a build farm.** Gates are plain shell commands — point one at Bazel RBE, Buck2, or a remote test cluster so a whole batch of branches shares one parallel, multi-platform run.
 - **Speculative batching with auto-bisect.** Passing branches land together in one atomic push; a bad commit gets isolated without blocking its siblings.
+- **Stacked worktrees (`git mq wt`, optional).** Lease dependent worktrees (`--from`, `--after`) into a landing DAG that survives `amend`/`reset`, auto-reaps on land, and turns abandoned checkouts into `<= 2 KB` claimable cards.
 
 | | GitHub Actions + Merge Queue | `git-mq` |
 |---|---|---|
@@ -48,7 +49,7 @@ Every command outputs compact JSON automatically when stdout is not a TTY. Add t
 
 ```text
 1. Commit all changes in a clean worktree.
-2. Run `git mq submit --name <slug>` to enqueue your branch.
+2. Run `git mq submit --name <slug>` to run a ~50 ms in-memory `git merge-tree` conflict preflight and enqueue your branch (`--no-preflight` skips preflight; `--drain` triggers a non-blocking background drain).
 3. Run `git mq watch <id>` if you need to wait for land or quarantine.
 4. Run `git mq status` to check `behind_target` and run `git mq sync` to rebase.
 5. Run `git mq claim --next --owner <agent>` to claim a failure card (<=2 KB + original session), fix it, and run `git mq submit --replaces <id>` (or `git mq discard <id>`).
@@ -72,6 +73,7 @@ git mq ui                     # live TUI: d drain, p pause, b bisect, l logs, f 
 target_branch = "auto"
 batch_size = 4
 adaptive_batch = true
+auto_drain = false      # true: spawn a detached background drain on submit if DrainLock is free
 direct_push = "block"   # "block" (default), "block_during_drain", or "allow"
 
 [[gates]]
@@ -131,7 +133,7 @@ queue_sync = "remote"
 - **Trade-offs vs. local:** adds `~300–800 ms` SSH/HTTPS push latency on `submit`/`claim`, requires network access, and writes ephemeral `refs/mq/*` refs to `origin`. Submission metadata (`priority`, `--after`, `--session`) and `<= 2 KB` failure cards are still local-only today.
 - **Where multi-machine could go:** See [PR #1](https://github.com/stefanpenner/git-mq/pull/1) for the full multi-machine RFC covering shared `refs/mq/meta/*` and `refs/mq/card/*`, failover `refs/mq/runner/lease`, LAN Git mirror scaling (`queue_remote`), and throughput math.
 
-## Worktree leases & stacked DAGs (optional)
+## Stacked worktrees (optional)
 
 Repos that only want the merge queue can ignore this section completely — `git mq wt` is strictly opt-in and leaves zero state behind unless used.
 
