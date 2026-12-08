@@ -20,6 +20,7 @@ pub struct MqPaths {
     pub logs_dir: PathBuf,
     pub current_log: PathBuf,
     pub failures_dir: PathBuf,
+    pub leases_dir: PathBuf,
 }
 
 impl MqPaths {
@@ -27,6 +28,7 @@ impl MqPaths {
         let root = common_dir.join("mq");
         let logs_dir = root.join("logs");
         let failures_dir = root.join("failures");
+        let leases_dir = root.join("leases");
         Self {
             state_file: root.join("state.json"),
             state_lock_file: root.join("state.lock"),
@@ -37,6 +39,7 @@ impl MqPaths {
             current_log: logs_dir.join("current.log"),
             logs_dir,
             failures_dir,
+            leases_dir,
             root,
         }
     }
@@ -68,6 +71,10 @@ impl MqPaths {
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
         self.failures_dir.join(format!("{safe}.json"))
+    }
+
+    pub fn lease_path(&self, name: &str) -> PathBuf {
+        self.leases_dir.join(format!("{name}.json"))
     }
 }
 

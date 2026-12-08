@@ -3,7 +3,8 @@ use serde::Serialize;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs};
+use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs, WtAction};
+use crate::core::failure::CARD_KIND_ABANDONED_WORKTREE;
 use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_config, render_default_config};
 use crate::engine::daemon::{
@@ -18,6 +19,10 @@ use crate::engine::hook::{
     uninstall_pre_push_hook, PrePushDecision,
 };
 use crate::engine::lock::MqPaths;
+use crate::engine::wt::{
+    self, format_dag_human, wt_adopt_scan, wt_adopt_single, wt_dag, wt_new, wt_renew, wt_rm,
+    WtNewOptions,
+};
 
 pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
     let cwd = std::env::current_dir()?;
@@ -38,9 +43,23 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             id,
             next: _,
             owner,
+            session,
             ttl,
             local_only,
-        } => cmd_claim(&repo, &paths, id.as_deref(), &owner, ttl, local_only, json),
+        } => {
+            let session = session
+                .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty()));
+            cmd_claim(
+                &repo,
+                &paths,
+                id.as_deref(),
+                &owner,
+                session.as_deref(),
+                ttl,
+                local_only,
+                json,
+            )
+        }
         Command::Retry { id, local_only } => {
             let item = retry_item(&repo, &paths, &id, local_only)?;
             emit(&item, json, || format!("re-enqueued {} ({})", item.id, item.sha))?;
@@ -76,6 +95,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         }
         Command::Doctor => cmd_doctor(&repo, &paths, json),
         Command::Hook { action } => cmd_hook(&repo, &paths, action, json),
+        Command::Wt { action } => cmd_wt(&repo, &paths, action, json),
         Command::Mcp => {
             crate::cli::mcp::serve_stdio(&repo, &paths)?;
             Ok(0)
@@ -126,7 +146,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             allow_dirty: args.allow_dirty,
         },
     )?;
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "id": item.id,
         "slug": item.slug,
         "sha": item.sha,
@@ -136,6 +156,12 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         "state": item.state,
         "next_action": format!("Run `git mq watch {}` to wait for land or quarantine.", item.id),
     });
+    if let Some(ref base) = item.base_sha {
+        payload["base_sha"] = serde_json::json!(base);
+    }
+    if let Some(ref lid) = item.lease_id {
+        payload["lease_id"] = serde_json::json!(lid);
+    }
     emit(&payload, json, || {
         format!("submitted {} ({}) -> {}", item.id, &item.sha[..8.min(item.sha.len())], item.ref_name)
     })?;
@@ -174,6 +200,7 @@ fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Re
 
 pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::Value> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let _ = wt::auto_renew_if_active(repo, paths, &cfg);
     let remote = effective_remote(repo, &cfg, false);
     let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
@@ -287,21 +314,31 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_claim(
     repo: &GitRepo,
     paths: &MqPaths,
     id: Option<&str>,
     owner: &str,
+    session: Option<&str>,
     ttl_secs: u64,
     local_only: bool,
     json: bool,
 ) -> Result<i32> {
-    let rep = claim_failure(repo, paths, id, owner, ttl_secs, local_only)?;
+    let rep = claim_failure(repo, paths, id, owner, session, ttl_secs, local_only)?;
     let code = if rep.status == "claimed" { 0 } else { 1 };
     emit(&rep, json, || match rep.status.as_str() {
         "claimed" => {
             let lid = rep.lease.as_ref().map(|l| l.item_id.as_str()).unwrap_or("");
-            format!("claimed {lid} (owner={owner}, ttl={ttl_secs}s)\nnext: {}", rep.next_action)
+            let wt_note = rep
+                .worktree_path
+                .as_deref()
+                .map(|p| format!("\nworktree: {p}"))
+                .unwrap_or_default();
+            format!(
+                "claimed {lid} (owner={owner}, ttl={ttl_secs}s){wt_note}\nnext: {}",
+                rep.next_action
+            )
         }
         _ => format!("{}: {}", rep.status, rep.next_action),
     })?;
@@ -332,6 +369,15 @@ fn cmd_failures(
         let rep = &reports[0];
         if json {
             println!("{}", rep.to_bounded_json());
+        } else if rep.kind == CARD_KIND_ABANDONED_WORKTREE {
+            println!(
+                "ABANDONED {} [{}] worktree={}: {}\nnext: {}",
+                rep.item_id,
+                rep.kind,
+                rep.worktree_path.as_deref().unwrap_or(""),
+                rep.summary,
+                rep.next_action
+            );
         } else {
             println!(
                 "FAIL {} [{}] gate={}: {}\nrepro: {}",
@@ -347,10 +393,21 @@ fn cmd_failures(
             reports
                 .iter()
                 .map(|r| {
-                    format!(
-                        "FAIL {} [{}] gate={}: {}\n  repro: {}",
-                        r.item_id, r.reason, r.gate, r.summary, r.retry_command
-                    )
+                    if r.kind == CARD_KIND_ABANDONED_WORKTREE {
+                        format!(
+                            "ABANDONED {} [{}] worktree={}: {}\n  next: {}",
+                            r.item_id,
+                            r.kind,
+                            r.worktree_path.as_deref().unwrap_or(""),
+                            r.summary,
+                            r.next_action
+                        )
+                    } else {
+                        format!(
+                            "FAIL {} [{}] gate={}: {}\n  repro: {}",
+                            r.item_id, r.reason, r.gate, r.summary, r.retry_command
+                        )
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -473,6 +530,108 @@ fn cmd_hook(repo: &GitRepo, paths: &MqPaths, action: HookAction, json: bool) -> 
                     Ok(1)
                 }
             }
+        }
+    }
+}
+
+fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Result<i32> {
+    match action {
+        WtAction::New {
+            name,
+            from,
+            after,
+            path,
+            ttl,
+            owner,
+            session,
+            pid,
+        } => {
+            let rep = wt_new(
+                repo,
+                paths,
+                &WtNewOptions {
+                    name,
+                    from,
+                    after,
+                    path,
+                    ttl,
+                    owner,
+                    session,
+                    pid,
+                },
+            )?;
+            emit(&rep, json, || {
+                format!(
+                    "created lease '{}' at {} (branch={} base={} deps=[{}])\nnext: {}",
+                    rep.lease.name,
+                    rep.lease.path,
+                    rep.lease.branch,
+                    &rep.base_sha[..8.min(rep.base_sha.len())],
+                    rep.lease.deps.join(", "),
+                    rep.next_action
+                )
+            })?;
+            Ok(0)
+        }
+        WtAction::Renew { name, ttl } => {
+            let lease = wt_renew(repo, paths, name.as_deref(), ttl)?;
+            emit(&lease, json, || {
+                format!(
+                    "renewed lease '{}' (expires_at={})",
+                    lease.name, lease.expires_at
+                )
+            })?;
+            Ok(0)
+        }
+        WtAction::Dag => {
+            let rep = wt_dag(repo, paths)?;
+            emit(&rep, json, || format_dag_human(&rep))?;
+            Ok(0)
+        }
+        WtAction::Adopt {
+            path,
+            scan,
+            owner,
+            session,
+        } => {
+            if scan {
+                let rep = wt_adopt_scan(repo, paths)?;
+                emit(&rep, json, || {
+                    format!(
+                        "scan complete: pruned={} reaped={} claimable={} skipped={}",
+                        rep.pruned.len(),
+                        rep.reaped.len(),
+                        rep.adopted_claimable.len(),
+                        rep.skipped.len()
+                    )
+                })?;
+            } else {
+                let lease =
+                    wt_adopt_single(repo, paths, path.as_deref(), owner.as_deref(), session.as_deref())?;
+                emit(&lease, json, || {
+                    format!(
+                        "adopted lease '{}' at {} (branch={})",
+                        lease.name, lease.path, lease.branch
+                    )
+                })?;
+            }
+            Ok(0)
+        }
+        WtAction::Rm {
+            name,
+            archive,
+            force,
+        } => {
+            let rep = wt_rm(repo, paths, &name, archive, force)?;
+            emit(&rep, json, || {
+                let arch = rep
+                    .archive_ref
+                    .as_deref()
+                    .map(|r| format!(" archived={r}"))
+                    .unwrap_or_default();
+                format!("removed lease '{}' (outcome={}{arch})", rep.name, rep.outcome)
+            })?;
+            Ok(0)
         }
     }
 }

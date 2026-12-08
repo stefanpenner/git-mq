@@ -24,6 +24,15 @@ pub enum PushOutcome {
     StaleLease(String),
 }
 
+/// Entry parsed from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedWorktreeInfo {
+    pub path: PathBuf,
+    pub head: String,
+    pub branch: Option<String>,
+    pub prunable: bool,
+}
+
 /// Typed wrapper around the `git` binary scoped to a single repository.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
@@ -54,6 +63,16 @@ impl GitRepo {
 
     pub fn common_dir(&self) -> &Path {
         &self.common_dir
+    }
+
+    /// Return the main (root) repository working tree path, even when invoked inside a linked worktree.
+    pub fn main_root(&self) -> PathBuf {
+        if self.common_dir.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            if let Some(parent) = self.common_dir.parent() {
+                return std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            }
+        }
+        self.root.clone()
     }
 
     pub fn repo_name(&self) -> String {
@@ -111,6 +130,246 @@ impl GitRepo {
 
     pub fn rev_parse_opt(&self, spec: &str) -> Option<String> {
         self.rev_parse(spec).ok()
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
+        is_ancestor_in(&self.root, ancestor, descendant)
+    }
+
+    pub fn has_merge_commits(&self, base: &str, head: &str) -> Result<bool> {
+        let range = format!("{base}..{head}");
+        let out = run_git(&self.root, &["rev-list", "--merges", &range])?;
+        Ok(!out.trim().is_empty())
+    }
+
+    pub fn merge_base(&self, a: &str, b: &str) -> Option<String> {
+        run_git(&self.root, &["merge-base", a, b])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn update_local_ref(&self, ref_name: &str, sha: &str) -> Result<()> {
+        run_git(&self.root, &["update-ref", ref_name, sha])?;
+        Ok(())
+    }
+
+    pub fn delete_local_ref(&self, ref_name: &str) {
+        let _ = run_git(&self.root, &["update-ref", "-d", ref_name]);
+    }
+
+    /// Create a clean local merge commit combining 2+ parent commits in the object database
+    /// (without modifying any worktree). Fails cleanly on conflict.
+    pub fn create_diamond_merge_base(&self, parents: &[String], label: &str) -> Result<String> {
+        if parents.is_empty() {
+            bail!("diamond merge base requires at least one parent");
+        }
+        let mut acc = parents[0].clone();
+        for next in &parents[1..] {
+            if acc == *next || self.is_ancestor(next, &acc) {
+                continue;
+            }
+            if self.is_ancestor(&acc, next) {
+                acc = next.clone();
+                continue;
+            }
+            let out = Command::new("git")
+                .current_dir(&self.root)
+                .args(["merge-tree", "--write-tree", "--name-only", &acc, next])
+                .output()
+                .context("failed to execute git merge-tree")?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stdout
+                    .lines()
+                    .skip(1)
+                    .filter(|l| !l.trim().is_empty())
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let msg = if detail.is_empty() {
+                    stderr.trim().to_string()
+                } else {
+                    detail
+                };
+                bail!("conflict creating diamond merge base for '{label}': {msg}");
+            }
+            let tree_sha = stdout
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("git merge-tree returned empty tree sha"))?;
+            let commit_msg = format!("git-mq: diamond base for {label}");
+            let commit_out = Command::new("git")
+                .current_dir(&self.root)
+                .env("GIT_AUTHOR_NAME", "git-mq")
+                .env("GIT_AUTHOR_EMAIL", "git-mq@local")
+                .env("GIT_COMMITTER_NAME", "git-mq")
+                .env("GIT_COMMITTER_EMAIL", "git-mq@local")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit-tree",
+                    tree_sha,
+                    "-p",
+                    &acc,
+                    "-p",
+                    next,
+                    "-m",
+                    &commit_msg,
+                ])
+                .output()
+                .context("failed to execute git commit-tree for diamond base")?;
+            if !commit_out.status.success() {
+                bail!(
+                    "git commit-tree failed for diamond base: {}",
+                    String::from_utf8_lossy(&commit_out.stderr).trim()
+                );
+            }
+            acc = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+        }
+        Ok(acc)
+    }
+
+    /// Parse `git worktree list --porcelain` into structured records.
+    pub fn list_worktrees(&self) -> Result<Vec<LinkedWorktreeInfo>> {
+        let out = run_git(&self.root, &["worktree", "list", "--porcelain"])?;
+        let mut list = Vec::new();
+        let mut cur_path: Option<PathBuf> = None;
+        let mut cur_head = String::new();
+        let mut cur_branch: Option<String> = None;
+        let mut cur_prunable = false;
+
+        let flush = |list: &mut Vec<LinkedWorktreeInfo>,
+                     path: &mut Option<PathBuf>,
+                     head: &mut String,
+                     branch: &mut Option<String>,
+                     prunable: &mut bool| {
+            if let Some(p) = path.take() {
+                list.push(LinkedWorktreeInfo {
+                    path: p,
+                    head: std::mem::take(head),
+                    branch: branch.take(),
+                    prunable: *prunable,
+                });
+                *prunable = false;
+            }
+        };
+
+        for line in out.lines() {
+            if line.trim().is_empty() {
+                flush(&mut list, &mut cur_path, &mut cur_head, &mut cur_branch, &mut cur_prunable);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("worktree ") {
+                flush(&mut list, &mut cur_path, &mut cur_head, &mut cur_branch, &mut cur_prunable);
+                cur_path = Some(PathBuf::from(rest.trim()));
+            } else if let Some(rest) = line.strip_prefix("HEAD ") {
+                cur_head = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("branch ") {
+                let raw = rest.trim();
+                cur_branch = Some(raw.strip_prefix("refs/heads/").unwrap_or(raw).to_string());
+            } else if line.starts_with("prunable") {
+                cur_prunable = true;
+            }
+        }
+        flush(&mut list, &mut cur_path, &mut cur_head, &mut cur_branch, &mut cur_prunable);
+        Ok(list)
+    }
+
+    /// Atomically create a lossless Git snapshot commit (including staged, unstaged, and untracked
+    /// files) using an isolated temporary `GIT_INDEX_FILE`, and pin it to `ref_name`.
+    pub fn create_archive_snapshot(
+        &self,
+        wt_path: &Path,
+        tmp_index: &Path,
+        ref_name: &str,
+        lease_name: &str,
+    ) -> Result<String> {
+        if let Some(parent) = tmp_index.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(tmp_index);
+
+        let result = (|| -> Result<String> {
+            let head_opt = run_git(wt_path, &["rev-parse", "--verify", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(ref head) = head_opt {
+                let out = Command::new("git")
+                    .current_dir(wt_path)
+                    .env("GIT_INDEX_FILE", tmp_index)
+                    .args(["read-tree", head])
+                    .output()
+                    .context("failed to run git read-tree for archive")?;
+                if !out.status.success() {
+                    bail!(
+                        "git read-tree failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+
+            let add_out = Command::new("git")
+                .current_dir(wt_path)
+                .env("GIT_INDEX_FILE", tmp_index)
+                .args(["add", "-A"])
+                .output()
+                .context("failed to run git add -A for archive")?;
+            if !add_out.status.success() {
+                bail!(
+                    "git add -A failed: {}",
+                    String::from_utf8_lossy(&add_out.stderr).trim()
+                );
+            }
+
+            let tree_out = Command::new("git")
+                .current_dir(wt_path)
+                .env("GIT_INDEX_FILE", tmp_index)
+                .args(["write-tree"])
+                .output()
+                .context("failed to run git write-tree for archive")?;
+            if !tree_out.status.success() {
+                bail!(
+                    "git write-tree failed: {}",
+                    String::from_utf8_lossy(&tree_out.stderr).trim()
+                );
+            }
+            let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+            let msg = format!("git-mq archive snapshot for lease {lease_name}");
+            let mut commit_cmd = Command::new("git");
+            commit_cmd
+                .current_dir(wt_path)
+                .env("GIT_AUTHOR_NAME", "git-mq")
+                .env("GIT_AUTHOR_EMAIL", "git-mq@local")
+                .env("GIT_COMMITTER_NAME", "git-mq")
+                .env("GIT_COMMITTER_EMAIL", "git-mq@local")
+                .args(["-c", "commit.gpgsign=false", "commit-tree", &tree_sha]);
+            if let Some(ref head) = head_opt {
+                commit_cmd.args(["-p", head]);
+            }
+            commit_cmd.args(["-m", &msg]);
+            let commit_out = commit_cmd
+                .output()
+                .context("failed to run git commit-tree for archive")?;
+            if !commit_out.status.success() {
+                bail!(
+                    "git commit-tree failed: {}",
+                    String::from_utf8_lossy(&commit_out.stderr).trim()
+                );
+            }
+            let snap_sha = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+            run_git(&self.root, &["update-ref", ref_name, &snap_sha])?;
+            Ok(snap_sha)
+        })();
+
+        let _ = std::fs::remove_file(tmp_index);
+        result
     }
 
     /// Read a file directly from a specific git commit (`<rev>:<path>`) without touching the worktree.
@@ -285,18 +544,33 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Apply commits unique to `item_sha` (relative to `orig_base` or merge-base) onto the worktree HEAD.
+    /// Apply commits unique to `item_sha` (relative to `base_sha` cut-point when provided, or
+    /// merge-base otherwise) onto the worktree HEAD.
     /// Uses `git cherry` for patch-id idempotency so already-landed commits are never double-applied.
     pub fn apply_item(
         &self,
         wt_path: &Path,
         item_sha: &str,
+        base_sha: Option<&str>,
         strategy: &str,
     ) -> Result<ApplyResult> {
         let head_sha = run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
 
-        // Check `git cherry HEAD <item_sha>`: `+ <sha>` needs applying, `- <sha>` is already landed.
-        let cherry_out = run_git(wt_path, &["cherry", &head_sha, item_sha])?;
+        // When a stacked commit cut-point `base_sha` is set, verify ancestry and restrict
+        // `git cherry` strictly to `base_sha..item_sha` so amended/reset parents never replay.
+        let cherry_out = if let Some(base) = base_sha {
+            if !is_ancestor_in(wt_path, base, item_sha) {
+                return Ok(ApplyResult::Conflict {
+                    files: Vec::new(),
+                    stderr: format!(
+                        "stale base_sha: {base} is not an ancestor of {item_sha}"
+                    ),
+                });
+            }
+            run_git(wt_path, &["cherry", &head_sha, item_sha, base])?
+        } else {
+            run_git(wt_path, &["cherry", &head_sha, item_sha])?
+        };
         let mut to_apply: Vec<String> = Vec::new();
         for line in cherry_out.lines() {
             let mut parts = line.split_whitespace();
@@ -522,6 +796,24 @@ impl GitRepo {
         Ok(RebaseOutcome::Conflict { files, stderr })
     }
 
+    /// Rebase the current branch's commits strictly after `old_base` onto `new_base`
+    /// (`git rebase --onto <new_base> <old_base>`), aborting cleanly on conflict.
+    pub fn rebase_onto_cutpoint(&self, new_base: &str, old_base: &str) -> Result<RebaseOutcome> {
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args(["rebase", "--onto", new_base, old_base])
+            .output()
+            .context("failed to execute git rebase --onto")?;
+        if out.status.success() {
+            let head_sha = self.rev_parse("HEAD")?;
+            return Ok(RebaseOutcome::Synced { head_sha });
+        }
+        let files = conflicted_files(&self.root);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let _ = run_git(&self.root, &["rebase", "--abort"]);
+        Ok(RebaseOutcome::Conflict { files, stderr })
+    }
+
     /// Create a tiny orphan empty-tree commit carrying `payload` as its commit message.
     /// Valid on every Git server (unlike pushing bare blob SHAs to refs).
     pub fn create_lease_commit(&self, payload: &str) -> Result<String> {
@@ -649,6 +941,39 @@ fn is_lease_or_race_error(stderr: &str) -> bool {
         || lower.contains("fetch first")
         || lower.contains("rejected")
         || lower.contains("cannot lock ref")
+}
+
+pub fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .current_dir(dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn is_worktree_clean_at(wt_path: &Path) -> Result<bool> {
+    let out = run_git(wt_path, &["status", "--porcelain"])?;
+    Ok(out.trim().is_empty())
+}
+
+pub fn has_unlanded_commits_at(wt_path: &Path, target_sha: &str) -> bool {
+    if target_sha.is_empty() {
+        return false;
+    }
+    let Ok(head) = run_git(wt_path, &["rev-parse", "--verify", "HEAD"]) else {
+        return false;
+    };
+    let head = head.trim();
+    if is_ancestor_in(wt_path, head, target_sha) {
+        return false;
+    }
+    let Ok(cherry) = run_git(wt_path, &["cherry", target_sha, head]) else {
+        return true;
+    };
+    cherry.lines().any(|line| line.starts_with("+ "))
 }
 
 pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {

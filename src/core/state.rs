@@ -55,6 +55,7 @@ pub enum QuarantineReason {
     DepCycle,
     Timeout,
     Cancelled,
+    Abandoned,
     Unknown,
 }
 
@@ -67,6 +68,7 @@ impl fmt::Display for QuarantineReason {
             Self::DepCycle => "dep_cycle",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
+            Self::Abandoned => "abandoned",
             Self::Unknown => "unknown",
         };
         f.write_str(s)
@@ -125,6 +127,10 @@ pub struct QueueItem {
     pub submitted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
 }
 
 /// Live gate execution snapshot for the active batch.

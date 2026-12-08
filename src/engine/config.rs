@@ -14,6 +14,8 @@ pub struct MqConfig {
     #[serde(default)]
     pub worktree: WorktreeConfig,
     #[serde(default)]
+    pub worktrees: WorktreesConfig,
+    #[serde(default)]
     pub hooks: HooksConfig,
 }
 
@@ -160,12 +162,32 @@ impl Default for WorktreeConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreesConfig {
+    pub dir: String,
+    pub default_ttl_secs: u64,
+    pub protect: Vec<String>,
+}
+
+impl Default for WorktreesConfig {
+    fn default() -> Self {
+        Self {
+            dir: ".worktrees".into(),
+            default_ttl_secs: 1800,
+            protect: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct HooksConfig {
     pub pre_submit: String,
     pub post_land: String,
     pub on_fail: String,
+    pub on_prune: String,
+    pub on_abandon: String,
 }
 
 /// Source from which the active configuration was loaded.
@@ -320,5 +342,34 @@ max_retries = 3
         let allow: MqConfig =
             toml::from_str("[queue]\ndirect_push = \"allow\"\n").expect("valid");
         assert_eq!(allow.queue.direct_push, DirectPushPolicy::Allow);
+    }
+
+    #[test]
+    fn parses_optional_worktrees_and_hooks_with_backward_compat() {
+        let minimal: MqConfig = toml::from_str("[queue]\n").expect("valid");
+        assert_eq!(minimal.worktrees.dir, ".worktrees");
+        assert_eq!(minimal.worktrees.default_ttl_secs, 1800);
+        assert!(minimal.worktrees.protect.is_empty());
+        assert!(minimal.hooks.on_prune.is_empty());
+        assert!(minimal.hooks.on_abandon.is_empty());
+
+        let custom: MqConfig = toml::from_str(
+            r#"
+[worktrees]
+dir = ".agent-wt"
+default_ttl_secs = 900
+protect = ["keep-me", ".agent-wt/pinned"]
+
+[hooks]
+on_prune = "echo pruned"
+on_abandon = "echo abandoned"
+"#,
+        )
+        .expect("valid custom toml");
+        assert_eq!(custom.worktrees.dir, ".agent-wt");
+        assert_eq!(custom.worktrees.default_ttl_secs, 900);
+        assert_eq!(custom.worktrees.protect, vec!["keep-me", ".agent-wt/pinned"]);
+        assert_eq!(custom.hooks.on_prune, "echo pruned");
+        assert_eq!(custom.hooks.on_abandon, "echo abandoned");
     }
 }

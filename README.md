@@ -131,10 +131,28 @@ queue_sync = "remote"
 - **Trade-offs vs. local:** adds `~300–800 ms` SSH/HTTPS push latency on `submit`/`claim`, requires network access, and writes ephemeral `refs/mq/*` refs to `origin`. Submission metadata (`priority`, `--after`, `--session`) and `<= 2 KB` failure cards are still local-only today.
 - **Where multi-machine could go:** See [PR #1](https://github.com/stefanpenner/git-mq/pull/1) for the full multi-machine RFC covering shared `refs/mq/meta/*` and `refs/mq/card/*`, failover `refs/mq/runner/lease`, LAN Git mirror scaling (`queue_remote`), and throughput math.
 
+## Worktree leases & stacked DAGs (optional)
+
+Repos that only want the merge queue can ignore this section completely — `git mq wt` is strictly opt-in and leaves zero state behind unless used.
+
+When coordinating parallel agent worktrees or stacked branches (`b --from a`, diamond `c --from a --from b`), `git mq wt` adds TTL-leased worktrees, cut-point refs (`refs/mq/base/<name>`), lossless archiving (`refs/mq/archived/<name>`), and unified abandonment recovery:
+
+```sh
+git mq wt new auth --ttl 1800                       # create leased worktree in .worktrees/auth
+git mq wt new api --from auth                       # stack on auth (auto-adds named DAG dep)
+git mq wt new ui --from auth --from api             # diamond merge-base across multiple parents
+git mq wt dag                                       # inspect live worktree + queue dependency DAG
+git mq wt renew [name]                              # extend lease TTL (also auto-renewed by status/sync)
+git mq wt adopt --scan                              # prune missing, reap landed clean, surface dirty as Claimable
+git mq wt rm <name> --archive                       # snapshot staged/unstaged/untracked to refs/mq/archived/<name> first
+```
+
+Inside a leased worktree, `git mq sync` restacks via `git rebase --onto` against live parent tips (or target once landed), `git mq submit` enforces cut-point ancestry and auto-wires named DAG dependencies, `git mq drain` sweeps expired leases (auto-reaping empty ones and turning dirty/unlanded ones into `<= 2 KB` claimable cards for `git mq claim --next`) and auto-reaps clean worktrees once landed. Configure `[worktrees]` (`dir`, `default_ttl_secs`, `protect`) and `[hooks]` (`on_prune`, `on_abandon`) in `.mq.toml`.
+
 ## Formal verification
 
 Core bisect, conservation, and truncation invariants are proved in Lean 4 (`formal/lean/MergeQueue.lean`, zero `sorry`).
-Concurrency, `SIGKILL` recovery, non-blocking two-lock state updates, atomic CAS pushes, single-owner claim leases, and the single-writer `pre-push` guard are model-checked in TLA+ (`formal/tla/MergeQueue.tla`, `ClaimLease.tla`, `StateLock.tla`, `PrePushGuard.tla`).
+Concurrency, `SIGKILL` recovery, non-blocking two-lock state updates, atomic CAS pushes, single-owner claim leases, the single-writer `pre-push` guard, and worktree lease lifecycle / DAG safety are model-checked in TLA+ (`formal/tla/MergeQueue.tla`, `ClaimLease.tla`, `StateLock.tla`, `PrePushGuard.tla`, `WorktreeLease.tla`).
 Run `./formal/verify.sh` to check both.
 
 ## License

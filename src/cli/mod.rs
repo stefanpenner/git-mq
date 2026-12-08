@@ -49,14 +49,16 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Atomically claim a quarantined failure via Git CAS lease (prevents duplicate fixer work).
+    /// Atomically claim a quarantined failure or abandoned worktree via Git CAS lease.
     Claim {
-        /// Specific failure ID to claim (omit or pass --next for oldest unclaimed failure).
+        /// Specific failure or lease ID to claim (omit or pass --next for oldest unclaimed card).
         id: Option<String>,
         #[arg(long)]
         next: bool,
         #[arg(long, default_value = "agent")]
         owner: String,
+        #[arg(long)]
+        session: Option<String>,
         #[arg(long, default_value_t = 1800)]
         ttl: u64,
         #[arg(long)]
@@ -93,6 +95,11 @@ pub enum Command {
     Hook {
         #[command(subcommand)]
         action: HookAction,
+    },
+    /// Manage optional leased agent worktrees and stacked DAG dependencies.
+    Wt {
+        #[command(subcommand)]
+        action: WtAction,
     },
     /// Start a stdio JSON-RPC 2.0 MCP server for tool-calling agents.
     Mcp,
@@ -157,6 +164,62 @@ pub enum HookAction {
         remote: String,
         /// Remote URL passed by Git ($2).
         url: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WtAction {
+    /// Create a leased linked worktree branched from target or parent lease(s).
+    New {
+        /// Unique lease name (e.g. feat-auth).
+        name: String,
+        /// Parent lease(s) to branch from (repeat for diamond merge-base; auto-adds to deps).
+        #[arg(long)]
+        from: Vec<String>,
+        /// Additional named DAG dependencies (must land before this lease).
+        #[arg(long)]
+        after: Vec<String>,
+        /// Explicit directory path for the linked worktree.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Lease TTL in seconds (defaults to [worktrees].default_ttl_secs).
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Owner identifier (defaults to MQ_OWNER or "agent").
+        #[arg(long)]
+        owner: Option<String>,
+        /// Agent session URI/ID (defaults to MQ_SESSION).
+        #[arg(long)]
+        session: Option<String>,
+        /// Optional external harness PID to watch for liveness (never auto-records git-mq's own PID).
+        #[arg(long)]
+        pid: Option<u32>,
+    },
+    /// Extend TTL on an active worktree lease (infers current worktree when omitted).
+    Renew {
+        name: Option<String>,
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
+    /// Display the live worktree and queue dependency DAG.
+    Dag,
+    /// Adopt an existing linked worktree in-place, or --scan all linked worktrees.
+    Adopt {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        scan: bool,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Remove a leased worktree (use --archive to snapshot uncommitted/unlanded work first).
+    Rm {
+        name: String,
+        #[arg(long)]
+        archive: bool,
+        #[arg(long)]
+        force: bool,
     },
 }
 

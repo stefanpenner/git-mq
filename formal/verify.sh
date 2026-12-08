@@ -19,10 +19,10 @@ if [ -n "$LEAN_OUT" ]; then
 fi
 echo "[formal] Lean 4: OK (0 sorry, 0 warnings)"
 
-echo "[formal] model-checking TLA+ MergeQueue, ClaimLease, StateLock & PrePushGuard..."
+echo "[formal] model-checking TLA+ MergeQueue, ClaimLease, StateLock, PrePushGuard & WorktreeLease..."
 META_DIR="${TMPDIR:-/tmp}/git-mq-tlc-meta"
 mkdir -p "$META_DIR"
-for spec in MergeQueue ClaimLease StateLock PrePushGuard; do
+for spec in MergeQueue ClaimLease StateLock PrePushGuard WorktreeLease; do
   if command -v tlc >/dev/null 2>&1; then
     tlc -c "$ROOT/formal/tla/${spec}.cfg" "$ROOT/formal/tla/${spec}.tla"
   elif [ -n "${TLA2TOOLS_JAR:-}" ] && [ -f "$TLA2TOOLS_JAR" ]; then

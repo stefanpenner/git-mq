@@ -1256,3 +1256,543 @@ target_branch = "main"
     assert_eq!(un2["status"], "uninstalled");
     assert!(!hook_file.exists());
 }
+
+fn mq_in(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git-mq");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn mq_json_in(dir: &Path, args: &[&str]) -> Value {
+    let (code, stdout, stderr) = mq_in(dir, args);
+    assert_eq!(
+        code, 0,
+        "git-mq {args:?} in {} failed:\nstdout={stdout}\nstderr={stderr}",
+        dir.display()
+    );
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid json for {args:?}: {e}\nstdout={stdout}"))
+}
+
+#[test]
+fn t21_wt_new_root_stack_diamond_cycle_and_single_batch_dag_land() {
+    let tmp = TempDir::new().unwrap();
+    let counter = tmp.path().join("verify_count");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "verify"
+run = "n=$(cat '{c}' 2>/dev/null || echo 0); echo $((n+1)) > '{c}'"
+"#,
+        c = counter.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    // 1. Create two root leases: a and b.
+    let wt_a = f.mq_json(&["wt", "new", "a", "--owner", "ag1"]);
+    let path_a = PathBuf::from(wt_a["lease"]["path"].as_str().unwrap());
+    fs::write(path_a.join("a.txt"), "from-a\n").unwrap();
+    git(&path_a, &["add", "a.txt"]);
+    git(&path_a, &["commit", "-m", "add a"]);
+
+    let wt_b = f.mq_json(&["wt", "new", "b", "--owner", "ag2"]);
+    let path_b = PathBuf::from(wt_b["lease"]["path"].as_str().unwrap());
+    fs::write(path_b.join("b.txt"), "from-b\n").unwrap();
+    git(&path_b, &["add", "b.txt"]);
+    git(&path_b, &["commit", "-m", "add b"]);
+
+    // 2. Duplicate active lease name and cycle MUST be rejected.
+    let (dup_code, _, dup_err) = f.mq(&["wt", "new", "a"]);
+    assert_ne!(dup_code, 0);
+    assert!(dup_err.contains("already exists"), "stderr={dup_err}");
+
+    let (cyc_code, _, cyc_err) = f.mq(&["wt", "new", "self-cyc", "--after", "self-cyc"]);
+    assert_ne!(cyc_code, 0);
+    assert!(cyc_err.contains("cycle"), "stderr={cyc_err}");
+
+    // 3. Create 2-parent diamond lease `c --from a --from b`!
+    let wt_c = f.mq_json(&["wt", "new", "c", "--from", "a", "--from", "b", "--owner", "ag1"]);
+    let path_c = PathBuf::from(wt_c["lease"]["path"].as_str().unwrap());
+    assert!(path_c.join("a.txt").exists(), "diamond base must contain a.txt");
+    assert!(path_c.join("b.txt").exists(), "diamond base must contain b.txt");
+    assert_eq!(wt_c["lease"]["deps"], serde_json::json!(["a", "b"]));
+    fs::write(path_c.join("c.txt"), "from-c\n").unwrap();
+    git(&path_c, &["add", "c.txt"]);
+    git(&path_c, &["commit", "-m", "add c"]);
+
+    // 4. Check `wt dag` JSON structure.
+    let dag = f.mq_json(&["wt", "dag"]);
+    assert_eq!(dag["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(dag["edges"].as_array().unwrap().len(), 2);
+
+    // 5. Submit `c` BEFORE `a` and `b` submit -> `drain --once` MUST hold `c` in Queued (NOT fail!).
+    let sub_c = mq_json_in(&path_c, &["submit"]);
+    assert_eq!(sub_c["lease_id"], "c");
+    assert_eq!(sub_c["after"], serde_json::json!(["a", "b"]));
+
+    let dr_hold = f.mq_json(&["drain", "--once"]);
+    assert!(dr_hold["landed"].as_array().unwrap().is_empty());
+    assert!(dr_hold["quarantined"].as_array().unwrap().is_empty(), "pending lease deps must hold c without failing");
+
+    // 6. Now submit `a` and `b` -> single `drain --once` lands {a, b, c} together in 1 verify run!
+    let sub_a = mq_json_in(&path_a, &["submit"]);
+    let sub_b = mq_json_in(&path_b, &["submit"]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    let landed: Vec<&str> = dr["landed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(landed.len(), 3, "expected all 3 items to land in one batch: {landed:?}");
+    assert_eq!(landed[2], sub_c["id"].as_str().unwrap(), "c must land after a and b");
+    assert!(landed[..2].contains(&sub_a["id"].as_str().unwrap()));
+    assert!(landed[..2].contains(&sub_b["id"].as_str().unwrap()));
+    assert_eq!(dr["verify_calls"].as_u64().unwrap(), 1);
+    assert_eq!(fs::read_to_string(&counter).unwrap().trim(), "1");
+
+    // All 3 files landed on origin/main and all 3 worktrees auto-reaped!
+    let files = f.origin_files();
+    assert!(files.contains(&"a.txt".to_string()));
+    assert!(files.contains(&"b.txt".to_string()));
+    assert!(files.contains(&"c.txt".to_string()));
+    assert!(!path_a.exists());
+    assert!(!path_b.exists());
+    assert!(!path_c.exists());
+}
+
+#[test]
+fn t22_parent_amend_and_reset_child_sync_single_batch_land_and_on_prune_hook() {
+    let tmp = TempDir::new().unwrap();
+    let prune_log = tmp.path().join("prune.log");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+
+[hooks]
+on_prune = "echo $MQ_LEASE_ID:$MQ_OUTCOME:$MQ_WORKTREE_PATH >> '{}'"
+"#,
+        prune_log.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    let wt_p = f.mq_json(&["wt", "new", "parent"]);
+    let path_p = PathBuf::from(wt_p["lease"]["path"].as_str().unwrap());
+    fs::write(path_p.join("p.txt"), "v1\n").unwrap();
+    git(&path_p, &["add", "p.txt"]);
+    git(&path_p, &["commit", "-m", "parent v1"]);
+
+    let wt_c = f.mq_json(&["wt", "new", "child", "--from", "parent"]);
+    let path_c = PathBuf::from(wt_c["lease"]["path"].as_str().unwrap());
+    fs::write(path_c.join("c.txt"), "child-work\n").unwrap();
+    git(&path_c, &["add", "c.txt"]);
+    git(&path_c, &["commit", "-m", "child commit"]);
+
+    // Parent amends its commit AND does a reset within its own commits!
+    fs::write(path_p.join("p.txt"), "v2-amended\n").unwrap();
+    git(&path_p, &["add", "p.txt"]);
+    git(&path_p, &["commit", "--amend", "-m", "parent v2"]);
+    fs::write(path_p.join("tmp.txt"), "throwaway\n").unwrap();
+    git(&path_p, &["add", "tmp.txt"]);
+    git(&path_p, &["commit", "-m", "throwaway"]);
+    git(&path_p, &["reset", "--hard", "HEAD~1"]);
+
+    // Child runs `git mq sync` (`--onto`) -> picks up amended parent cleanly!
+    let sync_rep = mq_json_in(&path_c, &["sync"]);
+    assert_eq!(sync_rep["status"], "synced");
+    assert_eq!(fs::read_to_string(path_c.join("p.txt")).unwrap(), "v2-amended\n");
+    assert_eq!(fs::read_to_string(path_c.join("c.txt")).unwrap(), "child-work\n");
+
+    // Submit both and land in one single batch!
+    mq_json_in(&path_p, &["submit"]);
+    mq_json_in(&path_c, &["submit"]);
+
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 2);
+    assert_eq!(dr["verify_calls"].as_u64().unwrap(), 1);
+    assert!(!path_p.exists());
+    assert!(!path_c.exists());
+
+    // Verify exact file contents on origin/main.
+    assert_eq!(git(&f.bare, &["show", "refs/heads/main:p.txt"]), "v2-amended");
+    assert_eq!(git(&f.bare, &["show", "refs/heads/main:c.txt"]), "child-work");
+
+    // Verify on_prune hook fired for both with MQ_OUTCOME=landed.
+    let log = fs::read_to_string(&prune_log).unwrap();
+    assert!(log.contains("parent:landed:"), "prune log={log}");
+    assert!(log.contains("child:landed:"), "prune log={log}");
+}
+
+#[test]
+fn t23_child_reset_past_base_rejected_at_submit_and_fixed_by_sync() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    let wt_p = f.mq_json(&["wt", "new", "p"]);
+    let path_p = PathBuf::from(wt_p["lease"]["path"].as_str().unwrap());
+    fs::write(path_p.join("p.txt"), "parent\n").unwrap();
+    git(&path_p, &["add", "p.txt"]);
+    git(&path_p, &["commit", "-m", "parent commit"]);
+
+    let wt_c = f.mq_json(&["wt", "new", "c", "--from", "p"]);
+    let path_c = PathBuf::from(wt_c["lease"]["path"].as_str().unwrap());
+    fs::write(path_c.join("c1.txt"), "c1\n").unwrap();
+    git(&path_c, &["add", "c1.txt"]);
+    git(&path_c, &["commit", "-m", "c1"]);
+
+    // Child resets past refs/mq/base/c (back to origin/main) and commits c2.
+    git(&path_c, &["reset", "--hard", "origin/main"]);
+    fs::write(path_c.join("c2.txt"), "c2\n").unwrap();
+    git(&path_c, &["add", "c2.txt"]);
+    git(&path_c, &["commit", "-m", "c2"]);
+
+    // Submit MUST be rejected loudly asking for `git mq sync`!
+    let (sub_code, _, sub_err) = mq_in(&path_c, &["submit"]);
+    assert_ne!(sub_code, 0, "submit must fail when HEAD is not descendant of refs/mq/base/c");
+    assert!(sub_err.contains("git mq sync"), "stderr={sub_err}");
+
+    // `git mq sync` re-anchors refs/mq/base/c and replays c2 onto parent tip!
+    let sync_rep = mq_json_in(&path_c, &["sync"]);
+    assert_eq!(sync_rep["status"], "synced");
+    assert!(path_c.join("p.txt").exists());
+    assert!(path_c.join("c2.txt").exists());
+
+    // Now submit succeeds!
+    let sub_ok = mq_json_in(&path_c, &["submit"]);
+    assert_eq!(sub_ok["lease_id"], "c");
+}
+
+#[test]
+fn t24_ttl_expiry_empty_auto_reaped_vs_dirty_claimable_card_and_claim_resumes() {
+    let tmp = TempDir::new().unwrap();
+    let prune_log = tmp.path().join("prune.log");
+    let abandon_log = tmp.path().join("abandon.log");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+
+[hooks]
+on_prune = "echo $MQ_LEASE_ID:$MQ_OUTCOME >> '{}'"
+on_abandon = "echo $MQ_LEASE_ID:$MQ_OWNER:$MQ_SESSION:$MQ_CARD_PATH >> '{}'"
+"#,
+        prune_log.display(),
+        abandon_log.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    // 1. Empty worktree with 1s TTL -> should auto-reap on drain sweep.
+    let wt_empty = f.mq_json(&["wt", "new", "empty-wt", "--ttl", "1", "--owner", "bot-empty"]);
+    let path_empty = PathBuf::from(wt_empty["lease"]["path"].as_str().unwrap());
+
+    // 2. Dirty/unlanded worktree with 1s TTL and >96-byte session URI -> should become Claimable!
+    let orig_session = "conversation://7d972308-18a9-428c-8624-de22973849e3/agent/session/original-uri-exceeding-96-bytes-limit-check";
+    assert!(orig_session.len() > 96);
+    let wt_dirty = f.mq_json(&[
+        "wt",
+        "new",
+        "dirty-wt",
+        "--ttl",
+        "1",
+        "--owner",
+        "bot-orig",
+        "--session",
+        orig_session,
+    ]);
+    let path_dirty = PathBuf::from(wt_dirty["lease"]["path"].as_str().unwrap());
+    fs::write(path_dirty.join("committed.txt"), "wip-commit\n").unwrap();
+    git(&path_dirty, &["add", "committed.txt"]);
+    git(&path_dirty, &["commit", "-m", "partial progress"]);
+    fs::write(path_dirty.join("unstaged.txt"), "wip-dirty\n").unwrap();
+
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    // Drain sweeps expired leases.
+    let _ = f.mq_json(&["drain", "--once"]);
+
+    // Empty worktree was auto-reaped.
+    assert!(!path_empty.exists(), "empty expired worktree must be auto-reaped");
+    let plog = fs::read_to_string(&prune_log).unwrap();
+    assert!(plog.contains("empty-wt:expired_empty"), "prune log={plog}");
+
+    // Dirty worktree became Claimable with <=2 KB card & on_abandon hook.
+    assert!(path_dirty.exists(), "dirty worktree must never be silently deleted");
+    let alog = fs::read_to_string(&abandon_log).unwrap();
+    assert!(alog.contains(&format!("dirty-wt:bot-orig:{orig_session}:")), "abandon log={alog}");
+
+    let fails = f.mq_json(&["failures"]);
+    let cards = fails.as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["kind"], "abandoned_worktree");
+    assert_eq!(cards[0]["item_id"], "wt-dirty-wt");
+    assert_eq!(cards[0]["origin_session"], orig_session);
+    assert_eq!(cards[0]["session"], orig_session);
+    assert_eq!(cards[0]["worktree_path"], path_dirty.display().to_string());
+    assert!(!cards[0]["commits"].as_array().unwrap().is_empty());
+    assert!(cards[0]["diff_stat"].as_str().unwrap().contains("unstaged.txt"));
+    assert!(serde_json::to_string(&cards[0]).unwrap().len() <= 2048);
+
+    // Another agent claims the abandoned worktree via `claim --next`.
+    let claimed = f.mq_json(&[
+        "claim",
+        "--next",
+        "--owner",
+        "bot-fixer",
+        "--session",
+        "conversation://fixer-session-2",
+    ]);
+    assert_eq!(claimed["status"], "claimed");
+    assert_eq!(claimed["failure"]["kind"], "abandoned_worktree");
+    assert_eq!(claimed["failure"]["origin_session"], orig_session);
+    assert_eq!(claimed["worktree_path"], path_dirty.display().to_string());
+
+    // Lease is now Active with new owner & session, preserving origin_session!
+    let dag = f.mq_json(&["wt", "dag"]);
+    let dirty_node = dag["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "dirty-wt")
+        .unwrap();
+    assert_eq!(dirty_node["state"], "active");
+    assert_eq!(dirty_node["owner"], "bot-fixer");
+    assert_eq!(dirty_node["session"], "conversation://fixer-session-2");
+    assert_eq!(dirty_node["origin_session"], orig_session);
+
+    // Fixer finishes work, commits, submits, and drains cleanly!
+    git(&path_dirty, &["add", "unstaged.txt"]);
+    git(&path_dirty, &["commit", "-m", "finish work"]);
+    mq_json_in(&path_dirty, &["submit"]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 1);
+    assert!(!path_dirty.exists());
+    let files = f.origin_files();
+    assert!(files.contains(&"committed.txt".to_string()));
+    assert!(files.contains(&"unstaged.txt".to_string()));
+}
+
+#[test]
+fn t25_wt_rm_archive_pins_ref_and_refuses_while_live_dependent_exists() {
+    let tmp = TempDir::new().unwrap();
+    let prune_log = tmp.path().join("prune.log");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[hooks]
+on_prune = "echo $MQ_LEASE_ID:$MQ_OUTCOME >> '{}'"
+"#,
+        prune_log.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    let wt_base = f.mq_json(&["wt", "new", "base-wt"]);
+    let path_base = PathBuf::from(wt_base["lease"]["path"].as_str().unwrap());
+    fs::write(path_base.join("tracked.txt"), "v1\n").unwrap();
+    git(&path_base, &["add", "tracked.txt"]);
+    git(&path_base, &["commit", "-m", "base commit"]);
+    // Also add unstaged edit + untracked file!
+    fs::write(path_base.join("tracked.txt"), "v2-unstaged\n").unwrap();
+    fs::write(path_base.join("untracked.txt"), "precious-untracked\n").unwrap();
+
+    let _wt_child = f.mq_json(&["wt", "new", "child-wt", "--from", "base-wt"]);
+
+    // 1. Refuses removing base-wt while live dependent child-wt exists!
+    let (c1, _, e1) = f.mq(&["wt", "rm", "base-wt", "--archive"]);
+    assert_ne!(c1, 0, "must refuse removing parent with live dependent");
+    assert!(e1.contains("child-wt"), "stderr={e1}");
+
+    // 2. Remove empty child-wt cleanly.
+    let rm_child = f.mq_json(&["wt", "rm", "child-wt"]);
+    assert_eq!(rm_child["outcome"], "discarded");
+
+    // 3. Removing dirty base-wt WITHOUT --archive or --force MUST refuse!
+    let (c2, _, e2) = f.mq(&["wt", "rm", "base-wt"]);
+    assert_ne!(c2, 0, "must refuse removing dirty worktree without --archive/--force");
+    assert!(e2.contains("--archive"), "stderr={e2}");
+
+    // 4. `wt rm base-wt --archive` snapshots ALL files to refs/mq/archived/base-wt, then removes!
+    let rm_arch = f.mq_json(&["wt", "rm", "base-wt", "--archive"]);
+    assert_eq!(rm_arch["outcome"], "archived");
+    assert_eq!(rm_arch["archive_ref"], "refs/mq/archived/base-wt");
+    assert!(!path_base.exists());
+
+    // Verify lossless archived contents via `git show`!
+    assert_eq!(
+        git(&f.work, &["show", "refs/mq/archived/base-wt:tracked.txt"]),
+        "v2-unstaged"
+    );
+    assert_eq!(
+        git(&f.work, &["show", "refs/mq/archived/base-wt:untracked.txt"]),
+        "precious-untracked"
+    );
+    // Cut-point ref cleaned up and on_prune fired with archived!
+    let plog = fs::read_to_string(&prune_log).unwrap();
+    assert!(plog.contains("base-wt:archived"), "prune log={plog}");
+}
+
+#[test]
+fn t26_wt_adopt_scan_prunes_missing_reaps_clean_claims_dirty_skips_protected() {
+    let tmp = TempDir::new().unwrap();
+    let prune_log = tmp.path().join("prune.log");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[worktrees]
+protect = ["protected-wt"]
+
+[hooks]
+on_prune = "echo $MQ_LEASE_ID:$MQ_OUTCOME >> '{}'"
+"#,
+        prune_log.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    // 1. Missing worktree (deleted on disk).
+    let missing_dir = f._tmp.path().join("missing-wt");
+    git(&f.work, &["worktree", "add", "-b", "br-missing", missing_dir.to_str().unwrap(), "origin/main"]);
+    fs::remove_dir_all(&missing_dir).unwrap();
+
+    // 2. Clean landed worktree (0 unlanded commits).
+    let clean_dir = f._tmp.path().join("clean-landed-wt");
+    git(&f.work, &["worktree", "add", "-b", "br-clean", clean_dir.to_str().unwrap(), "origin/main"]);
+
+    // 3. Dirty / unlanded unmanaged worktree.
+    let dirty_dir = f._tmp.path().join("dirty-orphan-wt");
+    git(&f.work, &["worktree", "add", "-b", "br-dirty", dirty_dir.to_str().unwrap(), "origin/main"]);
+    fs::write(dirty_dir.join("orphan.txt"), "unsaved-work\n").unwrap();
+    git(&dirty_dir, &["add", "orphan.txt"]);
+    git(&dirty_dir, &["commit", "-m", "unlanded orphan"]);
+
+    // 4. Protected worktree (clean, but protected in .mq.toml!).
+    let protected_dir = f._tmp.path().join("protected-wt");
+    git(&f.work, &["worktree", "add", "-b", "br-prot", protected_dir.to_str().unwrap(), "origin/main"]);
+
+    // 5. Already-managed active lease (must be skipped by --scan).
+    let active = f.mq_json(&["wt", "new", "active-wt"]);
+    let active_dir = PathBuf::from(active["lease"]["path"].as_str().unwrap());
+
+    let scan = f.mq_json(&["wt", "adopt", "--scan"]);
+    assert_eq!(scan["pruned"].as_array().unwrap().len(), 1, "scan={scan}");
+    assert_eq!(scan["reaped"].as_array().unwrap().len(), 1, "scan={scan}");
+    assert_eq!(
+        scan["adopted_claimable"],
+        serde_json::json!(["dirty-orphan-wt"]),
+        "scan={scan}"
+    );
+    assert!(!clean_dir.exists(), "clean landed worktree must be auto-reaped");
+    assert!(dirty_dir.exists(), "dirty worktree must remain on disk as Claimable");
+    assert!(protected_dir.exists(), "protected worktree must never be reaped");
+    assert!(active_dir.exists(), "managed active lease must be untouched");
+
+    let plog = fs::read_to_string(&prune_log).unwrap();
+    assert!(plog.contains("clean-landed-wt:landed_clean"), "prune log={plog}");
+
+    // Dirty orphan appears in `wt dag` claimable and `failures` as abandoned_worktree!
+    let dag = f.mq_json(&["wt", "dag"]);
+    assert!(dag["claimable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("dirty-orphan-wt")));
+
+    // Single-path `wt adopt <path>` adopts an existing worktree in-place into Active!
+    let manual_dir = f._tmp.path().join("manual-wt");
+    git(&f.work, &["worktree", "add", "-b", "br-manual", manual_dir.to_str().unwrap(), "origin/main"]);
+    let adopted = f.mq_json(&["wt", "adopt", manual_dir.to_str().unwrap(), "--owner", "me"]);
+    assert_eq!(adopted["name"], "manual-wt");
+    assert_eq!(adopted["state"], "active");
+    assert_eq!(adopted["owner"], "me");
+}
+
+#[test]
+fn t27_mcp_wt_tools_and_zero_behavior_change_without_wt() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    // 1. Standard MQ flow without using `wt` must not create `.git/mq/leases`.
+    f.commit_branch("plain", &[("plain.txt", "ok\n")]);
+    f.submit("plain", "plain", &[]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 1);
+    assert!(
+        !f.work.join(".git/mq/leases").exists(),
+        "repos not using wt must have zero wt state files"
+    );
+
+    // 2. MCP exposes mq_wt_new, mq_wt_renew, mq_wt_dag, mq_wt_rm and executes them cleanly.
+    let mut child = Command::new(bin())
+        .current_dir(&f.work)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git-mq mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mq_wt_new","arguments":{{"name":"mcp-wt","owner":"mcp-bot"}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"mq_wt_renew","arguments":{{"name":"mcp-wt","ttl":3600}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"mq_wt_dag","arguments":{{}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"mq_wt_rm","arguments":{{"name":"mcp-wt"}}}}}}"#).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    let tools = lines[0]["result"]["tools"].as_array().unwrap();
+    for expected in ["mq_wt_new", "mq_wt_renew", "mq_wt_dag", "mq_wt_rm"] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "missing MCP tool {expected}"
+        );
+    }
+    for resp in &lines[1..] {
+        assert!(
+            resp["result"].get("isError").is_none(),
+            "MCP tool call returned error: {resp}"
+        );
+    }
+}

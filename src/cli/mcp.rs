@@ -11,6 +11,8 @@ use crate::engine::daemon::{
 };
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
+use crate::engine::wt::{wt_dag, wt_new, wt_renew, wt_rm, WtNewOptions};
+use std::path::PathBuf;
 
 /// Thin stdio JSON-RPC 2.0 MCP server exposing git-mq tools directly to coding agents.
 pub fn serve_stdio(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
@@ -159,12 +161,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "mq_claim",
-            "description": "Atomically claim one quarantined failure via Git CAS lease so only one agent fixes it.",
+            "description": "Atomically claim one quarantined failure or abandoned worktree via Git CAS lease so only one agent fixes it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
                     "owner": { "type": "string" },
+                    "session": { "type": "string" },
                     "ttl": { "type": "integer" },
                     "local_only": { "type": "boolean" }
                 }
@@ -189,6 +192,53 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "id": { "type": "string" },
                     "local_only": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "mq_wt_new",
+            "description": "Create a leased linked worktree branched from target or parent lease(s).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "from": { "type": "array", "items": { "type": "string" } },
+                    "after": { "type": "array", "items": { "type": "string" } },
+                    "path": { "type": "string" },
+                    "ttl": { "type": "integer" },
+                    "owner": { "type": "string" },
+                    "session": { "type": "string" },
+                    "pid": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "mq_wt_renew",
+            "description": "Extend TTL on an active worktree lease.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "ttl": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "mq_wt_dag",
+            "description": "Return the live worktree and queue dependency DAG.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "mq_wt_rm",
+            "description": "Remove a leased worktree (set archive=true to snapshot uncommitted/unlanded work to refs/mq/archived/<name> first).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "archive": { "type": "boolean" },
+                    "force": { "type": "boolean" }
                 }
             }
         }
@@ -264,9 +314,22 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
         "mq_claim" => {
             let id = args.get("id").and_then(|v| v.as_str());
             let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("agent");
+            let session = args
+                .get("session")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty()));
             let ttl = args.get("ttl").and_then(|v| v.as_u64()).unwrap_or(1800);
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
-            Ok(serde_json::to_value(claim_failure(repo, paths, id, owner, ttl, local_only)?)?)
+            Ok(serde_json::to_value(claim_failure(
+                repo,
+                paths,
+                id,
+                owner,
+                session.as_deref(),
+                ttl,
+                local_only,
+            )?)?)
         }
         "mq_sync" => {
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -279,6 +342,66 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                 .ok_or_else(|| anyhow::anyhow!("missing required argument 'id'"))?;
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(serde_json::to_value(cancel_item(repo, paths, id, local_only)?)?)
+        }
+        "mq_wt_new" => {
+            let wt_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument 'name'"))?
+                .to_string();
+            let from = args
+                .get("from")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let after = args
+                .get("after")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let path = args.get("path").and_then(|v| v.as_str()).map(PathBuf::from);
+            let ttl = args.get("ttl").and_then(|v| v.as_u64());
+            let owner = args.get("owner").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+            let session = args.get("session").and_then(|v| v.as_str()).map(ToOwned::to_owned);
+            let pid = args.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
+            let rep = wt_new(
+                repo,
+                paths,
+                &WtNewOptions {
+                    name: wt_name,
+                    from,
+                    after,
+                    path,
+                    ttl,
+                    owner,
+                    session,
+                    pid,
+                },
+            )?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "mq_wt_renew" => {
+            let wt_name = args.get("name").and_then(|v| v.as_str());
+            let ttl = args.get("ttl").and_then(|v| v.as_u64());
+            Ok(serde_json::to_value(wt_renew(repo, paths, wt_name, ttl)?)?)
+        }
+        "mq_wt_dag" => Ok(serde_json::to_value(wt_dag(repo, paths)?)?),
+        "mq_wt_rm" => {
+            let wt_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument 'name'"))?;
+            let archive = args.get("archive").and_then(|v| v.as_bool()).unwrap_or(false);
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(wt_rm(repo, paths, wt_name, archive, force)?)?)
         }
         _ => anyhow::bail!("unknown tool '{name}'"),
     }

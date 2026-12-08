@@ -5,7 +5,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::core::failure::FailureReport;
+use crate::core::failure::{
+    FailureReport, CARD_KIND_ABANDONED_WORKTREE, CARD_KIND_QUARANTINED,
+};
 use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
 use crate::engine::config::{load_trusted_config, MqConfig};
 use crate::engine::drain::{
@@ -13,6 +15,7 @@ use crate::engine::drain::{
 };
 use crate::engine::git::{GitRepo, RebaseOutcome};
 use crate::engine::lock::{write_atomic, MqPaths, StateLock};
+use crate::engine::wt;
 
 pub fn now_unix() -> u64 {
     SystemTime::now()
@@ -52,6 +55,8 @@ pub struct ClaimReport {
     pub status: String,
     pub lease: Option<ClaimLease>,
     pub failure: Option<FailureReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
     pub next_action: String,
 }
 
@@ -85,13 +90,14 @@ pub fn has_active_claim(
         .unwrap_or(false)
 }
 
-/// Atomically claim one quarantined failure (specific `id` or oldest unclaimed `--next`).
+/// Atomically claim one quarantined failure or abandoned worktree (specific `id` or oldest unclaimed `--next`).
 /// Mirrors `formal/tla/ClaimLease.tla`: CAS create on fresh, CAS steal on expired TTL.
 pub fn claim_failure(
     repo: &GitRepo,
     paths: &MqPaths,
     id: Option<&str>,
     owner: &str,
+    session: Option<&str>,
     ttl_secs: u64,
     local_only: bool,
 ) -> Result<ClaimReport> {
@@ -104,7 +110,10 @@ pub fn claim_failure(
 
     let failures = load_failures(paths)?;
     let candidates: Vec<FailureReport> = match id {
-        Some(target) => failures.into_iter().filter(|f| f.item_id == target).collect(),
+        Some(target) => failures
+            .into_iter()
+            .filter(|f| f.item_id == target || f.lease_id.as_deref() == Some(target))
+            .collect(),
         None => failures,
     };
     if candidates.is_empty() {
@@ -112,7 +121,8 @@ pub fn claim_failure(
             status: "none_available".into(),
             lease: None,
             failure: None,
-            next_action: "No quarantined failures available to claim.".into(),
+            worktree_path: None,
+            next_action: "No quarantined failures or abandoned worktrees available to claim.".into(),
         });
     }
 
@@ -149,6 +159,17 @@ pub fn claim_failure(
         let commit_sha = repo.create_lease_commit(&payload)?;
         if repo.cas_update_ref(remote.as_deref(), &ref_name, &commit_sha, expected_old)? {
             lease.lease_sha = commit_sha;
+            let is_abandoned_wt = fail.kind == CARD_KIND_ABANDONED_WORKTREE;
+            if let Some(ref lease_name) = fail.lease_id {
+                let _ = wt::on_lease_claimed(
+                    paths,
+                    lease_name,
+                    owner,
+                    session,
+                    ttl,
+                    is_abandoned_wt,
+                );
+            }
             let _ = append_event(
                 paths,
                 &EventRecord {
@@ -158,17 +179,32 @@ pub fn claim_failure(
                     batch_number: None,
                     sha: Some(fail.sha.clone()),
                     duration_secs: None,
-                    detail: Some(format!("owner={owner} ttl={ttl}s")),
+                    detail: Some(format!("owner={owner} ttl={ttl}s kind={}", fail.kind)),
                 },
             );
-            let next_action = format!(
-                "{} Then run `git mq submit --replaces {} --name {}`.",
-                fail.retry_command, fail.item_id, fail.slug
-            );
+            let worktree_path = fail.worktree_path.clone();
+            let next_action = if is_abandoned_wt {
+                let wt_str = worktree_path.as_deref().unwrap_or("<worktree>");
+                let br = fail.branch.as_deref().unwrap_or("HEAD");
+                format!(
+                    "Resume work in {wt_str} (branch {br}) and run `git mq submit` when ready."
+                )
+            } else if let Some(ref wt_str) = worktree_path {
+                format!(
+                    "Resume in {wt_str}, fix failing gate '{}', and run `git mq submit`.",
+                    fail.gate
+                )
+            } else {
+                format!(
+                    "{} Then run `git mq submit --replaces {} --name {}`.",
+                    fail.retry_command, fail.item_id, fail.slug
+                )
+            };
             return Ok(ClaimReport {
                 status: "claimed".into(),
                 lease: Some(lease),
                 failure: Some(fail),
+                worktree_path,
                 next_action,
             });
         }
@@ -189,6 +225,7 @@ pub fn claim_failure(
             status: "already_claimed".into(),
             lease: Some(cur.clone()),
             failure: None,
+            worktree_path: None,
             next_action: format!(
                 "Item '{}' is actively claimed by '{}' until unix {}. Pick another task.",
                 cur.item_id, cur.owner, cur.expires_at
@@ -199,6 +236,7 @@ pub fn claim_failure(
             status: "none_available".into(),
             lease: None,
             failure: None,
+            worktree_path: None,
             next_action: "No unclaimed failures remain.".into(),
         })
     }
@@ -366,7 +404,8 @@ pub fn latest_target_sha(repo: &GitRepo, remote: Option<&str>, target_branch: &s
         .unwrap_or_default()
 }
 
-/// Rebase the current clean worktree onto the latest target branch tip.
+/// Rebase the current clean worktree onto the latest target branch tip (or dynamic parent base
+/// for managed leased worktrees created via `git mq wt`).
 pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
     if !repo.is_worktree_clean()? {
@@ -386,6 +425,13 @@ pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
     if target_sha.is_empty() {
         bail!("cannot resolve target branch '{target_branch}'");
     }
+
+    // If inside a managed leased worktree, restack via `--onto` dynamic named deps + renew TTL.
+    let paths = MqPaths::from_common_dir(repo.common_dir());
+    if let Some(lease) = wt::find_lease_by_worktree(&paths, repo.root()) {
+        return wt::sync_leased_worktree(repo, &paths, &cfg, &lease, &target_branch, &target_sha);
+    }
+
     let behind_before = repo.commits_behind(&target_sha);
     let current_head = repo.rev_parse("HEAD")?;
     if behind_before == 0 {
@@ -447,8 +493,13 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         None => repo.current_branch().unwrap_or_else(|_| "HEAD".into()),
     };
 
+    // If running inside a managed leased worktree, validate base ancestry + linearity and inherit metadata.
+    let leased_meta = wt::prepare_leased_submit(repo, paths, &sha, opts.branch.as_deref())?;
+
     let raw_slug = opts.name.clone().unwrap_or_else(|| {
-        if branch_name == "HEAD" {
+        if let Some(ref meta) = leased_meta {
+            meta.lease_name.clone()
+        } else if branch_name == "HEAD" {
             format!("commit-{}", &sha[..8.min(sha.len())])
         } else {
             branch_name.clone()
@@ -478,13 +529,41 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
 
     repo.publish_queue_ref(queue_remote.as_deref(), &ref_name, &sha)?;
 
-    if let Some(ref old_id) = opts.replaces {
+    let effective_replaces = opts.replaces.clone().or_else(|| {
+        leased_meta
+            .as_ref()
+            .and_then(|m| m.replaces_failure_id.clone())
+    });
+    if let Some(ref old_id) = effective_replaces {
         let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
         let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
         let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
         let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
         let _ = fs::remove_file(paths.failure_path(old_id));
     }
+
+    let mut effective_after: Vec<String> = Vec::new();
+    if let Some(ref meta) = leased_meta {
+        for dep in &meta.deps {
+            if !effective_after.contains(dep) {
+                effective_after.push(dep.clone());
+            }
+        }
+    }
+    for dep in &opts.after {
+        if !effective_after.contains(dep) {
+            effective_after.push(dep.clone());
+        }
+    }
+
+    let effective_owner = opts
+        .owner
+        .clone()
+        .or_else(|| leased_meta.as_ref().and_then(|m| m.owner.clone()));
+    let effective_session = opts
+        .session
+        .clone()
+        .or_else(|| leased_meta.as_ref().and_then(|m| m.session.clone()));
 
     let item = QueueItem {
         id: id.clone(),
@@ -493,7 +572,7 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         branch: branch_name,
         ref_name,
         priority: opts.priority,
-        after: opts.after.clone(),
+        after: effective_after,
         submitted_at: ts,
         state: ItemState::Queued,
         landed_sha: None,
@@ -501,13 +580,15 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         verify_secs: None,
         failure_summary: None,
         repro_cmd: None,
-        submitted_by: opts.owner.clone(),
-        session: opts.session.clone(),
+        submitted_by: effective_owner,
+        session: effective_session,
+        base_sha: leased_meta.as_ref().map(|m| m.base_sha.clone()),
+        lease_id: leased_meta.as_ref().map(|m| m.lease_name.clone()),
     };
 
     // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.
     update_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size, |state| {
-        if let Some(ref old_id) = opts.replaces {
+        if let Some(ref old_id) = effective_replaces {
             if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
                 old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
                 old_item.failure_summary = Some(format!("replaced by {id}"));
@@ -520,6 +601,9 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         }
         Ok(())
     })?;
+    if let Some(ref meta) = leased_meta {
+        wt::mark_lease_submitted(repo, paths, &meta.lease_name, &id, &sha)?;
+    }
     append_event(
         paths,
         &EventRecord {
@@ -760,8 +844,20 @@ pub fn quarantine_item(
         _ => format!("Fix failing gate '{}' and run `git mq submit`.", detail.gate),
     };
 
+    let lease_info = item
+        .lease_id
+        .as_deref()
+        .and_then(|lname| wt::read_lease_unlocked(paths, lname));
+    let lease_dependents = if let Some(ref l) = lease_info {
+        let all = wt::load_all_leases_unlocked(paths);
+        wt::live_dependents(&all, &l.name)
+    } else {
+        Vec::new()
+    };
+
     let report = FailureReport {
         schema_version: 1,
+        kind: CARD_KIND_QUARANTINED.into(),
         item_id: item.id.clone(),
         slug: item.slug.clone(),
         sha: item.sha.clone(),
@@ -777,6 +873,20 @@ pub fn quarantine_item(
         failed_ref: failed_ref.clone(),
         submitted_by: item.submitted_by.clone(),
         session: item.session.clone(),
+        origin_session: lease_info
+            .as_ref()
+            .and_then(|l| l.origin_session.clone())
+            .or_else(|| item.session.clone()),
+        worktree_path: lease_info.as_ref().map(|l| l.path.clone()),
+        branch: lease_info
+            .as_ref()
+            .map(|l| l.branch.clone())
+            .or_else(|| Some(item.branch.clone())),
+        lease_id: item.lease_id.clone(),
+        deps: item.after.clone(),
+        dependents: lease_dependents,
+        commits: Vec::new(),
+        diff_stat: None,
         timestamp: ts,
     };
 

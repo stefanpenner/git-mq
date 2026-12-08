@@ -5,10 +5,21 @@ use crate::core::state::QuarantineReason;
 /// Strict serialized JSON size limit for every failure card (2048 bytes).
 pub const MAX_FAILURE_JSON_BYTES: usize = 2048;
 
-/// Fixed-schema v1 failure report designed for zero-noise agent handoff.
+/// Card kind for quarantined MQ failures.
+pub const CARD_KIND_QUARANTINED: &str = "quarantined";
+/// Card kind for abandoned leased or scanned worktrees.
+pub const CARD_KIND_ABANDONED_WORKTREE: &str = "abandoned_worktree";
+
+fn default_card_kind() -> String {
+    CARD_KIND_QUARANTINED.into()
+}
+
+/// Fixed-schema v1 failure / claimable worktree card designed for zero-noise agent handoff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureReport {
     pub schema_version: u32,
+    #[serde(default = "default_card_kind")]
+    pub kind: String,
     pub item_id: String,
     pub slug: String,
     pub sha: String,
@@ -26,6 +37,22 @@ pub struct FailureReport {
     pub submitted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
     pub timestamp: u64,
 }
 
@@ -58,26 +85,44 @@ pub fn tail_utf8(s: &str, max_bytes: usize) -> String {
 }
 
 impl FailureReport {
-    /// Serialize the failure report as compact JSON guaranteed `<= MAX_FAILURE_JSON_BYTES` (2048 bytes).
+    /// Serialize the failure/claimable card as compact JSON guaranteed `<= MAX_FAILURE_JSON_BYTES` (2048 bytes).
     pub fn to_bounded_json(&self) -> String {
         let mut report = self.clone();
         report.schema_version = 1;
+        if report.kind.is_empty() {
+            report.kind = default_card_kind();
+        }
 
         // First cap long free-text fields generously, then tighten deterministically until <= 2048 bytes.
-        let budgets: &[(usize, usize, usize)] = &[
-            (280, 900, 180),
-            (200, 600, 140),
-            (160, 350, 120),
-            (120, 180, 100),
-            (96, 80, 80),
-            (64, 0, 64),
-            (32, 0, 32),
+        // Tuple: (summary_lim, tail_lim, action_lim, diff_stat_lim, max_commits, commit_line_lim)
+        let budgets: &[(usize, usize, usize, usize, usize, usize)] = &[
+            (280, 900, 180, 320, 8, 80),
+            (200, 600, 140, 220, 6, 72),
+            (160, 350, 120, 160, 5, 64),
+            (120, 180, 100, 120, 4, 56),
+            (96, 80, 80, 80, 3, 48),
+            (64, 0, 64, 48, 2, 40),
+            (32, 0, 32, 0, 0, 0),
         ];
 
-        for &(sum_lim, tail_lim, act_lim) in budgets {
+        for &(sum_lim, tail_lim, act_lim, diff_lim, max_commits, commit_lim) in budgets {
             report.summary = truncate_utf8(&self.summary, sum_lim);
             report.tail = tail_utf8(&self.tail, tail_lim);
             report.next_action = truncate_utf8(&self.next_action, act_lim);
+            report.diff_stat = if diff_lim == 0 {
+                None
+            } else {
+                self.diff_stat.as_deref().map(|d| truncate_utf8(d, diff_lim))
+            };
+            report.commits = if max_commits == 0 {
+                Vec::new()
+            } else {
+                self.commits
+                    .iter()
+                    .take(max_commits)
+                    .map(|c| truncate_utf8(c, commit_lim))
+                    .collect()
+            };
             if let Ok(json) = serde_json::to_string(&report) {
                 if json.len() <= MAX_FAILURE_JSON_BYTES {
                     return json;
@@ -87,6 +132,10 @@ impl FailureReport {
 
         // Extreme fallback if paths/IDs themselves are huge: trim all string fields proportionally.
         report.tail.clear();
+        report.diff_stat = None;
+        report.commits.clear();
+        report.deps.truncate(4);
+        report.dependents.truncate(4);
         report.summary = truncate_utf8(&self.summary, 48);
         report.next_action = truncate_utf8(&self.next_action, 48);
         report.retry_command = truncate_utf8(&self.retry_command, 160);
@@ -96,9 +145,20 @@ impl FailureReport {
         report.slug = truncate_utf8(&self.slug, 64);
         report.gate = truncate_utf8(&self.gate, 48);
         report.submitted_by = self.submitted_by.as_deref().map(|s| truncate_utf8(s, 64));
-        report.session = self.session.as_deref().map(|s| truncate_utf8(s, 96));
+        report.session = self.session.as_deref().map(|s| truncate_utf8(s, 160));
+        report.origin_session = self.origin_session.as_deref().map(|s| truncate_utf8(s, 160));
+        report.worktree_path = self.worktree_path.as_deref().map(|s| truncate_utf8(s, 160));
+        report.branch = self.branch.as_deref().map(|s| truncate_utf8(s, 64));
+        report.lease_id = self.lease_id.as_deref().map(|s| truncate_utf8(s, 64));
+        if let Ok(json) = serde_json::to_string(&report) {
+            if json.len() <= MAX_FAILURE_JSON_BYTES {
+                return json;
+            }
+        }
+        report.deps.clear();
+        report.dependents.clear();
         serde_json::to_string(&report).unwrap_or_else(|_| {
-            r#"{"schema_version":1,"reason":"unknown","summary":"failure report truncated"}"#.into()
+            r#"{"schema_version":1,"kind":"quarantined","reason":"unknown","summary":"failure report truncated"}"#.into()
         })
     }
 }
@@ -119,8 +179,13 @@ mod tests {
 
     #[test]
     fn failure_json_never_exceeds_2048_bytes() {
+        let long_session = format!(
+            "conversation://{}",
+            "7d972308-18a9-428c-8624-de22973849e3-extra-url-segment-for-uri-length-check"
+        );
         let huge = FailureReport {
             schema_version: 1,
+            kind: CARD_KIND_QUARANTINED.into(),
             item_id: "item-001".into(),
             slug: "fix-auth".into(),
             sha: "0123456789abcdef0123456789abcdef01234567".into(),
@@ -135,13 +200,24 @@ mod tests {
             log_path: "/tmp/very/long/log/path.log".into(),
             failed_ref: "refs/mq/failed/item-001".into(),
             submitted_by: Some("worker-1".into()),
-            session: Some("agy:conv-12345".into()),
+            session: Some(long_session.clone()),
+            origin_session: Some(long_session.clone()),
+            worktree_path: Some("/repo/.worktrees/fix-auth".into()),
+            branch: Some("wt/fix-auth".into()),
+            lease_id: Some("fix-auth".into()),
+            deps: vec!["base-auth".into()],
+            dependents: vec!["ui-auth".into()],
+            commits: (0..20).map(|i| format!("deadbee commit number {i} with long description")).collect(),
+            diff_stat: Some("src/auth.rs | 100 ++++\n".repeat(40)),
             timestamp: 1_700_000_000,
         };
         let json = huge.to_bounded_json();
         assert!(json.len() <= MAX_FAILURE_JSON_BYTES, "len was {}", json.len());
         let parsed: FailureReport = serde_json::from_str(&json).expect("valid json");
         assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.kind, CARD_KIND_QUARANTINED);
         assert_eq!(parsed.item_id, "item-001");
+        assert_eq!(parsed.session.as_deref(), Some(long_session.as_str()));
+        assert_eq!(parsed.origin_session.as_deref(), Some(long_session.as_str()));
     }
 }

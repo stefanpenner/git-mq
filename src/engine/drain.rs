@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::core::bisect::{run_bisect, BatchCheck};
-use crate::core::scheduler::{adaptive_batch_size, select_batch};
+use crate::core::scheduler::{adaptive_batch_size, select_batch_with_leases, LeaseDepContext};
 use crate::core::state::{
     ActiveBatch, BisectNode, GateProgress, ItemState, Priority, QuarantineReason, QueueItem,
     QueueState,
@@ -13,6 +13,7 @@ use crate::engine::daemon::{load_state, now_unix, quarantine_item, record_landed
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
 use crate::engine::lock::{DrainLock, MqPaths};
 use crate::engine::runner::run_gates;
+use crate::engine::wt;
 
 /// Options for `git mq drain`.
 #[derive(Debug, Clone, Default)]
@@ -116,6 +117,9 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             }
         }
 
+        // Sweep expired worktree leases at the start of each drain cycle (no-op if wt unused).
+        let _ = wt::sweep_expired_leases(repo, paths, &cfg, &base_sha);
+
         // Phase 1 (short StateLock RMW): recover any orphaned Testing items from a prior SIGKILL,
         // reconcile external queue refs, select the next batch, and mark ONLY selected items Testing.
         enum Phase1 {
@@ -124,6 +128,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             Batch { batch_number: u64, batch_items: Vec<QueueItem> },
         }
 
+        let mut phase1_quarantined_items: Vec<QueueItem> = Vec::new();
         let phase1 = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
             // Holding DrainLock proves no other drain process is active; recover any Testing items
             // orphaned by a prior SIGKILL back to Queued so they are never permanently wedged.
@@ -142,7 +147,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             );
             state.effective_batch_size = eff_batch;
 
-            let plan = select_batch(&state.items, eff_batch);
+            let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+            let plan = select_batch_with_leases(&state.items, eff_batch, &lease_ctx);
             quarantine_dep_issues(
                 repo,
                 paths,
@@ -154,6 +160,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 QuarantineReason::DepFailed,
                 "dependency item was quarantined",
                 &mut total_quarantined,
+                &mut phase1_quarantined_items,
             )?;
             quarantine_dep_issues(
                 repo,
@@ -166,6 +173,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 QuarantineReason::DepCycle,
                 "dependency cycle detected in --after graph",
                 &mut total_quarantined,
+                &mut phase1_quarantined_items,
             )?;
 
             if plan.batch.is_empty() {
@@ -213,6 +221,10 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             })
         })?;
 
+        for q_item in &phase1_quarantined_items {
+            let _ = wt::on_item_settled(repo, paths, &cfg, q_item, false, Some(&q_item.id), &base_sha);
+        }
+
         let (batch_number, batch_items) = match phase1 {
             Phase1::Paused(batch_number, next_action) => {
                 return Ok(DrainReport {
@@ -247,7 +259,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             &|it| it.id.clone(),
             &mut |sub: &[QueueItem]| {
                 let dep_snapshot = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
-                if let Some(fail) = check_dep_respect(sub, &dep_snapshot, &mut quarantined_in_bisect, &base_sha) {
+                let lease_ctx = wt::build_lease_dep_context(paths, &dep_snapshot.items);
+                if let Some(fail) = check_dep_respect(sub, &dep_snapshot, &lease_ctx, &mut quarantined_in_bisect, &base_sha) {
                     return BatchCheck::Failed(fail);
                 }
 
@@ -267,16 +280,23 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
 
                 let mut candidate_sha = base_sha.clone();
                 for item in sub {
-                    match repo.apply_item(&wt_path, &item.sha, &trusted_cfg.queue.strategy) {
+                    match repo.apply_item(
+                        &wt_path,
+                        &item.sha,
+                        item.base_sha.as_deref(),
+                        &trusted_cfg.queue.strategy,
+                    ) {
                         Ok(ApplyResult::Applied { head_sha, .. }) => candidate_sha = head_sha,
                         Ok(ApplyResult::Conflict { files, stderr }) => {
                             if sub.len() == 1 {
                                 quarantined_in_bisect.insert(item.id.clone());
                             }
-                            let summary = if files.is_empty() {
-                                "conflict during apply".into()
-                            } else {
+                            let summary = if !files.is_empty() {
                                 format!("rebase conflict in {}", files.join(", "))
+                            } else if stderr.contains("stale base_sha") {
+                                stderr.clone()
+                            } else {
+                                "conflict during apply".into()
                             };
                             return BatchCheck::Failed(BatchFailDetail {
                                 reason: QuarantineReason::RebaseConflict,
@@ -352,6 +372,17 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                             record_landed(repo, paths, &trusted_cfg, &target_branch, batch_number, sub, &candidate_sha, dag.total_secs, state);
                             Ok(())
                         });
+                        for it in sub {
+                            let _ = wt::on_item_settled(
+                                repo,
+                                paths,
+                                &trusted_cfg,
+                                it,
+                                true,
+                                None,
+                                &candidate_sha,
+                            );
+                        }
                         base_sha = candidate_sha;
                         BatchCheck::PassedAndLanded
                     }
@@ -389,6 +420,10 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             state.active_batch = None;
             Ok(())
         })?;
+
+        for (it, _) in &outcome.quarantined {
+            let _ = wt::on_item_settled(repo, paths, &cfg, it, false, Some(&it.id), &base_sha);
+        }
 
         if stale_lease_hit {
             continue;
@@ -438,14 +473,24 @@ fn fail_simple(reason: QuarantineReason, gate: &str, summary: String, base_sha: 
 fn check_dep_respect(
     sub: &[QueueItem],
     state: &QueueState,
+    lease_ctx: &LeaseDepContext,
     quarantined_in_bisect: &mut HashSet<String>,
     base_sha: &str,
 ) -> Option<BatchFailDetail> {
     let mut seen_in_sub: HashSet<&str> = HashSet::new();
     for item in sub {
         for dep in &item.after {
-            let dep_landed = state.items.iter().any(|x| x.id == *dep && matches!(x.state, ItemState::Landed));
-            if quarantined_in_bisect.contains(dep) || (!dep_landed && !seen_in_sub.contains(dep.as_str())) {
+            if lease_ctx.is_landed(dep) {
+                continue;
+            }
+            let resolved = lease_ctx.resolve_id(dep);
+            let dep_landed = state
+                .items
+                .iter()
+                .any(|x| x.id == resolved && matches!(x.state, ItemState::Landed));
+            if quarantined_in_bisect.contains(resolved)
+                || (!dep_landed && !seen_in_sub.contains(resolved))
+            {
                 if sub.len() == 1 {
                     quarantined_in_bisect.insert(item.id.clone());
                 }
@@ -477,6 +522,7 @@ fn quarantine_dep_issues(
     reason: QuarantineReason,
     summary: &str,
     out: &mut Vec<String>,
+    settled_out: &mut Vec<QueueItem>,
 ) -> Result<()> {
     for id in ids {
         quarantine_item(
@@ -497,6 +543,9 @@ fn quarantine_dep_issues(
             },
         )?;
         out.push(id.clone());
+        if let Some(it) = state.items.iter().find(|i| &i.id == id) {
+            settled_out.push(it.clone());
+        }
     }
     Ok(())
 }
@@ -539,6 +588,8 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
                 repro_cmd: None,
                 submitted_by: None,
                 session: None,
+                base_sha: None,
+                lease_id: None,
             });
         }
     }
