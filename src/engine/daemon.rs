@@ -9,7 +9,7 @@ use crate::core::failure::{
     FailureReport, CARD_KIND_ABANDONED_WORKTREE, CARD_KIND_QUARANTINED,
 };
 use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
-use crate::engine::config::{load_trusted_config, MqConfig};
+use crate::engine::config::{load_trusted_config, load_trusted_target_config, MqConfig};
 use crate::engine::drain::{
     drain_once, effective_queue_remote, effective_remote, BatchFailDetail, DrainOptions,
 };
@@ -407,20 +407,19 @@ pub fn latest_target_sha(repo: &GitRepo, remote: Option<&str>, target_branch: &s
 /// Rebase the current clean worktree onto the latest target branch tip (or dynamic parent base
 /// for managed leased worktrees created via `git mq wt`).
 pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let (boot_cfg, _, remote, target_branch) = load_trusted_target_config(repo, local_only)?;
     if !repo.is_worktree_clean()? {
         bail!("working tree has uncommitted changes (commit or stash before running `git mq sync`)");
     }
-    let remote = effective_remote(repo, &cfg, local_only);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
     if let Some(ref rem) = remote {
         let _ = repo.fetch_queue_and_target(
             rem,
             &target_branch,
-            &cfg.queue.normalized_ref_prefix(),
-            cfg.queue.sync_queue_refs(),
+            &boot_cfg.queue.normalized_ref_prefix(),
+            boot_cfg.queue.sync_queue_refs(),
         );
     }
+    let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, local_only)?;
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     if target_sha.is_empty() {
         bail!("cannot resolve target branch '{target_branch}'");

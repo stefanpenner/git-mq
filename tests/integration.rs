@@ -1796,3 +1796,182 @@ run = "exit 0"
         );
     }
 }
+
+#[test]
+fn t28_wt_adopt_scan_uses_trusted_origin_config_when_local_main_is_stale_and_skips_missing() {
+    // Initial `.mq.toml` on both local `main` and `origin/main` has NO `[worktrees] protect`.
+    let initial_cfg = r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#;
+    let f = TestRepo::new(initial_cfg);
+
+    // Create a clean unmanaged worktree `wt-publish` that will be protected by an upcoming
+    // commit landing on `origin/main` while local `refs/heads/main` and working tree stay stale.
+    let wt_publish = f._tmp.path().join("wt-publish");
+    git(
+        &f.work,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-publish",
+            wt_publish.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+
+    // Land a commit onto `origin/main` via `git mq submit` + `git mq drain --once` that adds
+    // `[worktrees] protect = ["wt-publish"]`. `drain` advances `origin/main` and
+    // `refs/remotes/origin/main` while local `refs/heads/main` and `f.work/.mq.toml` stay stale!
+    let updated_cfg = r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[worktrees]
+protect = ["wt-publish"]
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#;
+    f.commit_branch("add-protect", &[(".mq.toml", updated_cfg)]);
+    f.submit("add-protect", "add-protect", &[]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 1);
+
+    // Verify precondition: local `main` and working tree `.mq.toml` are stale (lack `wt-publish`),
+    // while `origin/main:.mq.toml` has `protect = ["wt-publish"]`.
+    assert_ne!(
+        git(&f.work, &["rev-parse", "refs/heads/main"]),
+        git(&f.work, &["rev-parse", "refs/remotes/origin/main"]),
+        "local main must remain stale behind origin/main"
+    );
+    assert!(
+        !fs::read_to_string(f.work.join(".mq.toml"))
+            .unwrap()
+            .contains("wt-publish"),
+        "stale working tree .mq.toml must not contain wt-publish"
+    );
+    assert!(
+        git(&f.work, &["show", "refs/remotes/origin/main:.mq.toml"]).contains("wt-publish"),
+        "trusted origin/main:.mq.toml must protect wt-publish"
+    );
+
+    // Add a clean non-protected worktree (should be reaped), a missing unlocked worktree
+    // (should be pruned FIRST), and a locked missing worktree (cannot be git-pruned, must be
+    // skipped and NEVER adopted as Claimable).
+    let clean_reap = f._tmp.path().join("clean-reap-wt");
+    git(
+        &f.work,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-reap",
+            clean_reap.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+
+    let gone_wt = f._tmp.path().join("gone-wt");
+    git(
+        &f.work,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-gone",
+            gone_wt.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    fs::remove_dir_all(&gone_wt).unwrap();
+
+    let locked_gone_wt = f._tmp.path().join("locked-gone-wt");
+    git(
+        &f.work,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-locked-gone",
+            locked_gone_wt.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    git(&f.work, &["worktree", "lock", locked_gone_wt.to_str().unwrap()]);
+    fs::remove_dir_all(&locked_gone_wt).unwrap();
+
+    // Run `git mq wt adopt --scan` from the stale local working tree!
+    let scan = f.mq_json(&["wt", "adopt", "--scan"]);
+
+    let skipped: Vec<&str> = scan["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let reaped: Vec<&str> = scan["reaped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let pruned: Vec<&str> = scan["pruned"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let claimable: Vec<&str> = scan["adopted_claimable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    // `wt-publish` MUST be protected from `origin/main:.mq.toml`: in `skipped`, NOT `reaped`, and intact on disk!
+    assert!(
+        wt_publish.exists(),
+        "protected wt-publish must NOT be deleted when local main is stale"
+    );
+    assert!(
+        skipped.iter().any(|p| p.ends_with("wt-publish")),
+        "wt-publish must be in skipped list; scan={scan}"
+    );
+    assert!(
+        !reaped.iter().any(|p| p.ends_with("wt-publish")),
+        "wt-publish must NOT be in reaped list; scan={scan}"
+    );
+
+    // Non-protected clean worktree WAS reaped.
+    assert!(!clean_reap.exists(), "clean-reap-wt must be reaped");
+    assert!(
+        reaped.iter().any(|p| p.ends_with("clean-reap-wt")),
+        "clean-reap-wt must be in reaped list; scan={scan}"
+    );
+
+    // Unlocked missing worktree was pruned FIRST; locked missing worktree was skipped;
+    // NEITHER was adopted as Claimable!
+    assert!(
+        pruned.iter().any(|p| p.ends_with("gone-wt")),
+        "gone-wt must be pruned; scan={scan}"
+    );
+    assert!(
+        skipped.iter().any(|p| p.ends_with("locked-gone-wt")),
+        "locked missing worktree must be skipped; scan={scan}"
+    );
+    assert!(
+        claimable.is_empty(),
+        "no missing worktree may ever be adopted as Claimable; scan={scan}"
+    );
+}

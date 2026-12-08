@@ -252,6 +252,64 @@ pub fn load_trusted_config(
     Ok((cfg, src))
 }
 
+/// Resolve and load `.mq.toml` from the trusted target branch ref first:
+/// 1. `refs/remotes/<remote>/<target>` (when a remote is active and the commit contains `.mq.toml`),
+/// 2. `refs/heads/<target>` (when local target exists and contains `.mq.toml`),
+/// 3. working tree `.mq.toml` / defaults (only when neither ref exists or has `.mq.toml`).
+///
+/// Mirrors `drain.rs` and `hook.rs` trust semantics so stale local checkouts or candidate branches
+/// never shadow `.mq.toml` settings (such as `[worktrees] protect`) that already landed on target.
+pub fn load_trusted_target_config(
+    repo: &GitRepo,
+    local_only: bool,
+) -> Result<(MqConfig, ConfigSource, Option<String>, String)> {
+    let boot_res = load_trusted_config(repo, None, None, None);
+    let (boot_cfg, boot_src) = match &boot_res {
+        Ok((c, s)) => (c.clone(), s.clone()),
+        Err(_) => (MqConfig::default(), ConfigSource::Defaults),
+    };
+
+    let boot_remote = if !local_only && repo.has_remote(&boot_cfg.queue.remote) {
+        Some(boot_cfg.queue.remote.clone())
+    } else {
+        None
+    };
+    let initial_target =
+        repo.detect_target_branch(boot_remote.as_deref(), &boot_cfg.queue.target_branch)?;
+
+    let mut candidate_refs: Vec<String> = Vec::new();
+    if let Some(ref rem) = boot_remote {
+        candidate_refs.push(format!("refs/remotes/{rem}/{initial_target}"));
+    }
+    candidate_refs.push(format!("refs/heads/{initial_target}"));
+
+    let mut resolved: Option<(MqConfig, ConfigSource)> = None;
+    for ref_name in &candidate_refs {
+        if let Some(sha) = repo.rev_parse_opt(ref_name) {
+            if repo.show_file(&sha, ".mq.toml")?.is_some() {
+                resolved = Some(load_trusted_config(repo, Some(&sha), None, None)?);
+                break;
+            }
+        }
+    }
+
+    let (cfg, src) = match resolved {
+        Some(pair) => pair,
+        None => {
+            boot_res?;
+            (boot_cfg, boot_src)
+        }
+    };
+
+    let remote = if !local_only && repo.has_remote(&cfg.queue.remote) {
+        Some(cfg.queue.remote.clone())
+    } else {
+        None
+    };
+    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    Ok((cfg, src, remote, target_branch))
+}
+
 /// Render a clean starter `.mq.toml` for `git mq init`.
 pub fn render_default_config(verify_cmd: Option<&str>) -> String {
     let cmd = verify_cmd.unwrap_or("cargo test");

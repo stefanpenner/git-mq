@@ -10,11 +10,10 @@ use crate::core::failure::{
 };
 use crate::core::scheduler::LeaseDepContext;
 use crate::core::state::{EventRecord, ItemState, QuarantineReason, QueueItem, QueueState};
-use crate::engine::config::{load_trusted_config, MqConfig};
+use crate::engine::config::{load_trusted_target_config, MqConfig};
 use crate::engine::daemon::{
     append_event, latest_target_sha, load_state, now_unix, run_hook_envs, SyncReport,
 };
-use crate::engine::drain::effective_remote;
 use crate::engine::git::{
     has_unlanded_commits_at, is_worktree_clean_at, run_git, GitRepo, LinkedWorktreeInfo,
     RebaseOutcome,
@@ -448,9 +447,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
     validate_lease_name(&opts.name)?;
     paths.ensure_dirs()?;
 
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, false);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     if target_sha.is_empty() {
         bail!("cannot resolve target branch '{target_branch}'");
@@ -625,7 +622,7 @@ pub fn wt_renew(
     name: Option<&str>,
     ttl_override: Option<u64>,
 ) -> Result<WorktreeLease> {
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let (cfg, _, _, _) = load_trusted_target_config(repo, false)?;
     let lease_name = match name {
         Some(n) => n.to_string(),
         None => find_lease_by_worktree(paths, repo.root())
@@ -677,8 +674,7 @@ pub fn auto_renew_if_active(repo: &GitRepo, paths: &MqPaths, cfg: &MqConfig) -> 
 
 /// `git mq wt dag`
 pub fn wt_dag(repo: &GitRepo, paths: &MqPaths) -> Result<DagReport> {
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
+    let (cfg, _, _, target_branch) = load_trusted_target_config(repo, false)?;
     let state: QueueState = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
     let leases = load_all_leases_unlocked(paths);
     let now = now_unix();
@@ -886,9 +882,7 @@ pub fn wt_adopt_single(
     session_opt: Option<&str>,
 ) -> Result<WorktreeLease> {
     paths.ensure_dirs()?;
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, false);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     let main_root = repo.main_root();
 
@@ -991,13 +985,28 @@ pub fn wt_adopt_single(
 /// `git mq wt adopt --scan`
 pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport> {
     paths.ensure_dirs()?;
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, false);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     let main_root = repo.main_root();
 
+    let mut pruned = Vec::new();
+    let mut reaped = Vec::new();
+    let mut adopted_claimable = Vec::new();
+    let mut skipped = Vec::new();
+
+    // Prune missing/stale worktree admin entries FIRST so we never inspect or adopt phantom paths.
+    let pre_worktrees: Vec<LinkedWorktreeInfo> = repo.list_worktrees()?;
+    let _ = run_git(&main_root, &["worktree", "prune", "--expire", "now"]);
     let worktrees: Vec<LinkedWorktreeInfo> = repo.list_worktrees()?;
+    let live_wt_paths: HashSet<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
+    for wt in &pre_worktrees {
+        if !is_internal_or_root_worktree(&wt.path, &main_root, paths, &cfg)
+            && !live_wt_paths.contains(&wt.path)
+        {
+            pruned.push(wt.path.display().to_string());
+        }
+    }
+
     let mut existing_leases = load_all_leases_unlocked(paths);
     let managed_paths: HashSet<PathBuf> = existing_leases
         .iter()
@@ -1005,15 +1014,15 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
         .map(|l| canonicalize_best_effort(Path::new(&l.path)))
         .collect();
 
-    let mut pruned = Vec::new();
-    let mut reaped = Vec::new();
-    let mut adopted_claimable = Vec::new();
-    let mut skipped = Vec::new();
-    let mut need_git_prune = false;
-
     for wt in worktrees {
         let wt_display = wt.path.display().to_string();
         if is_internal_or_root_worktree(&wt.path, &main_root, paths, &cfg) {
+            continue;
+        }
+        // Never reap or adopt any worktree that is missing on disk or still marked prunable
+        // (e.g. a locked worktree whose directory was deleted).
+        if wt.prunable || !wt.path.exists() {
+            skipped.push(wt_display);
             continue;
         }
         if is_protected_worktree(&wt.path, &main_root, &cfg.worktrees.protect) {
@@ -1021,15 +1030,12 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             continue;
         }
         let canon = canonicalize_best_effort(&wt.path);
-        if managed_paths.contains(&canon) {
+        if !canon.exists() || !canon.join(".git").exists() {
             skipped.push(wt_display);
             continue;
         }
-
-        // Case 1: Missing on disk or prunable -> prune!
-        if wt.prunable || !wt.path.exists() {
-            need_git_prune = true;
-            pruned.push(wt_display);
+        if managed_paths.contains(&canon) {
+            skipped.push(wt_display);
             continue;
         }
 
@@ -1111,10 +1117,6 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
         adopted_claimable.push(name);
     }
 
-    if need_git_prune {
-        let _ = run_git(&main_root, &["worktree", "prune", "--expire", "now"]);
-    }
-
     Ok(AdoptScanReport {
         pruned,
         reaped,
@@ -1150,9 +1152,7 @@ pub fn wt_rm(
     archive: bool,
     force: bool,
 ) -> Result<WtRmReport> {
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, false);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     let main_root = repo.main_root();
 

@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs, WtAction};
 use crate::core::failure::CARD_KIND_ABANDONED_WORKTREE;
 use crate::core::state::{ItemState, Priority};
-use crate::engine::config::{load_trusted_config, render_default_config};
+use crate::engine::config::{load_trusted_target_config, render_default_config};
 use crate::engine::daemon::{
     cancel_item, claim_failure, has_active_claim, latest_target_sha, load_failures, load_state,
     now_unix, retry_item, run_daemon_loop, set_queue_paused, submit_item, sync_worktree,
     SubmitOptions,
 };
-use crate::engine::drain::{drain_once, effective_queue_remote, effective_remote, DrainOptions};
+use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
 use crate::engine::git::GitRepo;
 use crate::engine::hook::{
     install_pre_push_hook, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
@@ -199,10 +199,8 @@ fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Re
 }
 
 pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::Value> {
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
     let _ = wt::auto_renew_if_active(repo, paths, &cfg);
-    let remote = effective_remote(repo, &cfg, false);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     let behind_target = repo.commits_behind(&target_sha);
     let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
@@ -294,8 +292,7 @@ fn cmd_status(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
 }
 
 fn cmd_stats(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
+    let (cfg, _, _, target_branch) = load_trusted_target_config(repo, false)?;
     let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
     let stats = state.compute_stats();
     emit(&stats, json, || {
@@ -353,7 +350,7 @@ fn cmd_failures(
     show_all: bool,
     json: bool,
 ) -> Result<i32> {
-    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let (cfg, _, _, _) = load_trusted_target_config(repo, false)?;
     let remote = effective_queue_remote(repo, &cfg, false);
     let now = now_unix();
     let mut reports = load_failures(paths)?;
@@ -467,12 +464,8 @@ fn cmd_watch(
 }
 
 fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
-    let (cfg, src) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, false);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
-    let target_sha = repo
-        .rev_parse_opt(&format!("refs/heads/{target_branch}"))
-        .unwrap_or_default();
+    let (cfg, src, remote, target_branch) = load_trusted_target_config(repo, false)?;
+    let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     let trusted_cfg_on_target = if !target_sha.is_empty() {
         repo.show_file(&target_sha, ".mq.toml")?.is_some()
     } else {
