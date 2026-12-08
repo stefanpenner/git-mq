@@ -11,7 +11,7 @@ use crate::engine::daemon::{
     now_unix, retry_item, run_daemon_loop, set_queue_paused, submit_item, sync_worktree,
     SubmitOptions,
 };
-use crate::engine::drain::{drain_once, effective_remote, DrainOptions};
+use crate::engine::drain::{drain_once, effective_queue_remote, effective_remote, DrainOptions};
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
 
@@ -312,7 +312,7 @@ fn cmd_failures(
     json: bool,
 ) -> Result<i32> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, false);
+    let remote = effective_queue_remote(repo, &cfg, false);
     let now = now_unix();
     let mut reports = load_failures(paths)?;
     if !show_all && id.is_none() {

@@ -156,21 +156,24 @@ impl GitRepo {
         self.current_branch()
     }
 
-    /// Fetch the target branch and all `refs/mq/*` refs from `remote`.
+    /// Fetch the target branch from `remote`, and optionally sync `refs/mq/*` when `sync_queue_refs` is true.
     pub fn fetch_queue_and_target(
         &self,
         remote: &str,
         target_branch: &str,
         ref_prefix: &str,
+        sync_queue_refs: bool,
     ) -> Result<String> {
         let target_spec = format!("+refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}");
-        let mq_spec = format!("+{ref_prefix}*:{ref_prefix}*");
         let _ = run_git(&self.root, &["fetch", "--prune", remote, &target_spec]);
-        // Fetch mq queue refs (may not exist yet on fresh remote; tolerate empty match).
-        let _ = Command::new("git")
-            .current_dir(&self.root)
-            .args(["fetch", "--prune", remote, &mq_spec])
-            .output();
+        if sync_queue_refs {
+            let mq_spec = format!("+{ref_prefix}*:{ref_prefix}*");
+            // Fetch mq queue refs (may not exist yet on fresh remote; tolerate empty match).
+            let _ = Command::new("git")
+                .current_dir(&self.root)
+                .args(["fetch", "--prune", remote, &mq_spec])
+                .output();
+        }
         self.rev_parse(&format!("refs/remotes/{remote}/{target_branch}"))
             .or_else(|_| self.rev_parse(&format!("refs/heads/{target_branch}")))
     }
@@ -178,7 +181,7 @@ impl GitRepo {
     /// Resolve the current tip SHA of the target branch (remote if active, else local).
     pub fn resolve_target_sha(&self, remote: Option<&str>, target_branch: &str) -> Result<String> {
         if let Some(rem) = remote {
-            self.fetch_queue_and_target(rem, target_branch, "refs/mq/queue/")
+            self.fetch_queue_and_target(rem, target_branch, "refs/mq/queue/", false)
         } else {
             self.rev_parse(&format!("refs/heads/{target_branch}"))
         }
@@ -381,7 +384,7 @@ impl GitRepo {
     }
 
     /// Single atomic CAS linearization point:
-    /// `git push --atomic --force-with-lease=refs/heads/<target>:<base_sha> <remote> <new_sha>:refs/heads/<target> :<ref1> ...`
+    /// `git push --atomic --force-with-lease=refs/heads/<target>:<base_sha> <remote> <new_sha>:refs/heads/<target> [:<ref1> ...]`
     pub fn atomic_push_and_cleanup(
         &self,
         remote: Option<&str>,
@@ -389,6 +392,7 @@ impl GitRepo {
         expected_base_sha: &str,
         candidate_sha: &str,
         delete_queue_refs: &[String],
+        sync_queue_refs: bool,
     ) -> Result<PushOutcome> {
         let target_ref = format!("refs/heads/{target_branch}");
 
@@ -396,10 +400,11 @@ impl GitRepo {
             let lease = format!("--force-with-lease={target_ref}:{expected_base_sha}");
             let target_push = format!("{candidate_sha}:{target_ref}");
             let mut args = vec!["push", "--atomic", &lease, rem, &target_push];
-            let del_specs: Vec<String> = delete_queue_refs
-                .iter()
-                .map(|r| format!(":{r}"))
-                .collect();
+            let del_specs: Vec<String> = if sync_queue_refs {
+                delete_queue_refs.iter().map(|r| format!(":{r}")).collect()
+            } else {
+                Vec::new()
+            };
             for d in &del_specs {
                 args.push(d.as_str());
             }
@@ -436,8 +441,9 @@ impl GitRepo {
                     }
                     bail!("git push failed: {fb_err}");
                 }
+                let del_rem = if sync_queue_refs { Some(rem) } else { None };
                 for r in delete_queue_refs {
-                    let _ = self.delete_ref(Some(rem), r);
+                    let _ = self.delete_ref(del_rem, r);
                 }
                 return Ok(PushOutcome::Pushed);
             }

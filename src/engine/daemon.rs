@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::core::failure::FailureReport;
 use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
 use crate::engine::config::{load_trusted_config, MqConfig};
-use crate::engine::drain::{drain_once, effective_remote, BatchFailDetail, DrainOptions};
+use crate::engine::drain::{
+    drain_once, effective_queue_remote, effective_remote, BatchFailDetail, DrainOptions,
+};
 use crate::engine::git::{GitRepo, RebaseOutcome};
 use crate::engine::lock::{write_atomic, MqPaths, StateLock};
 
@@ -94,7 +96,7 @@ pub fn claim_failure(
     local_only: bool,
 ) -> Result<ClaimReport> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, local_only);
+    let remote = effective_queue_remote(repo, &cfg, local_only);
     let claimed_prefix = cfg.queue.normalized_claimed_prefix();
     if let Some(rem) = remote.as_deref() {
         repo.fetch_ref_prefix(rem, &claimed_prefix);
@@ -373,7 +375,12 @@ pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
     let remote = effective_remote(repo, &cfg, local_only);
     let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
     if let Some(ref rem) = remote {
-        let _ = repo.fetch_queue_and_target(rem, &target_branch, &cfg.queue.normalized_ref_prefix());
+        let _ = repo.fetch_queue_and_target(
+            rem,
+            &target_branch,
+            &cfg.queue.normalized_ref_prefix(),
+            cfg.queue.sync_queue_refs(),
+        );
     }
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     if target_sha.is_empty() {
@@ -457,24 +464,25 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         run_hook(&cfg.hooks.pre_submit, repo.root(), "MQ_SUBMIT_SHA", &sha)?;
     }
 
-    let remote = effective_remote(repo, &cfg, opts.local_only);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let target_remote = effective_remote(repo, &cfg, opts.local_only);
+    let queue_remote = effective_queue_remote(repo, &cfg, opts.local_only);
+    let target_branch = repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
     let target_sha = repo
         .rev_parse_opt(&format!("refs/heads/{target_branch}"))
         .or_else(|| {
-            remote
+            target_remote
                 .as_deref()
                 .and_then(|r| repo.rev_parse_opt(&format!("refs/remotes/{r}/{target_branch}")))
         })
         .unwrap_or_default();
 
-    repo.publish_queue_ref(remote.as_deref(), &ref_name, &sha)?;
+    repo.publish_queue_ref(queue_remote.as_deref(), &ref_name, &sha)?;
 
     if let Some(ref old_id) = opts.replaces {
         let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
         let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
-        let _ = repo.delete_ref(remote.as_deref(), &old_failed);
-        let _ = repo.delete_ref(remote.as_deref(), &old_claimed);
+        let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
+        let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
         let _ = fs::remove_file(paths.failure_path(old_id));
     }
 
@@ -536,8 +544,9 @@ pub fn retry_item(
     local_only: bool,
 ) -> Result<QueueItem> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, local_only);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let target_remote = effective_remote(repo, &cfg, local_only);
+    let queue_remote = effective_queue_remote(repo, &cfg, local_only);
+    let target_branch = repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
 
     let cloned = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
         let item = state
@@ -550,9 +559,9 @@ pub fn retry_item(
         }
         let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
         let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
-        repo.publish_queue_ref(remote.as_deref(), &item.ref_name, &item.sha)?;
-        repo.delete_ref(remote.as_deref(), &failed_ref)?;
-        let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
+        repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &item.sha)?;
+        repo.delete_ref(queue_remote.as_deref(), &failed_ref)?;
+        let _ = repo.delete_ref(queue_remote.as_deref(), &claimed_ref);
         let _ = fs::remove_file(paths.failure_path(&item.id));
 
         item.state = ItemState::Queued;
@@ -586,8 +595,9 @@ pub fn cancel_item(
     local_only: bool,
 ) -> Result<QueueItem> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let remote = effective_remote(repo, &cfg, local_only);
-    let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
+    let target_remote = effective_remote(repo, &cfg, local_only);
+    let queue_remote = effective_queue_remote(repo, &cfg, local_only);
+    let target_branch = repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
 
     let cloned = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
         let item = state
@@ -600,9 +610,9 @@ pub fn cancel_item(
         }
         let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
         let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
-        repo.delete_ref(remote.as_deref(), &item.ref_name)?;
-        repo.delete_ref(remote.as_deref(), &failed_ref)?;
-        let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
+        repo.delete_ref(queue_remote.as_deref(), &item.ref_name)?;
+        repo.delete_ref(queue_remote.as_deref(), &failed_ref)?;
+        let _ = repo.delete_ref(queue_remote.as_deref(), &claimed_ref);
         let _ = fs::remove_file(paths.failure_path(&item.id));
         item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
         item.finished_at = Some(now_unix());

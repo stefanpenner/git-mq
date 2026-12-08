@@ -112,6 +112,7 @@ fn t1_speculative_4_branch_batch_lands_in_one_verify_run() {
     let cfg = format!(
         r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -148,6 +149,7 @@ run = "n=$(cat '{c}' 2>/dev/null || echo 0); echo $((n+1)) > '{c}'"
 fn t2_bisect_4_branch_batch_quarantines_only_poison_with_bounded_failure_json() {
     let cfg = r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -191,6 +193,7 @@ fn t3_semantic_conflict_lands_left_quarantines_right_target_green() {
     // Non-monotonic oracle: A passes alone, B passes alone, A+B fails together!
     let cfg = r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -217,6 +220,7 @@ run = "if [ -f a.txt ] && [ -f b.txt ]; then echo 'semantic conflict A+B'; exit 
 fn t4_rebase_conflict_quarantines_culprit_lands_siblings() {
     let cfg = r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -302,6 +306,7 @@ fn t5_concurrent_external_push_recovers_via_force_with_lease() {
 fn t6_trusted_config_blocks_candidate_gate_bypass() {
     let cfg = r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -341,6 +346,7 @@ fn t7_transient_exit_code_retries_and_passes() {
     let cfg = format!(
         r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -370,6 +376,7 @@ fn t8_dag_two_stage_gates_and_path_scoped_skip() {
     let cfg = format!(
         r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -456,6 +463,7 @@ fn t10_retry_cancel_pause_resume_watch_stats_and_mcp_smoke() {
     let cfg = format!(
         r#"
 [queue]
+queue_sync = "remote"
 batch_size = 4
 
 [[gates]]
@@ -897,4 +905,53 @@ run = "exit 0"
     assert_eq!(drain["landed"].as_array().unwrap().len(), 1);
     assert_eq!(drain["landed"][0], id);
     assert!(f.origin_files().iter().any(|p| p == "recovered.txt"));
+}
+
+#[test]
+fn t16_default_local_queue_sync_keeps_origin_clean_and_lands_main() {
+    // Default config omits `queue_sync` -> defaults to "local":
+    // refs/mq/* stay strictly local (~15ms submits/claims) while verified `main` still pushes to origin.
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "no-poison"
+run = "test ! -f POISON"
+"#,
+    );
+
+    f.commit_branch("good-1", &[("good1.txt", "ok\n")]);
+    f.commit_branch("bad-1", &[("POISON", "boom\n")]);
+    let _g1 = f.submit("good-1", "good-1", &[]);
+    let bad_id = f.submit("bad-1", "bad-1", &[]);
+
+    // Queue refs must NOT pollute origin under default queue_sync = "local".
+    assert!(
+        f.origin_refs("refs/mq/").is_empty(),
+        "default queue_sync=local must not push refs/mq/* to origin"
+    );
+
+    let rep = f.mq_json(&["drain", "--once", "--push"]);
+    assert_eq!(rep["landed"].as_array().unwrap().len(), 1);
+    assert_eq!(rep["quarantined"].as_array().unwrap(), &vec![Value::String(bad_id.clone())]);
+
+    // Verified `main` DID land on origin, while failed/claimed refs remain local-only.
+    assert!(f.origin_files().iter().any(|p| p == "good1.txt"));
+    assert!(
+        f.origin_refs("refs/mq/").is_empty(),
+        "default queue_sync=local must not push refs/mq/failed/* to origin"
+    );
+
+    // Local atomic git update-ref CAS still enforces single-winner mutual exclusion on claim.
+    let claim = f.mq_json(&["claim", "--next", "--owner", "local-fixer", "--ttl", "60"]);
+    assert_eq!(claim["status"], "claimed");
+    assert_eq!(claim["failure"]["item_id"], bad_id);
+    assert!(
+        f.origin_refs("refs/mq/").is_empty(),
+        "default queue_sync=local must not push refs/mq/claimed/* to origin"
+    );
 }

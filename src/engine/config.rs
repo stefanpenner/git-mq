@@ -22,6 +22,7 @@ pub struct MqConfig {
 pub struct QueueConfig {
     pub remote: String,
     pub target_branch: String,
+    pub queue_sync: String,
     pub ref_prefix: String,
     pub failed_prefix: String,
     pub claimed_prefix: String,
@@ -38,6 +39,7 @@ impl Default for QueueConfig {
         Self {
             remote: "origin".into(),
             target_branch: "auto".into(),
+            queue_sync: "local".into(),
             ref_prefix: "refs/mq/queue/".into(),
             failed_prefix: "refs/mq/failed/".into(),
             claimed_prefix: "refs/mq/claimed/".into(),
@@ -54,6 +56,13 @@ impl Default for QueueConfig {
 impl QueueConfig {
     pub fn bisect_mode(&self) -> BisectMode {
         BisectMode::parse_str(&self.bisect)
+    }
+
+    /// True when ephemeral `refs/mq/*` queue/failed/claimed refs should be synced to `remote`.
+    /// Default (`queue_sync = "local"`) keeps `refs/mq/*` strictly local (~15 ms submits/claims)
+    /// while still fetching and atomically pushing the verified target branch to `remote`.
+    pub fn sync_queue_refs(&self) -> bool {
+        self.queue_sync.eq_ignore_ascii_case("remote")
     }
 
     pub fn normalized_ref_prefix(&self) -> String {
@@ -202,6 +211,7 @@ pub fn render_default_config(verify_cmd: Option<&str>) -> String {
         r#"[queue]
 remote = "origin"
 target_branch = "auto"
+queue_sync = "local"            # "local" (default, fast) or "remote" (sync refs/mq/* for multi-machine)
 ref_prefix = "refs/mq/queue/"
 failed_prefix = "refs/mq/failed/"
 batch_size = 4

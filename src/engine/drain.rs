@@ -51,7 +51,7 @@ pub struct BatchFailDetail {
     pub base_sha: String,
 }
 
-/// Resolve whether remote sync should be used.
+/// Resolve whether remote sync should be used for the target branch (`origin/main`).
 pub fn effective_remote(repo: &GitRepo, cfg: &MqConfig, local_only: bool) -> Option<String> {
     if local_only {
         return None;
@@ -61,6 +61,15 @@ pub fn effective_remote(repo: &GitRepo, cfg: &MqConfig, local_only: bool) -> Opt
     } else {
         None
     }
+}
+
+/// Resolve whether ephemeral `refs/mq/*` refs should be pushed/fetched on `remote`.
+/// Returns `None` under the default `queue_sync = "local"` so submits/claims stay local (~15 ms).
+pub fn effective_queue_remote(repo: &GitRepo, cfg: &MqConfig, local_only: bool) -> Option<String> {
+    if !cfg.queue.sync_queue_refs() {
+        return None;
+    }
+    effective_remote(repo, cfg, local_only)
 }
 
 /// Run a single locked drain pass: reconcile refs, schedule batch, bisect & land atomically.
@@ -88,6 +97,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 rem,
                 &target_branch,
                 &boot_cfg.queue.normalized_ref_prefix(),
+                boot_cfg.queue.sync_queue_refs(),
             )?,
             None => repo.rev_parse(&format!("refs/heads/{target_branch}"))?,
         };
@@ -99,6 +109,12 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             opts.config_override.as_deref(),
             opts.verify_cmd.as_deref(),
         )?;
+        let queue_remote = effective_queue_remote(repo, &cfg, opts.local_only);
+        if cfg.queue.sync_queue_refs() && !boot_cfg.queue.sync_queue_refs() {
+            if let Some(rem) = queue_remote.as_deref() {
+                repo.fetch_ref_prefix(rem, &cfg.queue.normalized_ref_prefix());
+            }
+        }
 
         // Phase 1 (short StateLock RMW): recover any orphaned Testing items from a prior SIGKILL,
         // reconcile external queue refs, select the next batch, and mark ONLY selected items Testing.
@@ -131,7 +147,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 repo,
                 paths,
                 &cfg,
-                remote.as_deref(),
+                queue_remote.as_deref(),
                 state,
                 &base_sha,
                 &plan.dep_failed,
@@ -143,7 +159,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 repo,
                 paths,
                 &cfg,
-                remote.as_deref(),
+                queue_remote.as_deref(),
                 state,
                 &base_sha,
                 &plan.dep_cycles,
@@ -322,7 +338,14 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 }
 
                 let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
-                match repo.atomic_push_and_cleanup(remote.as_deref(), &target_branch, &base_sha, &candidate_sha, &del_refs) {
+                match repo.atomic_push_and_cleanup(
+                    remote.as_deref(),
+                    &target_branch,
+                    &base_sha,
+                    &candidate_sha,
+                    &del_refs,
+                    trusted_cfg.queue.sync_queue_refs(),
+                ) {
                     Ok(PushOutcome::Pushed) => {
                         let _ = update_state(paths, repo, &target_branch, &candidate_sha, cfg.queue.batch_size, |state| {
                             record_landed(repo, paths, &trusted_cfg, &target_branch, batch_number, sub, &candidate_sha, dag.total_secs, state);
@@ -346,7 +369,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         total_landed.extend(outcome.landed.iter().map(|i| i.id.clone()));
         update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
             for (it, detail) in &outcome.quarantined {
-                quarantine_item(repo, paths, &cfg, remote.as_deref(), state, &it.id, detail)?;
+                quarantine_item(repo, paths, &cfg, queue_remote.as_deref(), state, &it.id, detail)?;
                 total_quarantined.push(it.id.clone());
             }
             for it in &outcome.remaining {
