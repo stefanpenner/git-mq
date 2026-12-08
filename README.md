@@ -15,12 +15,12 @@ You either let agents race to rebase and push directly to `main` (and watch two 
 - **Easy to back with a build farm.** Gates are plain shell commands — point one at Bazel RBE, Buck2, or a remote test cluster so a whole batch of branches shares one parallel, multi-platform run.
 - **Speculative batching with auto-bisect.** Passing branches land together in one atomic push; a bad commit gets isolated without blocking its siblings.
 
-| | GitHub Actions + Merge Queue | `git-mq` (local) | `git-mq` + build farm |
-|---|---|---|---|
-| **Landing overhead** | minutes | **ms** | **seconds** |
-| **Verify a batch (4–16+ branches)** | minutes – tens of minutes | **seconds – minutes** | **seconds** |
-| **Infrastructure cost** | GHA minutes + MQ tier | **$0** (Git refs) | **your build farm** |
-| **Agent landing overhead** | PR polling + MB logs | **0 tokens, `<= 2 KB` card** | **0 tokens, `<= 2 KB` card** |
+| | GitHub Actions + Merge Queue | `git-mq` |
+|---|---|---|
+| **Landing overhead** | minutes | **ms – seconds** |
+| **Verify a batch (4–16+ branches)** | minutes – tens of minutes | **seconds – minutes** |
+| **Infrastructure cost** | GHA minutes + MQ tier | **$0** (Git refs) |
+| **Agent landing overhead** | PR polling + MB logs | **0 tokens, `<= 2 KB` card** |
 
 *Measured on a 400-target Linux + Windows Rust/Bazel repo:* cold CI takes 5–15 min per PR; `git-mq` on one warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on warm cache hits).
 
