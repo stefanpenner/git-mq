@@ -3,34 +3,31 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Git worktrees stop parallel coding agents from overwriting each other's files.
-They do not stop those branches from colliding at `main`.
+**Cloud merge queues were built for PR workflows on ephemeral CI. High-frequency agent fleets need one inside Git.**
 
-When ten, fifty, or a hundred agents work in parallel, integration becomes the bottleneck.
-Agents either stall rebasing and fighting to push, or skip combined checks and break `main`.
+GitHub Actions and GitHub Merge Queue handle hundreds of PRs a day for human teams.
+Each landing still pays for a PR, a cloud queue wait, a cold VM boot, a checkout, and a cache restore.
+When ten, fifty, or hundreds of agents produce bursts of small commits all day, that per-landing overhead and CI bill dominate everything.
 
-GitHub Actions and GitHub Merge Queue run late, on cold ephemeral VMs behind PRs and cloud queues.
-At dozens of commits per hour, cold runners and PR round-trips choke throughput and rack up CI cost.
+`git-mq` moves the merge queue down into Git itself (`refs/mq/*`):
 
-`git-mq` is a fast, low-cost merge queue built directly on Git refs.
-An agent finishes a branch, runs `git mq submit`, and moves on.
-One runner replays queued branches onto a single warm worktree, verifies the batch once (locally or on your build farm), and pushes atomically to `main`.
-If a batch fails, it bisects the batch, lands the passing branches, and quarantines the one commit that broke with a 2 KB JSON failure card.
-
-## Impact
+- **Coordinate locally at Git speed.** Agents run `git mq submit` in under 1 second, lease failures with an atomic Git compare-and-swap (`git mq claim --next`), and share fetched refs across linked worktrees.
+- **Keep one runner permanently warm.** One detached worktree stays on disk, so Cargo, Bazel Skyframe, or Turborepo caches stay hot across batches.
+- **Scale out on your build farm.** Point a gate at Bazel RBE, Buck2, or a remote test cluster. Batches of 4 to 16+ branches share one parallel multi-platform run instead of starting separate cold VMs.
+- **Keep `main` green.** If a batch fails, `git-mq` bisects it, lands every passing branch, and quarantines only the culprit with a `<= 2 KB` JSON failure card.
 
 | | GitHub Actions + Merge Queue | `git-mq` (local) | `git-mq` + build farm |
 |---|---|---|---|
-| **Overhead per landing** | 1–5 min (PR, queue, cold VM, cache restore) | **`< 1 s`** (`git mq submit`, warm worktree) | **`< 2 s`** (`git mq submit`, warm graph) |
-| **Verify 4 branches** | 4× PR CI + queue re-run (10–30+ min) | **1× incremental run** (seconds–mins) | **1× parallel farm run** (2–90 s) |
-| **Cost** | Paid GHA minutes + MQ tier | **$0** (local Git refs) | **Your existing build cluster** |
-| **Agent coordination** | Remote polling + MBs of CI logs | **Local Git refs + `<= 2 KB` failure card** | **Same** (0 tokens spent landing) |
+| **Overhead per landing** | 1–5 min (PR, queue, cold VM, cache restore) | **`< 1 s`** (warm worktree on disk) | **`< 2 s`** (warm build graph) |
+| **Verify a batch (4–16+ branches)** | Separate PR CI + queue re-runs | **1 incremental local run** | **1 parallel farm run** (2–90 s) |
+| **Cost & infrastructure** | PRs, CI runner minutes, paid MQ tier | **$0** (Git refs only) | **Your existing build cluster** |
+| **Bonus: agent landing overhead** | Remote PR polling + multi-MB CI logs | **0 tokens spent landing** | **0 tokens spent landing** |
 
-Agents coordinate locally at Git speed while offloading heavy compiles and multi-platform tests to a warm runner or build farm. *(Measured on a 400-target Linux + Windows Rust/Bazel monorepo: `< 2 s` warm cache hit, 2–90 s incremental.)*
+*Measured on a 400-target Linux + Windows Rust/Bazel repo:* cold CI takes 5–15 min per PR. `git-mq` on one warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on warm cache hits).
 
 ## Try it
 
-### 1. Install and init
+### 1. Install and initialize
 
 ```sh
 cargo install --git https://github.com/stefanpenner/git-mq   # --no-default-features skips the TUI
@@ -40,7 +37,8 @@ git mq init
 
 ### 2. Wire your agents (`AGENTS.md` or MCP)
 
-Every command outputs compact JSON automatically when stdout is not a TTY. Add this to `AGENTS.md`:
+Every command outputs compact JSON automatically when stdout is not a TTY.
+Add these five lines to `AGENTS.md`:
 
 ```text
 1. Commit all changes in a clean worktree.
@@ -50,7 +48,8 @@ Every command outputs compact JSON automatically when stdout is not a TTY. Add t
 5. Run `git mq claim --next --owner <agent>` to claim a failure card (<=2 KB), fix it, and run `git mq submit --replaces <id>` (or `git mq discard <id>`).
 ```
 
-For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`. Commit `.mq.toml` and `AGENTS.md` to your target branch.
+For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
+Commit `.mq.toml` and `AGENTS.md` to your target branch.
 
 ### 3. Drain and inspect
 
@@ -61,7 +60,8 @@ git mq ui                     # live TUI: d drain, p pause, b bisect, l logs, f 
 
 ## Config (`.mq.toml`)
 
-`git-mq` always reads `.mq.toml` from the target branch commit, so a candidate branch cannot weaken your checks.
+`git-mq` always reads `.mq.toml` from the target branch commit.
+A candidate branch cannot weaken your checks to get itself merged.
 
 ```toml
 [queue]
@@ -80,13 +80,13 @@ needs = ["lint"]
 paths = ["src/**", "tests/**", "Cargo.toml"]
 ```
 
-## Bonus: compute clouds (Bazel RBE, Buck2, remote test farms)
+## Scaling with a build farm (Bazel RBE, Buck2, remote test farms)
 
-`git-mq` pairs naturally with remote execution:
+`git-mq` pairs directly with remote execution:
 
 - The warm runner worktree keeps your local analysis graph hot while remote workers run builds and tests in parallel.
 - Expensive multi-platform suites run once per batch instead of once per commit.
-- Set `retry_exit_codes` so transient cluster blips retry instead of bisecting a healthy batch:
+- Set `retry_exit_codes` so transient cluster errors retry instead of bisecting a healthy batch:
 
 ```toml
 [[gates]]
@@ -99,7 +99,8 @@ summary_env = "MQ_SUMMARY_JSON"
 
 ## How local agents pick up landed commits
 
-Linked Git worktrees share one `refs/remotes/origin/*` store. When `git mq drain` pushes `origin/main`, every local worktree sees the new commit immediately:
+Linked Git worktrees share one `refs/remotes/origin/*` store.
+When `git mq drain` pushes `origin/main`, every local worktree sees the new commit immediately:
 
 - New worktrees branched from `origin/main` start current automatically.
 - Existing worktrees run `git mq sync` to rebase cleanly at any checkpoint.
