@@ -3,12 +3,16 @@ use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Standard filesystem paths under `<git-common-dir>/mq/`.
 #[derive(Debug, Clone)]
 pub struct MqPaths {
     pub root: PathBuf,
     pub state_file: PathBuf,
+    pub state_lock_file: PathBuf,
     pub events_file: PathBuf,
     pub lock_file: PathBuf,
     pub paused_file: PathBuf,
@@ -25,6 +29,7 @@ impl MqPaths {
         let failures_dir = root.join("failures");
         Self {
             state_file: root.join("state.json"),
+            state_lock_file: root.join("state.lock"),
             events_file: root.join("events.jsonl"),
             lock_file: root.join("drain.lock"),
             paused_file: root.join("paused"),
@@ -116,12 +121,44 @@ impl Drop for DrainLock {
     }
 }
 
-/// Atomically write bytes to `dest` via a sibling temp file + rename.
+/// Fine-grained, microsecond-lived OS kernel `flock` protecting atomic read-modify-write
+/// updates to `state.json`. Never held across builds, tests, or network I/O so control-plane
+/// operations (`submit`, `pause`, `cancel`, `retry`) stay non-blocking during active drains.
+pub struct StateLock {
+    file: File,
+}
+
+impl StateLock {
+    pub fn acquire_blocking(paths: &MqPaths) -> Result<Self> {
+        paths.ensure_dirs()?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&paths.state_lock_file)
+            .with_context(|| {
+                format!("failed to open state lock file {}", paths.state_lock_file.display())
+            })?;
+        file.lock_exclusive()
+            .with_context(|| format!("failed to lock {}", paths.state_lock_file.display()))?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Atomically write bytes to `dest` via a unique sibling temp file + rename.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;

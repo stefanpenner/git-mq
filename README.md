@@ -111,7 +111,7 @@ Linked Git worktrees share one `refs/remotes/origin/*` store. When `git mq drain
 ## Formal verification
 
 Core bisect, conservation, and truncation invariants are proved in Lean 4 (`formal/lean/MergeQueue.lean`, zero `sorry`).
-Concurrency, `SIGKILL` recovery, atomic CAS pushes, and single-owner claim leases are model-checked in TLA+ (`formal/tla/MergeQueue.tla`, `ClaimLease.tla`).
+Concurrency, `SIGKILL` recovery, non-blocking two-lock state updates, atomic CAS pushes, and single-owner claim leases are model-checked in TLA+ (`formal/tla/MergeQueue.tla`, `ClaimLease.tla`, `StateLock.tla`).
 Run `./formal/verify.sh` to check both.
 
 ## License

@@ -9,7 +9,7 @@ use crate::core::state::{
     QueueState,
 };
 use crate::engine::config::{load_trusted_config, MqConfig};
-use crate::engine::daemon::{load_state, now_unix, quarantine_item, record_landed, save_state};
+use crate::engine::daemon::{load_state, now_unix, quarantine_item, record_landed, update_state};
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
 use crate::engine::lock::{DrainLock, MqPaths};
 use crate::engine::runner::run_gates;
@@ -100,94 +100,138 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             opts.verify_cmd.as_deref(),
         )?;
 
-        let mut state = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
-        state.paused = paths.is_paused();
-        state.target_branch = target_branch.clone();
-        state.target_sha = base_sha.clone();
-        state.updated_at = now_unix();
-
-        reconcile_queue_refs(repo, &cfg, &mut state)?;
-
-        if state.paused {
-            save_state(paths, &state)?;
-            return Ok(DrainReport {
-                target_branch,
-                target_sha: base_sha,
-                batch_number: state.batch_counter,
-                landed: total_landed,
-                quarantined: total_quarantined,
-                verify_calls: total_calls,
-                paused: true,
-                pending_approval: false,
-                next_action: state.next_action(),
-            });
+        // Phase 1 (short StateLock RMW): recover any orphaned Testing items from a prior SIGKILL,
+        // reconcile external queue refs, select the next batch, and mark ONLY selected items Testing.
+        enum Phase1 {
+            Paused(u64, String),
+            Empty,
+            Batch { batch_number: u64, batch_items: Vec<QueueItem> },
         }
 
-        let configured_batch = opts.batch_size.unwrap_or(cfg.queue.batch_size).max(1);
-        let eff_batch = adaptive_batch_size(
-            configured_batch,
-            cfg.queue.adaptive_batch,
-            state.consecutive_failures,
-        );
-        state.effective_batch_size = eff_batch;
-
-        let plan = select_batch(&state.items, eff_batch);
-        quarantine_dep_issues(repo, paths, &cfg, remote.as_deref(), &mut state, &base_sha, &plan.dep_failed, QuarantineReason::DepFailed, "dependency item was quarantined", &mut total_quarantined)?;
-        quarantine_dep_issues(repo, paths, &cfg, remote.as_deref(), &mut state, &base_sha, &plan.dep_cycles, QuarantineReason::DepCycle, "dependency cycle detected in --after graph", &mut total_quarantined)?;
-
-        if plan.batch.is_empty() {
+        let phase1 = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
+            // Holding DrainLock proves no other drain process is active; recover any Testing items
+            // orphaned by a prior SIGKILL back to Queued so they are never permanently wedged.
             state.active_batch = None;
-            save_state(paths, &state)?;
-            break;
-        }
+            reconcile_queue_refs(repo, &cfg, state)?;
 
-        state.batch_counter += 1;
-        let batch_number = state.batch_counter;
-        let batch_items: Vec<QueueItem> = plan
-            .batch
-            .iter()
-            .filter_map(|id| state.items.iter().find(|i| &i.id == id).cloned())
-            .collect();
-
-        for id in &plan.batch {
-            if let Some(it) = state.items.iter_mut().find(|i| &i.id == id) {
-                it.state = ItemState::Testing;
+            if state.paused {
+                return Ok(Phase1::Paused(state.batch_counter, state.next_action()));
             }
-        }
-        state.active_batch = Some(ActiveBatch {
-            batch_number,
-            items: plan.batch.clone(),
-            base_sha: base_sha.clone(),
-            started_at: now_unix(),
-            gates: cfg
-                .gates
+
+            let configured_batch = opts.batch_size.unwrap_or(cfg.queue.batch_size).max(1);
+            let eff_batch = adaptive_batch_size(
+                configured_batch,
+                cfg.queue.adaptive_batch,
+                state.consecutive_failures,
+            );
+            state.effective_batch_size = eff_batch;
+
+            let plan = select_batch(&state.items, eff_batch);
+            quarantine_dep_issues(
+                repo,
+                paths,
+                &cfg,
+                remote.as_deref(),
+                state,
+                &base_sha,
+                &plan.dep_failed,
+                QuarantineReason::DepFailed,
+                "dependency item was quarantined",
+                &mut total_quarantined,
+            )?;
+            quarantine_dep_issues(
+                repo,
+                paths,
+                &cfg,
+                remote.as_deref(),
+                state,
+                &base_sha,
+                &plan.dep_cycles,
+                QuarantineReason::DepCycle,
+                "dependency cycle detected in --after graph",
+                &mut total_quarantined,
+            )?;
+
+            if plan.batch.is_empty() {
+                state.active_batch = None;
+                return Ok(Phase1::Empty);
+            }
+
+            state.batch_counter += 1;
+            let batch_number = state.batch_counter;
+            let batch_items: Vec<QueueItem> = plan
+                .batch
                 .iter()
-                .map(|g| GateProgress {
-                    name: g.name.clone(),
-                    status: "pending".into(),
-                    elapsed_secs: 0,
-                })
-                .collect(),
-            current_gate: None,
-            bisect_tree: Some(BisectNode {
+                .filter_map(|id| state.items.iter().find(|i| &i.id == id).cloned())
+                .collect();
+
+            for id in &plan.batch {
+                if let Some(it) = state.items.iter_mut().find(|i| &i.id == id) {
+                    it.state = ItemState::Testing;
+                }
+            }
+            state.active_batch = Some(ActiveBatch {
+                batch_number,
                 items: plan.batch.clone(),
-                outcome: "testing".into(),
-                children: Vec::new(),
-            }),
-        });
-        save_state(paths, &state)?;
+                base_sha: base_sha.clone(),
+                started_at: now_unix(),
+                gates: cfg
+                    .gates
+                    .iter()
+                    .map(|g| GateProgress {
+                        name: g.name.clone(),
+                        status: "pending".into(),
+                        elapsed_secs: 0,
+                    })
+                    .collect(),
+                current_gate: None,
+                bisect_tree: Some(BisectNode {
+                    items: plan.batch.clone(),
+                    outcome: "testing".into(),
+                    children: Vec::new(),
+                }),
+            });
+            Ok(Phase1::Batch {
+                batch_number,
+                batch_items,
+            })
+        })?;
+
+        let (batch_number, batch_items) = match phase1 {
+            Phase1::Paused(batch_number, next_action) => {
+                return Ok(DrainReport {
+                    target_branch,
+                    target_sha: base_sha,
+                    batch_number,
+                    landed: total_landed,
+                    quarantined: total_quarantined,
+                    verify_calls: total_calls,
+                    paused: true,
+                    pending_approval: false,
+                    next_action,
+                });
+            }
+            Phase1::Empty => break,
+            Phase1::Batch {
+                batch_number,
+                batch_items,
+            } => (batch_number, batch_items),
+        };
 
         let wt_path = resolve_worktree_path(opts, &cfg, paths);
         let mut stale_lease_hit = false;
         let allow_push = cfg.queue.push_policy != "approve" || opts.push;
         let mut quarantined_in_bisect: HashSet<String> = HashSet::new();
 
+        // Phase 2 (NO StateLock held across slow git/build/test/push I/O!):
+        // Concurrent submits, pause/resume, and cancels proceed in milliseconds.
         let outcome = run_bisect(
             &batch_items,
             cfg.queue.bisect_mode(),
             &|it| it.id.clone(),
             &mut |sub: &[QueueItem]| {
-                if let Some(fail) = check_dep_respect(sub, &state, &mut quarantined_in_bisect, &base_sha) {
+                let dep_snapshot = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
+                if let Some(fail) = check_dep_respect(sub, &dep_snapshot, &mut quarantined_in_bisect, &base_sha) {
                     return BatchCheck::Failed(fail);
                 }
 
@@ -240,18 +284,21 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", e.to_string(), &base_sha),
                 };
 
-                if let Some(active) = state.active_batch.as_mut() {
-                    active.gates = dag
-                        .results
-                        .iter()
-                        .map(|r| GateProgress {
-                            name: r.name.clone(),
-                            status: if r.skipped { "skipped" } else if r.passed { "passed" } else { "failed" }.into(),
-                            elapsed_secs: r.elapsed_secs.round() as u64,
-                        })
-                        .collect();
-                    let _ = save_state(paths, &state);
-                }
+                let gate_progress: Vec<GateProgress> = dag
+                    .results
+                    .iter()
+                    .map(|r| GateProgress {
+                        name: r.name.clone(),
+                        status: if r.skipped { "skipped" } else if r.passed { "passed" } else { "failed" }.into(),
+                        elapsed_secs: r.elapsed_secs.round() as u64,
+                    })
+                    .collect();
+                let _ = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
+                    if let Some(active) = state.active_batch.as_mut() {
+                        active.gates = gate_progress;
+                    }
+                    Ok(())
+                });
 
                 if !dag.passed {
                     if sub.len() == 1 {
@@ -277,7 +324,10 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
                 match repo.atomic_push_and_cleanup(remote.as_deref(), &target_branch, &base_sha, &candidate_sha, &del_refs) {
                     Ok(PushOutcome::Pushed) => {
-                        record_landed(repo, paths, &trusted_cfg, &target_branch, batch_number, sub, &candidate_sha, dag.total_secs, &mut state);
+                        let _ = update_state(paths, repo, &target_branch, &candidate_sha, cfg.queue.batch_size, |state| {
+                            record_landed(repo, paths, &trusted_cfg, &target_branch, batch_number, sub, &candidate_sha, dag.total_secs, state);
+                            Ok(())
+                        });
                         base_sha = candidate_sha;
                         BatchCheck::PassedAndLanded
                     }
@@ -290,30 +340,31 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             },
         );
 
+        // Phase 3 (short StateLock RMW): commit ONLY this batch's quarantined/remaining/stats
+        // deltas onto fresh state.json — preserving all concurrent submits, metadata, and pause state.
         total_calls += outcome.verify_calls;
         total_landed.extend(outcome.landed.iter().map(|i| i.id.clone()));
-        for (it, detail) in &outcome.quarantined {
-            quarantine_item(repo, paths, &cfg, remote.as_deref(), &mut state, &it.id, detail)?;
-            total_quarantined.push(it.id.clone());
-        }
-        for it in &outcome.remaining {
-            if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
-                if matches!(rec.state, ItemState::Testing) {
-                    rec.state = ItemState::Queued;
+        update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
+            for (it, detail) in &outcome.quarantined {
+                quarantine_item(repo, paths, &cfg, remote.as_deref(), state, &it.id, detail)?;
+                total_quarantined.push(it.id.clone());
+            }
+            for it in &outcome.remaining {
+                if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
+                    if matches!(rec.state, ItemState::Testing) {
+                        rec.state = ItemState::Queued;
+                    }
                 }
             }
-        }
-
-        if !outcome.quarantined.is_empty() {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        } else if !outcome.landed.is_empty() {
-            state.consecutive_failures = 0;
-        }
-
-        state.last_bisect_tree = Some(outcome.tree);
-        state.active_batch = None;
-        state.updated_at = now_unix();
-        save_state(paths, &state)?;
+            if !outcome.quarantined.is_empty() {
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            } else if !outcome.landed.is_empty() {
+                state.consecutive_failures = 0;
+            }
+            state.last_bisect_tree = Some(outcome.tree.clone());
+            state.active_batch = None;
+            Ok(())
+        })?;
 
         if stale_lease_hit {
             continue;
@@ -429,6 +480,18 @@ fn quarantine_dep_issues(
 fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) -> Result<()> {
     let prefix = cfg.queue.normalized_ref_prefix();
     let refs = repo.list_refs(&prefix)?;
+    let live_ids: HashSet<String> = refs
+        .iter()
+        .map(|(ref_name, _)| ref_name.strip_prefix(&prefix).unwrap_or(ref_name).to_string())
+        .collect();
+
+    // Recover any items left stuck in `Testing` by a prior SIGKILL'd drain runner.
+    for item in &mut state.items {
+        if matches!(item.state, ItemState::Testing) && live_ids.contains(&item.id) {
+            item.state = ItemState::Queued;
+        }
+    }
+
     let known: HashSet<String> = state.items.iter().map(|i| i.id.clone()).collect();
     let ts = now_unix();
 

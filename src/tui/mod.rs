@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::core::state::{ItemState, QueueItem, QueueState};
 use crate::engine::config::load_trusted_config;
 use crate::engine::daemon::{
-    bump_item_priority, cancel_item, load_state, retry_item, save_state,
+    bump_item_priority, cancel_item, load_state, retry_item, set_queue_paused,
 };
 use crate::engine::drain::{drain_once, DrainOptions};
 use crate::engine::git::GitRepo;
@@ -155,16 +155,16 @@ fn run_loop(
                     }
                     KeyCode::Char('p') => {
                         let next = !paths.is_paused();
-                        if let Err(e) = paths.set_paused(next) {
-                            app.status_msg = format!("pause failed: {e}");
-                        } else {
-                            app.queue.paused = next;
-                            let _ = save_state(paths, &app.queue);
-                            app.status_msg = if next {
-                                "Queue paused".into()
-                            } else {
-                                "Queue resumed".into()
-                            };
+                        match set_queue_paused(repo, paths, next) {
+                            Err(e) => app.status_msg = format!("pause failed: {e}"),
+                            Ok(st) => {
+                                app.queue = st;
+                                app.status_msg = if next {
+                                    "Queue paused".into()
+                                } else {
+                                    "Queue resumed".into()
+                                };
+                            }
                         }
                     }
                     KeyCode::Char('d') => {

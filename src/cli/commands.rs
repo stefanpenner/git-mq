@@ -8,7 +8,8 @@ use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_config, render_default_config};
 use crate::engine::daemon::{
     cancel_item, claim_failure, has_active_claim, latest_target_sha, load_failures, load_state,
-    now_unix, retry_item, run_daemon_loop, save_state, submit_item, sync_worktree, SubmitOptions,
+    now_unix, retry_item, run_daemon_loop, set_queue_paused, submit_item, sync_worktree,
+    SubmitOptions,
 };
 use crate::engine::drain::{drain_once, effective_remote, DrainOptions};
 use crate::engine::git::GitRepo;
@@ -52,10 +53,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             timeout_secs,
         } => cmd_watch(&repo, &paths, &id, poll_ms, timeout_secs, json),
         Command::Pause => {
-            paths.set_paused(true)?;
-            let mut st = load_state(&paths, &repo, "", "", 4);
-            st.paused = true;
-            save_state(&paths, &st)?;
+            let st = set_queue_paused(&repo, &paths, true)?;
             emit(
                 &serde_json::json!({"paused": true, "next_action": st.next_action()}),
                 json,
@@ -64,10 +62,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             Ok(0)
         }
         Command::Resume => {
-            paths.set_paused(false)?;
-            let mut st = load_state(&paths, &repo, "", "", 4);
-            st.paused = false;
-            save_state(&paths, &st)?;
+            let st = set_queue_paused(&repo, &paths, false)?;
             emit(
                 &serde_json::json!({"paused": false, "next_action": st.next_action()}),
                 json,

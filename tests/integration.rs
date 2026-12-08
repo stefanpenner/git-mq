@@ -694,3 +694,207 @@ run = "test ! -f POISON"
     let fails = f.mq_json(&["failures", "--all"]);
     assert_eq!(fails.as_array().unwrap().len(), 0, "replaced failure must be cleared");
 }
+
+#[test]
+fn t13_nonblocking_submit_and_pause_during_active_drain_no_lost_updates() {
+    let tmp_marker = TempDir::new().unwrap();
+    let started = tmp_marker.path().join("gate_started");
+    let gate_cmd = format!("touch {} && sleep 3", started.display());
+    let cfg = format!(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "slow-gate"
+run = "{gate_cmd}"
+"#
+    );
+    let f = TestRepo::new(&cfg);
+    f.commit_branch("feat-a", &[("a.txt", "from-a\n")]);
+    let sub_a = f.mq_json(&["submit", "--branch", "feat-a", "--name", "feat-a"]);
+    let id_a = sub_a["id"].as_str().unwrap().to_string();
+
+    // Prepare branch B in a separate linked worktree so we can submit concurrently during drain.
+    let wt_b = f._tmp.path().join("wt-b");
+    git(&f.work, &["worktree", "add", "-b", "feat-b", wt_b.to_str().unwrap(), "origin/main"]);
+    fs::write(wt_b.join("b.txt"), "from-b\n").unwrap();
+    git(&wt_b, &["add", "b.txt"]);
+    git(&wt_b, &["commit", "-m", "feat-b"]);
+
+    // Launch drain in background thread (holds DrainLock across the 3s gate).
+    let drain_dir = f.work.clone();
+    let drain_handle = std::thread::spawn(move || {
+        Command::new(bin())
+            .current_dir(&drain_dir)
+            .args(["--json", "drain", "--once", "--push"])
+            .output()
+            .expect("drain")
+    });
+
+    // Wait until the slow gate is definitely running (DrainLock is actively held).
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "timed out waiting for slow gate to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // 1. Concurrent submit MUST NOT block on DrainLock (must finish well under the 3s gate).
+    let t0 = std::time::Instant::now();
+    let sub_b_out = Command::new(bin())
+        .current_dir(&wt_b)
+        .args([
+            "--json",
+            "submit",
+            "--branch",
+            "feat-b",
+            "--name",
+            "feat-b",
+            "--owner",
+            "worker-b",
+            "--session",
+            "agy:sess-b",
+        ])
+        .output()
+        .expect("submit b");
+    let submit_elapsed = t0.elapsed();
+    assert!(
+        sub_b_out.status.success(),
+        "concurrent submit failed: {}",
+        String::from_utf8_lossy(&sub_b_out.stderr)
+    );
+    assert!(
+        submit_elapsed < std::time::Duration::from_millis(1800),
+        "submit blocked behind active drain ({submit_elapsed:?} >= 1.8s)"
+    );
+    let sub_b: Value = serde_json::from_slice(&sub_b_out.stdout).unwrap();
+    let id_b = sub_b["id"].as_str().unwrap().to_string();
+
+    // 2. Concurrent pause MUST NOT block and MUST NOT be clobbered when drain commits batch A.
+    let pause_out = Command::new(bin())
+        .current_dir(&wt_b)
+        .args(["--json", "pause"])
+        .output()
+        .expect("pause");
+    assert!(pause_out.status.success());
+
+    // 3. Cancelling item A while it is actively Testing MUST be rejected cleanly.
+    let cancel_a = Command::new(bin())
+        .current_dir(&wt_b)
+        .args(["--json", "cancel", &id_a])
+        .output()
+        .expect("cancel a");
+    assert!(
+        !cancel_a.status.success(),
+        "cancelling an actively testing item must be refused"
+    );
+
+    // Wait for drain A to finish landing.
+    let drain_out = drain_handle.join().unwrap();
+    assert!(
+        drain_out.status.success(),
+        "drain failed: {}",
+        String::from_utf8_lossy(&drain_out.stderr)
+    );
+
+    // Verify ZERO lost updates after drain finishes:
+    // - A landed on origin/main
+    // - paused is STILL true in state.json / status
+    // - B is STILL queued with its submitted_by & session provenance intact!
+    assert!(f.origin_files().iter().any(|p| p == "a.txt"));
+    let st = f.mq_json(&["status"]);
+    assert_eq!(st["paused"], true, "drain clobbered concurrent pause!");
+    assert_eq!(st["counts"]["queued"], 1, "drain clobbered concurrent submit B!");
+
+    let state_path = f.work.join(".git/mq/state.json");
+    let raw_state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let item_b = raw_state["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id_b)
+        .expect("item B must still exist in state.json");
+    assert_eq!(item_b["submitted_by"], "worker-b");
+    assert_eq!(item_b["session"], "agy:sess-b");
+}
+
+#[test]
+fn t14_linked_worktree_reports_canonical_repo_name() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+    let wt = f._tmp.path().join("ephemeral-agent-wt-42");
+    git(&f.work, &["worktree", "add", "-b", "feat-x", wt.to_str().unwrap(), "origin/main"]);
+    fs::write(wt.join("x.txt"), "hello\n").unwrap();
+    git(&wt, &["add", "x.txt"]);
+    git(&wt, &["commit", "-m", "feat-x"]);
+
+    // Submit & inspect status from the linked worktree BEFORE anything initializes state.json from `work`.
+    let sub = Command::new(bin())
+        .current_dir(&wt)
+        .args(["--json", "submit", "--name", "feat-x"])
+        .output()
+        .unwrap();
+    assert!(sub.status.success());
+
+    let st_out = Command::new(bin())
+        .current_dir(&wt)
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(
+        st["repo"], "work",
+        "linked worktree must report canonical repo name ('work'), not worktree dir name"
+    );
+}
+
+#[test]
+fn t15_sigkill_orphan_testing_recovery_lands_cleanly() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+    f.commit_branch("feat-crash", &[("recovered.txt", "ok\n")]);
+    let sub = f.mq_json(&["submit", "--branch", "feat-crash", "--name", "feat-crash"]);
+    let id = sub["id"].as_str().unwrap().to_string();
+
+    // Simulate a SIGKILL mid-batch: item stuck in Testing in state.json while DrainLock is free.
+    let state_path = f.work.join(".git/mq/state.json");
+    let mut raw: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    for it in raw["items"].as_array_mut().unwrap() {
+        if it["id"] == id {
+            it["state"] = serde_json::json!({ "state": "testing" });
+        }
+    }
+    fs::write(&state_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    // Next drain acquires DrainLock, recovers the orphaned Testing item -> Queued, and lands it.
+    let drain = f.mq_json(&["drain", "--once", "--push"]);
+    assert_eq!(drain["landed"].as_array().unwrap().len(), 1);
+    assert_eq!(drain["landed"][0], id);
+    assert!(f.origin_files().iter().any(|p| p == "recovered.txt"));
+}

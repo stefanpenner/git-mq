@@ -57,6 +57,25 @@ impl GitRepo {
     }
 
     pub fn repo_name(&self) -> String {
+        // Resolve from `common_dir` so linked worktrees (e.g. `.worktrees/repo/feat-x`)
+        // always report the canonical repository name rather than the temporary worktree folder.
+        if self.common_dir.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            if let Some(name) = self
+                .common_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+            {
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        } else if let Some(raw) = self.common_dir.file_name().and_then(|s| s.to_str()) {
+            let stripped = raw.strip_suffix(".git").unwrap_or(raw);
+            if !stripped.is_empty() {
+                return stripped.to_string();
+            }
+        }
         self.root
             .file_name()
             .and_then(|s| s.to_str())

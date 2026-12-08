@@ -10,7 +10,7 @@ use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, Que
 use crate::engine::config::{load_trusted_config, MqConfig};
 use crate::engine::drain::{drain_once, effective_remote, BatchFailDetail, DrainOptions};
 use crate::engine::git::{GitRepo, RebaseOutcome};
-use crate::engine::lock::{write_atomic, DrainLock, MqPaths};
+use crate::engine::lock::{write_atomic, MqPaths, StateLock};
 
 pub fn now_unix() -> u64 {
     SystemTime::now()
@@ -212,9 +212,7 @@ pub fn load_state(
 ) -> QueueState {
     if let Ok(raw) = fs::read_to_string(&paths.state_file) {
         if let Ok(mut s) = serde_json::from_str::<QueueState>(&raw) {
-            if s.repo_name.is_empty() {
-                s.repo_name = repo.repo_name();
-            }
+            s.repo_name = repo.repo_name();
             if !target_branch.is_empty() {
                 s.target_branch = target_branch.to_string();
             }
@@ -246,6 +244,41 @@ pub fn save_state(paths: &MqPaths, state: &QueueState) -> Result<()> {
     paths.ensure_dirs()?;
     let bytes = serde_json::to_vec_pretty(state)?;
     write_atomic(&paths.state_file, &bytes)
+}
+
+/// Perform an atomic, `StateLock`-serialized read-modify-write on `state.json`.
+/// Never blocks on `DrainLock`; always syncs canonical `repo_name` and `paused` sentinel.
+pub fn update_state<F, R>(
+    paths: &MqPaths,
+    repo: &GitRepo,
+    target_branch: &str,
+    target_sha: &str,
+    default_batch_size: usize,
+    mutate: F,
+) -> Result<R>
+where
+    F: FnOnce(&mut QueueState) -> Result<R>,
+{
+    let _state_lock = StateLock::acquire_blocking(paths)?;
+    let mut state = load_state(paths, repo, target_branch, target_sha, default_batch_size);
+    let result = mutate(&mut state)?;
+    state.repo_name = repo.repo_name();
+    state.paused = paths.is_paused();
+    state.updated_at = now_unix();
+    save_state(paths, &state)?;
+    Ok(result)
+}
+
+/// Atomically toggle the queue paused sentinel and sync `state.json` under `StateLock`.
+pub fn set_queue_paused(repo: &GitRepo, paths: &MqPaths, paused: bool) -> Result<QueueState> {
+    let _state_lock = StateLock::acquire_blocking(paths)?;
+    paths.set_paused(paused)?;
+    let mut state = load_state(paths, repo, "", "", 4);
+    state.paused = paused;
+    state.repo_name = repo.repo_name();
+    state.updated_at = now_unix();
+    save_state(paths, &state)?;
+    Ok(state)
 }
 
 /// Append a structured JSONL event to `events.jsonl`.
@@ -445,15 +478,6 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         let _ = fs::remove_file(paths.failure_path(old_id));
     }
 
-    let _lock = DrainLock::acquire_blocking(paths)?;
-    let mut state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
-    if let Some(ref old_id) = opts.replaces {
-        if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
-            old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
-            old_item.failure_summary = Some(format!("replaced by {id}"));
-        }
-    }
-
     let item = QueueItem {
         id: id.clone(),
         slug: slug.clone(),
@@ -473,13 +497,21 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         session: opts.session.clone(),
     };
 
-    if let Some(existing) = state.items.iter_mut().find(|i| i.id == id) {
-        *existing = item.clone();
-    } else {
-        state.items.push(item.clone());
-    }
-    state.updated_at = ts;
-    save_state(paths, &state)?;
+    // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.
+    update_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size, |state| {
+        if let Some(ref old_id) = opts.replaces {
+            if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
+                old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
+                old_item.failure_summary = Some(format!("replaced by {id}"));
+            }
+        }
+        if let Some(existing) = state.items.iter_mut().find(|i| i.id == id) {
+            *existing = item.clone();
+        } else {
+            state.items.push(item.clone());
+        }
+        Ok(())
+    })?;
     append_event(
         paths,
         &EventRecord {
@@ -503,33 +535,33 @@ pub fn retry_item(
     item_id: &str,
     local_only: bool,
 ) -> Result<QueueItem> {
-    let _lock = DrainLock::acquire_blocking(paths)?;
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
     let remote = effective_remote(repo, &cfg, local_only);
     let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
-    let mut state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
 
-    let item = state
-        .items
-        .iter_mut()
-        .find(|i| i.id == item_id)
-        .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+    let cloned = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let item = state
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+        if matches!(item.state, ItemState::Testing) {
+            bail!("item '{item_id}' is currently testing in an active batch");
+        }
+        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
+        repo.publish_queue_ref(remote.as_deref(), &item.ref_name, &item.sha)?;
+        repo.delete_ref(remote.as_deref(), &failed_ref)?;
+        let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
+        let _ = fs::remove_file(paths.failure_path(&item.id));
 
-    let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
-    let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
-    repo.publish_queue_ref(remote.as_deref(), &item.ref_name, &item.sha)?;
-    repo.delete_ref(remote.as_deref(), &failed_ref)?;
-    let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
-    let _ = fs::remove_file(paths.failure_path(&item.id));
+        item.state = ItemState::Queued;
+        item.finished_at = None;
+        item.failure_summary = None;
+        item.submitted_at = now_unix();
+        Ok(item.clone())
+    })?;
 
-    item.state = ItemState::Queued;
-    item.finished_at = None;
-    item.failure_summary = None;
-    item.submitted_at = now_unix();
-    let cloned = item.clone();
-
-    state.updated_at = now_unix();
-    save_state(paths, &state)?;
     append_event(
         paths,
         &EventRecord {
@@ -545,38 +577,39 @@ pub fn retry_item(
     Ok(cloned)
 }
 
-/// Cancel a queued item, removing its queue ref and marking it `Quarantined(Cancelled)`.
+/// Cancel a queued or quarantined item, removing its queue/failure refs and marking it `Cancelled`.
+/// Refuses items currently `Testing` in an active batch so a cancelled commit cannot race onto target.
 pub fn cancel_item(
     repo: &GitRepo,
     paths: &MqPaths,
     item_id: &str,
     local_only: bool,
 ) -> Result<QueueItem> {
-    let _lock = DrainLock::acquire_blocking(paths)?;
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
     let remote = effective_remote(repo, &cfg, local_only);
     let target_branch = repo.detect_target_branch(remote.as_deref(), &cfg.queue.target_branch)?;
-    let mut state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
 
-    let item = state
-        .items
-        .iter_mut()
-        .find(|i| i.id == item_id)
-        .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+    let cloned = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let item = state
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+        if matches!(item.state, ItemState::Testing) {
+            bail!("item '{item_id}' is currently testing in an active batch; wait for completion or pause queue");
+        }
+        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
+        repo.delete_ref(remote.as_deref(), &item.ref_name)?;
+        repo.delete_ref(remote.as_deref(), &failed_ref)?;
+        let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
+        let _ = fs::remove_file(paths.failure_path(&item.id));
+        item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
+        item.finished_at = Some(now_unix());
+        item.failure_summary = Some("cancelled by user".into());
+        Ok(item.clone())
+    })?;
 
-    let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
-    let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
-    repo.delete_ref(remote.as_deref(), &item.ref_name)?;
-    repo.delete_ref(remote.as_deref(), &failed_ref)?;
-    let _ = repo.delete_ref(remote.as_deref(), &claimed_ref);
-    let _ = fs::remove_file(paths.failure_path(&item.id));
-    item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
-    item.finished_at = Some(now_unix());
-    item.failure_summary = Some("cancelled by user".into());
-    let cloned = item.clone();
-
-    state.updated_at = now_unix();
-    save_state(paths, &state)?;
     append_event(
         paths,
         &EventRecord {
@@ -594,20 +627,17 @@ pub fn cancel_item(
 
 /// Bump an item's priority (used by TUI `[P]` control).
 pub fn bump_item_priority(repo: &GitRepo, paths: &MqPaths, item_id: &str) -> Result<Priority> {
-    let _lock = DrainLock::acquire_blocking(paths)?;
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
     let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
-    let mut state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
-    let item = state
-        .items
-        .iter_mut()
-        .find(|i| i.id == item_id)
-        .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
-    item.priority = item.priority.bump();
-    let prio = item.priority;
-    state.updated_at = now_unix();
-    save_state(paths, &state)?;
-    Ok(prio)
+    update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let item = state
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+        item.priority = item.priority.bump();
+        Ok(item.priority)
+    })
 }
 
 /// Run the continuous foreground drain loop (`git mq drain` without `--once`).
@@ -621,9 +651,10 @@ pub fn run_daemon_loop(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> 
     let poll = Duration::from_secs(cfg.queue.poll_secs.max(1));
 
     let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
-    let mut st = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
-    st.daemon_pid = Some(std::process::id());
-    let _ = save_state(paths, &st);
+    let _ = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |st| {
+        st.daemon_pid = Some(std::process::id());
+        Ok(())
+    });
 
     loop {
         if !paths.is_paused() {
