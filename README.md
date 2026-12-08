@@ -21,7 +21,7 @@ If a batch fails, it bisects the batch, lands the passing branches, and quaranti
 
 | | GitHub Actions + Merge Queue | `git-mq` (local) | `git-mq` + build farm |
 |---|---|---|---|
-| **Overhead per landing** | PR + cloud queue + cold VM boot | **`git mq submit` + warm worktree** | **`git mq submit` + warm graph + RBE** |
+| **Overhead per landing** | 1–5 min (PR, queue, cold VM, cache restore) | **`< 1 s`** (`git mq submit`, warm worktree) | **`< 2 s`** (`git mq submit`, warm graph) |
 | **Verify 4 branches** | 4× PR CI + queue re-run (10–30+ min) | **1× incremental run** (seconds–mins) | **1× parallel farm run** (2–90 s) |
 | **Cost** | Paid GHA minutes + MQ tier | **$0** (local Git refs) | **Your existing build cluster** |
 | **Agent coordination** | Remote polling + MBs of CI logs | **Local Git refs + `<= 2 KB` failure card** | **Same** (0 tokens spent landing) |
