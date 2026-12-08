@@ -89,6 +89,11 @@ pub enum Command {
     Resume,
     /// Check repository, config, git, and worktree health.
     Doctor,
+    /// Manage the single-writer pre-push guard hook.
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Start a stdio JSON-RPC 2.0 MCP server for tool-calling agents.
     Mcp,
     /// Open the live interactive terminal dashboard.
@@ -134,6 +139,25 @@ pub struct DrainArgs {
     pub local_only: bool,
     #[arg(long)]
     pub config: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookAction {
+    /// Install the managed pre-push guard hook into <git-common-dir>/hooks/pre-push.
+    Install {
+        /// Overwrite an existing non-git-mq pre-push hook.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the managed pre-push guard hook from <git-common-dir>/hooks/pre-push.
+    Uninstall,
+    /// Evaluate a Git pre-push hook invocation (reads ref updates from stdin).
+    PrePush {
+        /// Remote name passed by Git ($1).
+        remote: String,
+        /// Remote URL passed by Git ($2).
+        url: Option<String>,
+    },
 }
 
 pub fn use_json(explicit_json: bool) -> bool {

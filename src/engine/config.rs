@@ -17,6 +17,29 @@ pub struct MqConfig {
     pub hooks: HooksConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectPushPolicy {
+    /// Reject all direct pushes to `(remote, refs/heads/<target_branch>)` except authorized
+    /// `git-mq` drainer pushes or idle break-glass (`GIT_MQ_ALLOW_DIRECT_PUSH=1`).
+    #[default]
+    Block,
+    /// Allow direct pushes when no drain is active; block direct pushes while `DrainLock` is held.
+    BlockDuringDrain,
+    /// Pass through all direct pushes without blocking.
+    Allow,
+}
+
+impl DirectPushPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::BlockDuringDrain => "block_during_drain",
+            Self::Allow => "allow",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QueueConfig {
@@ -31,6 +54,8 @@ pub struct QueueConfig {
     pub strategy: String,
     pub bisect: String,
     pub push_policy: String,
+    #[serde(default)]
+    pub direct_push: DirectPushPolicy,
     pub poll_secs: u64,
 }
 
@@ -48,6 +73,7 @@ impl Default for QueueConfig {
             strategy: "cherry-pick".into(),
             bisect: "binary".into(),
             push_policy: "auto".into(),
+            direct_push: DirectPushPolicy::Block,
             poll_secs: 10,
         }
     }
@@ -219,6 +245,7 @@ adaptive_batch = true
 strategy = "cherry-pick"
 bisect = "binary"
 push_policy = "auto"
+direct_push = "block"           # "block" (default), "block_during_drain", or "allow"
 poll_secs = 10
 
 [[gates]]
@@ -269,10 +296,29 @@ max_retries = 3
         let cfg: MqConfig = toml::from_str(raw).expect("valid toml");
         assert_eq!(cfg.queue.batch_size, 4);
         assert_eq!(cfg.queue.push_policy, "approve");
+        assert_eq!(cfg.queue.direct_push, DirectPushPolicy::Block);
         assert_eq!(cfg.gates.len(), 2);
         assert_eq!(cfg.gates[1].needs, vec!["fast"]);
         assert_eq!(cfg.gates[1].paths, vec!["src/**"]);
         assert_eq!(cfg.gates[1].retry_exit_codes, vec![34, 75]);
         assert_eq!(cfg.gates[1].max_retries, 3);
+    }
+
+    #[test]
+    fn parses_direct_push_policies_with_backward_compat_default() {
+        let minimal: MqConfig = toml::from_str("[queue]\n").expect("valid");
+        assert_eq!(minimal.queue.direct_push, DirectPushPolicy::Block);
+
+        let block: MqConfig =
+            toml::from_str("[queue]\ndirect_push = \"block\"\n").expect("valid");
+        assert_eq!(block.queue.direct_push, DirectPushPolicy::Block);
+
+        let during: MqConfig =
+            toml::from_str("[queue]\ndirect_push = \"block_during_drain\"\n").expect("valid");
+        assert_eq!(during.queue.direct_push, DirectPushPolicy::BlockDuringDrain);
+
+        let allow: MqConfig =
+            toml::from_str("[queue]\ndirect_push = \"allow\"\n").expect("valid");
+        assert_eq!(allow.queue.direct_push, DirectPushPolicy::Allow);
     }
 }

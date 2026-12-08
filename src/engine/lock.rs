@@ -113,6 +113,24 @@ impl DrainLock {
         let _ = file.flush();
         Ok(Self { file })
     }
+
+    /// Non-blocking probe: returns `true` iff `drain.lock` is currently held by a live process.
+    /// Never creates `drain.lock` and never leaves a lock held behind.
+    pub fn is_held(paths: &MqPaths) -> bool {
+        if !paths.lock_file.exists() {
+            return false;
+        }
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&paths.lock_file) else {
+            return false;
+        };
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        }
+    }
 }
 
 impl Drop for DrainLock {
@@ -166,4 +184,27 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     }
     fs::rename(&tmp, dest)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn drain_lock_is_held_reflects_live_lock_without_leaking() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MqPaths::from_common_dir(tmp.path());
+        assert!(!DrainLock::is_held(&paths));
+        assert!(!paths.lock_file.exists(), "is_held must not create drain.lock");
+
+        let guard = DrainLock::try_acquire(&paths).unwrap().expect("acquired");
+        assert!(DrainLock::is_held(&paths), "must report held while guard is live");
+        drop(guard);
+        assert!(!DrainLock::is_held(&paths), "must report free after drop");
+
+        // Second probe confirms previous probe did not leave lock held.
+        let guard2 = DrainLock::try_acquire(&paths).unwrap();
+        assert!(guard2.is_some());
+    }
 }

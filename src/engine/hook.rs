@@ -1,0 +1,284 @@
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use crate::engine::config::{load_trusted_config, DirectPushPolicy, MqConfig};
+use crate::engine::git::GitRepo;
+use crate::engine::lock::{DrainLock, MqPaths};
+
+pub const MANAGED_MARKER: &str = "# managed-by: git-mq";
+pub const PRE_PUSH_SHIM: &str =
+    "#!/bin/sh\n# managed-by: git-mq\nexec git-mq hook pre-push \"$@\"\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrePushHookStatus {
+    Installed,
+    Missing,
+    Unmanaged,
+}
+
+impl PrePushHookStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::Missing => "missing",
+            Self::Unmanaged => "unmanaged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HookInstallReport {
+    pub status: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrePushDecision {
+    Allow,
+    Block(String),
+}
+
+pub fn pre_push_hook_path(repo: &GitRepo) -> PathBuf {
+    repo.common_dir().join("hooks").join("pre-push")
+}
+
+pub fn pre_push_hook_status(repo: &GitRepo) -> PrePushHookStatus {
+    let path = pre_push_hook_path(repo);
+    if fs::symlink_metadata(&path).is_err() {
+        return PrePushHookStatus::Missing;
+    }
+    match fs::read_to_string(&path) {
+        Ok(content) if content.contains(MANAGED_MARKER) => PrePushHookStatus::Installed,
+        _ => PrePushHookStatus::Unmanaged,
+    }
+}
+
+pub fn install_pre_push_hook(repo: &GitRepo, force: bool) -> Result<HookInstallReport> {
+    let path = pre_push_hook_path(repo);
+    let already_managed = match fs::symlink_metadata(&path) {
+        Ok(_) => match fs::read_to_string(&path) {
+            Ok(content) if content.contains(MANAGED_MARKER) => true,
+            _ => {
+                if !force {
+                    bail!(
+                        "pre-push hook already exists at {} and is not managed by git-mq (pass --force to overwrite)",
+                        path.display()
+                    );
+                }
+                false
+            }
+        },
+        Err(_) => false,
+    };
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create hooks directory {}", parent.display()))?;
+    }
+
+    fs::write(&path, PRE_PUSH_SHIM)
+        .with_context(|| format!("failed to write pre-push hook {}", path.display()))?;
+    set_executable(&path)?;
+
+    Ok(HookInstallReport {
+        status: if already_managed {
+            "already_installed".into()
+        } else {
+            "installed".into()
+        },
+        path: path.display().to_string(),
+    })
+}
+
+pub fn uninstall_pre_push_hook(repo: &GitRepo) -> Result<HookInstallReport> {
+    let path = pre_push_hook_path(repo);
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(HookInstallReport {
+            status: "not_installed".into(),
+            path: path.display().to_string(),
+        });
+    }
+    let content = fs::read_to_string(&path).unwrap_or_default();
+    if !content.contains(MANAGED_MARKER) {
+        bail!(
+            "refusing to remove pre-push hook at {}: not managed by git-mq",
+            path.display()
+        );
+    }
+    fs::remove_file(&path)
+        .with_context(|| format!("failed to remove pre-push hook {}", path.display()))?;
+
+    Ok(HookInstallReport {
+        status: "uninstalled".into(),
+        path: path.display().to_string(),
+    })
+}
+
+/// Evaluate Git's `pre-push` hook stdin lines and return Allow or Block(message).
+pub fn run_pre_push_from_stdin(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    remote: &str,
+    url: Option<&str>,
+) -> Result<PrePushDecision> {
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    evaluate_pre_push(repo, paths, remote, url, &buf)
+}
+
+pub fn evaluate_pre_push(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    remote: &str,
+    _url: Option<&str>,
+    stdin_payload: &str,
+) -> Result<PrePushDecision> {
+    let remote_refs: Vec<&str> = stdin_payload
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let _local_ref = parts.next()?;
+            let _local_sha = parts.next()?;
+            let remote_ref = parts.next()?;
+            Some(remote_ref)
+        })
+        .collect();
+
+    if remote_refs.is_empty() {
+        return Ok(PrePushDecision::Allow);
+    }
+
+    let (cfg, target_branch) = load_hook_config_and_target(repo, remote)?;
+
+    // Rule 2: never block other remotes or non-target refs (refs/mq/*, feature branches, tags).
+    if remote != cfg.queue.remote {
+        return Ok(PrePushDecision::Allow);
+    }
+    let target_ref = format!("refs/heads/{target_branch}");
+    if !remote_refs.iter().any(|r| *r == target_ref) {
+        return Ok(PrePushDecision::Allow);
+    }
+
+    // Rule 3: explicit Allow policy passes everything through.
+    if cfg.queue.direct_push == DirectPushPolicy::Allow {
+        return Ok(PrePushDecision::Allow);
+    }
+
+    let drain_held = DrainLock::is_held(paths);
+
+    // Rule 4: authorized drainer push (GIT_MQ_INTERNAL_PUSH=1 + canonical MQ worktree + live DrainLock).
+    if env_is_one("GIT_MQ_INTERNAL_PUSH") && drain_held && is_in_mq_worktree(repo, &cfg, paths) {
+        return Ok(PrePushDecision::Allow);
+    }
+
+    // Rule 5: emergency force override, idle break-glass, or BlockDuringDrain.
+    if env_is_one("GIT_MQ_FORCE_DIRECT_PUSH") {
+        return Ok(PrePushDecision::Allow);
+    }
+
+    let allow_idle_direct = env_is_one("GIT_MQ_ALLOW_DIRECT_PUSH")
+        || cfg.queue.direct_push == DirectPushPolicy::BlockDuringDrain;
+    if allow_idle_direct {
+        if drain_held {
+            return Ok(PrePushDecision::Block(format!(
+                "git-mq: direct push to '{remote}/{target_branch}' blocked while an active drain holds DrainLock.\n\
+                 Queue your commit with `git mq submit` (or pass `GIT_MQ_FORCE_DIRECT_PUSH=1` to override)."
+            )));
+        }
+        return Ok(PrePushDecision::Allow);
+    }
+
+    // Rule 6: default Block without break-glass.
+    Ok(PrePushDecision::Block(format!(
+        "git-mq: direct push to '{remote}/{target_branch}' is blocked (direct_push = \"block\").\n\
+         Run `git mq submit` to land through the merge queue (or `GIT_MQ_ALLOW_DIRECT_PUSH=1` for idle break-glass)."
+    )))
+}
+
+fn load_hook_config_and_target(repo: &GitRepo, remote: &str) -> Result<(MqConfig, String)> {
+    let boot_cfg = load_trusted_config(repo, None, None, None)
+        .map(|(c, _)| c)
+        .unwrap_or_default();
+
+    let detect_rem: Option<String> = if repo.has_remote(&boot_cfg.queue.remote) {
+        Some(boot_cfg.queue.remote.clone())
+    } else if repo.has_remote(remote) {
+        Some(remote.to_string())
+    } else {
+        None
+    };
+
+    let initial_target =
+        repo.detect_target_branch(detect_rem.as_deref(), &boot_cfg.queue.target_branch)?;
+
+    // Prefer `.mq.toml` from the trusted target branch ref (remote tracking ref first, then local
+    // target branch) so a candidate branch cannot weaken `direct_push` in its working tree.
+    let mut cfg = boot_cfg;
+    let candidate_refs = [
+        format!("refs/remotes/{}/{initial_target}", cfg.queue.remote),
+        format!("refs/heads/{initial_target}"),
+    ];
+    for ref_name in &candidate_refs {
+        if let Some(sha) = repo.rev_parse_opt(ref_name) {
+            if repo.show_file(&sha, ".mq.toml")?.is_some() {
+                let (trusted, _) = load_trusted_config(repo, Some(&sha), None, None)?;
+                cfg = trusted;
+                break;
+            }
+        }
+    }
+
+    let final_rem = if repo.has_remote(&cfg.queue.remote) {
+        Some(cfg.queue.remote.as_str())
+    } else {
+        detect_rem.as_deref()
+    };
+    let target_branch = repo.detect_target_branch(final_rem, &cfg.queue.target_branch)?;
+    Ok((cfg, target_branch))
+}
+
+fn is_in_mq_worktree(repo: &GitRepo, cfg: &MqConfig, paths: &MqPaths) -> bool {
+    let expected = expected_mq_worktree_path(repo, cfg, paths);
+    match (fs::canonicalize(repo.root()).ok(), fs::canonicalize(&expected).ok()) {
+        (Some(cur), Some(exp)) => cur == exp,
+        _ => false,
+    }
+}
+
+fn expected_mq_worktree_path(repo: &GitRepo, cfg: &MqConfig, paths: &MqPaths) -> PathBuf {
+    let raw = cfg.worktree.path.trim();
+    if raw.is_empty() {
+        return paths.default_worktree.clone();
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else if repo.common_dir().file_name().and_then(|s| s.to_str()) == Some(".git") {
+        repo.common_dir()
+            .parent()
+            .map(|root| root.join(&p))
+            .unwrap_or_else(|| repo.root().join(&p))
+    } else {
+        repo.root().join(&p)
+    }
+}
+
+fn env_is_one(name: &str) -> bool {
+    std::env::var(name).map(|v| v.trim() == "1").unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("failed to chmod 0755 {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}

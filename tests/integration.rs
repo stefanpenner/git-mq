@@ -955,3 +955,304 @@ run = "test ! -f POISON"
         "default queue_sync=local must not push refs/mq/claimed/* to origin"
     );
 }
+
+fn path_with_test_bin() -> std::ffi::OsString {
+    let bin_dir = bin().parent().expect("bin parent dir").to_path_buf();
+    let existing = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(&existing));
+    std::env::join_paths(paths).expect("join PATH")
+}
+
+fn git_raw_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .env("PATH", path_with_test_bin())
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run git");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn mq_with_bin_path(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(bin())
+        .current_dir(dir)
+        .env("PATH", path_with_test_bin())
+        .args(args)
+        .output()
+        .expect("spawn git-mq");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn t17_pre_push_hook_blocks_direct_push_allows_feature_mq_refs_and_drainer() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "auto"
+queue_sync = "remote"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    // Doctor starts with pre_push_hook = "missing".
+    let doc0 = f.mq_json(&["doctor"]);
+    assert_eq!(doc0["pre_push_hook"], "missing");
+    assert_eq!(doc0["direct_push_policy"], "block");
+
+    // Install pre-push hook into <git-common-dir>/hooks/pre-push.
+    let inst = f.mq_json(&["hook", "install"]);
+    assert_eq!(inst["status"], "installed");
+    let hook_file = f.work.join(".git/hooks/pre-push");
+    assert!(hook_file.exists());
+    let hook_body = fs::read_to_string(&hook_file).unwrap();
+    assert!(hook_body.contains("# managed-by: git-mq"));
+    assert!(hook_body.contains("exec git-mq hook pre-push \"$@\""));
+
+    let doc1 = f.mq_json(&["doctor"]);
+    assert_eq!(doc1["pre_push_hook"], "installed");
+
+    // 1. Direct `git push origin main` from root repo MUST be blocked.
+    git(&f.work, &["checkout", "main"]);
+    fs::write(f.work.join("direct_root.txt"), "nope\n").unwrap();
+    git(&f.work, &["add", "direct_root.txt"]);
+    git(&f.work, &["commit", "-m", "direct push attempt from root"]);
+    let (code, _, stderr) = git_raw_with_env(&f.work, &["push", "origin", "main"], &[]);
+    assert_ne!(code, 0, "direct push to origin main from root must be blocked");
+    assert!(
+        stderr.contains("git mq submit"),
+        "rejection must recommend `git mq submit`: {stderr}"
+    );
+    assert!(
+        stderr.contains("GIT_MQ_ALLOW_DIRECT_PUSH=1"),
+        "rejection must mention idle break-glass: {stderr}"
+    );
+    assert!(!f.origin_files().iter().any(|p| p == "direct_root.txt"));
+
+    // Reset root main back to origin/main.
+    git(&f.work, &["reset", "--hard", "origin/main"]);
+
+    // 2. Linked worktree automatically inherits `<git-common-dir>/hooks/pre-push` and blocks direct push to main.
+    let wt = f._tmp.path().join("linked-agent-wt");
+    git(&f.work, &["worktree", "add", "-b", "agent-branch", wt.to_str().unwrap(), "origin/main"]);
+    fs::write(wt.join("from_wt.txt"), "hello\n").unwrap();
+    git(&wt, &["add", "from_wt.txt"]);
+    git(&wt, &["commit", "-m", "agent commit"]);
+
+    let (wt_code, _, wt_err) =
+        git_raw_with_env(&wt, &["push", "origin", "HEAD:refs/heads/main"], &[]);
+    assert_ne!(wt_code, 0, "direct push to main from linked worktree must be blocked");
+    assert!(wt_err.contains("git mq submit"), "stderr={wt_err}");
+
+    // 3. Even while DrainLock is held, feature branch pushes and `git mq submit` (`refs/mq/*`) MUST pass,
+    //    while spoofed `GIT_MQ_INTERNAL_PUSH=1` from outside the MQ worktree MUST still be blocked!
+    let common_dir = f.work.join(".git");
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&common_dir);
+    let drain_guard = git_mq::engine::lock::DrainLock::try_acquire(&paths)
+        .unwrap()
+        .expect("acquire drain lock");
+
+    let (feat_code, _, feat_err) =
+        git_raw_with_env(&wt, &["push", "origin", "agent-branch"], &[]);
+    assert_eq!(feat_code, 0, "feature branch push must pass during drain: {feat_err}");
+
+    let (sub_code, sub_out, sub_err) =
+        mq_with_bin_path(&wt, &["--json", "submit", "--name", "agent-branch"]);
+    assert_eq!(
+        sub_code, 0,
+        "git mq submit (refs/mq/* push) must pass during drain: stdout={sub_out} stderr={sub_err}"
+    );
+    let sub_val: Value = serde_json::from_str(&sub_out).unwrap();
+    let submitted_id = sub_val["id"].as_str().unwrap().to_string();
+
+    // Spoofed GIT_MQ_INTERNAL_PUSH=1 from linked worktree while DrainLock is held MUST be blocked.
+    let (spoof_code, _, _) = git_raw_with_env(
+        &wt,
+        &["push", "origin", "HEAD:refs/heads/main"],
+        &[("GIT_MQ_INTERNAL_PUSH", "1")],
+    );
+    assert_ne!(
+        spoof_code, 0,
+        "spoofed GIT_MQ_INTERNAL_PUSH=1 outside MQ worktree must be blocked"
+    );
+
+    drop(drain_guard);
+
+    // 4. `git mq drain --once --push` lands cleanly through the installed `pre-push` hook!
+    let (dr_code, dr_out, dr_err) = mq_with_bin_path(&f.work, &["--json", "drain", "--once", "--push"]);
+    assert_eq!(dr_code, 0, "drain must pass through installed pre-push hook: stdout={dr_out} stderr={dr_err}");
+    let dr: Value = serde_json::from_str(&dr_out).unwrap();
+    assert_eq!(dr["landed"].as_array().unwrap(), &vec![Value::String(submitted_id)]);
+    assert!(f.origin_files().iter().any(|p| p == "from_wt.txt"));
+}
+
+#[test]
+fn t18_break_glass_and_force_override_respect_drain_lock() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+direct_push = "block"
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+    f.mq_json(&["hook", "install"]);
+
+    // 1. GIT_MQ_ALLOW_DIRECT_PUSH=1 passes when DrainLock is free (idle break-glass).
+    git(&f.work, &["checkout", "main"]);
+    fs::write(f.work.join("idle_bg.txt"), "1\n").unwrap();
+    git(&f.work, &["add", "idle_bg.txt"]);
+    git(&f.work, &["commit", "-m", "idle break-glass"]);
+    let (code1, _, err1) = git_raw_with_env(
+        &f.work,
+        &["push", "origin", "main"],
+        &[("GIT_MQ_ALLOW_DIRECT_PUSH", "1")],
+    );
+    assert_eq!(code1, 0, "idle GIT_MQ_ALLOW_DIRECT_PUSH=1 must succeed: {err1}");
+    assert!(f.origin_files().iter().any(|p| p == "idle_bg.txt"));
+
+    // 2. While DrainLock is held, GIT_MQ_ALLOW_DIRECT_PUSH=1 MUST be blocked.
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+    let _guard = git_mq::engine::lock::DrainLock::try_acquire(&paths)
+        .unwrap()
+        .expect("acquire drain lock");
+
+    fs::write(f.work.join("during_drain.txt"), "2\n").unwrap();
+    git(&f.work, &["add", "during_drain.txt"]);
+    git(&f.work, &["commit", "-m", "break-glass during active drain"]);
+    let (code2, _, err2) = git_raw_with_env(
+        &f.work,
+        &["push", "origin", "main"],
+        &[("GIT_MQ_ALLOW_DIRECT_PUSH", "1")],
+    );
+    assert_ne!(code2, 0, "GIT_MQ_ALLOW_DIRECT_PUSH=1 must be blocked during active drain");
+    assert!(err2.contains("DrainLock") || err2.contains("drain"), "stderr={err2}");
+    assert!(err2.contains("git mq submit"), "stderr={err2}");
+    assert!(!f.origin_files().iter().any(|p| p == "during_drain.txt"));
+
+    // 3. GIT_MQ_FORCE_DIRECT_PUSH=1 overrides even while DrainLock is held.
+    let (code3, _, err3) = git_raw_with_env(
+        &f.work,
+        &["push", "origin", "main"],
+        &[("GIT_MQ_FORCE_DIRECT_PUSH", "1")],
+    );
+    assert_eq!(code3, 0, "GIT_MQ_FORCE_DIRECT_PUSH=1 must override active drain: {err3}");
+    assert!(f.origin_files().iter().any(|p| p == "during_drain.txt"));
+}
+
+#[test]
+fn t19_block_during_drain_policy_allows_idle_blocks_during_drain() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+direct_push = "block_during_drain"
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+    f.mq_json(&["hook", "install"]);
+
+    // 1. Idle direct push passes under direct_push = "block_during_drain".
+    git(&f.work, &["checkout", "main"]);
+    fs::write(f.work.join("idle_ok.txt"), "ok\n").unwrap();
+    git(&f.work, &["add", "idle_ok.txt"]);
+    git(&f.work, &["commit", "-m", "idle direct push"]);
+    let (c1, _, e1) = git_raw_with_env(&f.work, &["push", "origin", "main"], &[]);
+    assert_eq!(c1, 0, "idle push must succeed under block_during_drain: {e1}");
+    assert!(f.origin_files().iter().any(|p| p == "idle_ok.txt"));
+
+    // 2. While DrainLock is held, direct push is blocked!
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+    let _guard = git_mq::engine::lock::DrainLock::try_acquire(&paths)
+        .unwrap()
+        .expect("acquire drain lock");
+
+    fs::write(f.work.join("blocked_drain.txt"), "nope\n").unwrap();
+    git(&f.work, &["add", "blocked_drain.txt"]);
+    git(&f.work, &["commit", "-m", "push while draining"]);
+    let (c2, _, e2) = git_raw_with_env(&f.work, &["push", "origin", "main"], &[]);
+    assert_ne!(c2, 0, "push during active drain must be blocked under block_during_drain");
+    assert!(e2.contains("git mq submit"), "stderr={e2}");
+    assert!(!f.origin_files().iter().any(|p| p == "blocked_drain.txt"));
+}
+
+#[test]
+fn t20_hook_install_idempotency_foreign_refusal_and_uninstall_safety() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+"#,
+    );
+    let hook_file = f.work.join(".git/hooks/pre-push");
+
+    // 1. Uninstall when absent is a clean no-op (exit 0).
+    let un0 = f.mq_json(&["hook", "uninstall"]);
+    assert_eq!(un0["status"], "not_installed");
+
+    // 2. Install + re-install is idempotent.
+    let i1 = f.mq_json(&["hook", "install"]);
+    assert_eq!(i1["status"], "installed");
+    let i2 = f.mq_json(&["hook", "install"]);
+    assert_eq!(i2["status"], "already_installed");
+
+    // 3. Uninstall removes managed hook cleanly.
+    let un1 = f.mq_json(&["hook", "uninstall"]);
+    assert_eq!(un1["status"], "uninstalled");
+    assert!(!hook_file.exists());
+
+    // 4. Write a foreign (non-git-mq) pre-push hook.
+    fs::create_dir_all(hook_file.parent().unwrap()).unwrap();
+    let foreign_body = "#!/bin/sh\necho custom-hook\nexit 0\n";
+    fs::write(&hook_file, foreign_body).unwrap();
+
+    let doc_unmanaged = f.mq_json(&["doctor"]);
+    assert_eq!(doc_unmanaged["pre_push_hook"], "unmanaged");
+
+    // 5. `hook install` without --force MUST refuse and preserve foreign hook.
+    let (ic, _, ierr) = f.mq(&["hook", "install"]);
+    assert_ne!(ic, 0, "install must refuse overwriting foreign hook without --force");
+    assert!(ierr.contains("--force"), "stderr={ierr}");
+    assert_eq!(fs::read_to_string(&hook_file).unwrap(), foreign_body);
+
+    // 6. `hook uninstall` MUST refuse to delete foreign hook and preserve it.
+    let (uc, _, uerr) = f.mq(&["hook", "uninstall"]);
+    assert_ne!(uc, 0, "uninstall must refuse removing foreign hook");
+    assert!(uerr.contains("not managed by git-mq"), "stderr={uerr}");
+    assert_eq!(fs::read_to_string(&hook_file).unwrap(), foreign_body);
+
+    // 7. `hook install --force` overwrites foreign hook with managed shim.
+    let forced = f.mq_json(&["hook", "install", "--force"]);
+    assert_eq!(forced["status"], "installed");
+    assert!(fs::read_to_string(&hook_file).unwrap().contains("# managed-by: git-mq"));
+
+    // 8. Now `hook uninstall` succeeds cleanly.
+    let un2 = f.mq_json(&["hook", "uninstall"]);
+    assert_eq!(un2["status"], "uninstalled");
+    assert!(!hook_file.exists());
+}

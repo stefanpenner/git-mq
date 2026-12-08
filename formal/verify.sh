@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export PATH="$HOME/.elan/bin:$PATH"
+export PATH="$HOME/.elan/bin:$HOME/.ai/bin:$PATH"
 
 echo "[formal] checking Lean 4 proofs..."
 lean --version >/dev/null 2>&1
@@ -19,10 +19,10 @@ if [ -n "$LEAN_OUT" ]; then
 fi
 echo "[formal] Lean 4: OK (0 sorry, 0 warnings)"
 
-echo "[formal] model-checking TLA+ MergeQueue, ClaimLease & StateLock..."
+echo "[formal] model-checking TLA+ MergeQueue, ClaimLease, StateLock & PrePushGuard..."
 META_DIR="${TMPDIR:-/tmp}/git-mq-tlc-meta"
 mkdir -p "$META_DIR"
-for spec in MergeQueue ClaimLease StateLock; do
+for spec in MergeQueue ClaimLease StateLock PrePushGuard; do
   if command -v tlc >/dev/null 2>&1; then
     tlc -c "$ROOT/formal/tla/${spec}.cfg" "$ROOT/formal/tla/${spec}.tla"
   elif [ -n "${TLA2TOOLS_JAR:-}" ] && [ -f "$TLA2TOOLS_JAR" ]; then

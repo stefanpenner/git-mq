@@ -339,6 +339,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
 
                 let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
                 match repo.atomic_push_and_cleanup(
+                    &wt_path,
                     remote.as_deref(),
                     &target_branch,
                     &base_sha,

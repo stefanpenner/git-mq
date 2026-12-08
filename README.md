@@ -39,6 +39,7 @@ You either let agents race to rebase and push directly to `main` (and watch two 
 cargo install --git https://github.com/stefanpenner/git-mq   # --no-default-features skips the TUI
 cd /path/to/your/repo
 git mq init
+git mq hook install                                          # enforce single-writer pushes to main across all worktrees
 ```
 
 ### 2. Wire your agents (`AGENTS.md` or MCP)
@@ -71,6 +72,7 @@ git mq ui                     # live TUI: d drain, p pause, b bisect, l logs, f 
 target_branch = "auto"
 batch_size = 4
 adaptive_batch = true
+direct_push = "block"   # "block" (default), "block_during_drain", or "allow"
 
 [[gates]]
 name = "lint"
@@ -82,6 +84,12 @@ run = "cargo test"
 needs = ["lint"]
 paths = ["src/**", "tests/**", "Cargo.toml"]
 ```
+
+### Single-writer `pre-push` guard
+
+`git mq hook install` writes a managed shim into `<git-common-dir>/hooks/pre-push` (inherited automatically by every linked worktree) and `git mq hook uninstall` removes it cleanly.
+Under `direct_push = "block"` (default), direct pushes to the target branch are rejected with a pointer to `git mq submit`, while `git mq drain` pushes pass through automatically from the MQ worktree while holding `DrainLock`, and feature branches / `refs/mq/*` are never blocked.
+Set `GIT_MQ_ALLOW_DIRECT_PUSH=1` for an idle break-glass push when no drain is active (`GIT_MQ_FORCE_DIRECT_PUSH=1` overrides during an active drain), or set `direct_push = "block_during_drain"` to allow idle direct pushes while blocking pushes during active drains.
 
 ## Scaling with a build farm (Bazel RBE, Buck2, remote test farms)
 
@@ -126,7 +134,7 @@ queue_sync = "remote"
 ## Formal verification
 
 Core bisect, conservation, and truncation invariants are proved in Lean 4 (`formal/lean/MergeQueue.lean`, zero `sorry`).
-Concurrency, `SIGKILL` recovery, non-blocking two-lock state updates, atomic CAS pushes, and single-owner claim leases are model-checked in TLA+ (`formal/tla/MergeQueue.tla`, `ClaimLease.tla`, `StateLock.tla`).
+Concurrency, `SIGKILL` recovery, non-blocking two-lock state updates, atomic CAS pushes, single-owner claim leases, and the single-writer `pre-push` guard are model-checked in TLA+ (`formal/tla/MergeQueue.tla`, `ClaimLease.tla`, `StateLock.tla`, `PrePushGuard.tla`).
 Run `./formal/verify.sh` to check both.
 
 ## License

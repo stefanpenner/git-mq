@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use crate::cli::{Command, DrainArgs, SubmitArgs};
+use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs};
 use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_config, render_default_config};
 use crate::engine::daemon::{
@@ -13,6 +13,10 @@ use crate::engine::daemon::{
 };
 use crate::engine::drain::{drain_once, effective_queue_remote, effective_remote, DrainOptions};
 use crate::engine::git::GitRepo;
+use crate::engine::hook::{
+    install_pre_push_hook, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
+    uninstall_pre_push_hook, PrePushDecision,
+};
 use crate::engine::lock::MqPaths;
 
 pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
@@ -71,6 +75,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             Ok(0)
         }
         Command::Doctor => cmd_doctor(&repo, &paths, json),
+        Command::Hook { action } => cmd_hook(&repo, &paths, action, json),
         Command::Mcp => {
             crate::cli::mcp::serve_stdio(&repo, &paths)?;
             Ok(0)
@@ -416,6 +421,8 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
     } else {
         false
     };
+    let hook_status = pre_push_hook_status(repo);
+    let hook_path = pre_push_hook_path(repo);
     let report = serde_json::json!({
         "ok": true,
         "repo_root": repo.root().display().to_string(),
@@ -428,17 +435,46 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
         "gates_count": cfg.gates.len(),
         "paused": paths.is_paused(),
         "worktree_exists": paths.default_worktree.join(".git").exists(),
+        "direct_push_policy": cfg.queue.direct_push,
+        "pre_push_hook": hook_status,
+        "pre_push_hook_path": hook_path.display().to_string(),
     });
     emit(&report, json, || {
         format!(
-            "doctor OK: repo={} target={} gates={} trusted_cfg_on_target={}",
+            "doctor OK: repo={} target={} gates={} trusted_cfg_on_target={} pre_push_hook={} direct_push={}",
             repo.root().display(),
             target_branch,
             cfg.gates.len(),
-            trusted_cfg_on_target
+            trusted_cfg_on_target,
+            hook_status.as_str(),
+            cfg.queue.direct_push.as_str()
         )
     })?;
     Ok(0)
+}
+
+fn cmd_hook(repo: &GitRepo, paths: &MqPaths, action: HookAction, json: bool) -> Result<i32> {
+    match action {
+        HookAction::Install { force } => {
+            let rep = install_pre_push_hook(repo, force)?;
+            emit(&rep, json, || format!("pre-push hook {}: {}", rep.status, rep.path))?;
+            Ok(0)
+        }
+        HookAction::Uninstall => {
+            let rep = uninstall_pre_push_hook(repo)?;
+            emit(&rep, json, || format!("pre-push hook {}: {}", rep.status, rep.path))?;
+            Ok(0)
+        }
+        HookAction::PrePush { remote, url } => {
+            match run_pre_push_from_stdin(repo, paths, &remote, url.as_deref())? {
+                PrePushDecision::Allow => Ok(0),
+                PrePushDecision::Block(msg) => {
+                    eprintln!("{msg}");
+                    Ok(1)
+                }
+            }
+        }
+    }
 }
 
 fn emit<T: Serialize, F: FnOnce() -> String>(val: &T, json: bool, human: F) -> Result<()> {

@@ -385,8 +385,13 @@ impl GitRepo {
 
     /// Single atomic CAS linearization point:
     /// `git push --atomic --force-with-lease=refs/heads/<target>:<base_sha> <remote> <new_sha>:refs/heads/<target> [:<ref1> ...]`
+    ///
+    /// Runs `git push` from `wt_path` with `GIT_MQ_INTERNAL_PUSH=1` while the caller holds
+    /// `DrainLock`, authorizing the push cleanly through the installed `pre-push` guard hook.
+    #[allow(clippy::too_many_arguments)]
     pub fn atomic_push_and_cleanup(
         &self,
+        wt_path: &Path,
         remote: Option<&str>,
         target_branch: &str,
         expected_base_sha: &str,
@@ -410,7 +415,8 @@ impl GitRepo {
             }
 
             let out = Command::new("git")
-                .current_dir(&self.root)
+                .current_dir(wt_path)
+                .env("GIT_MQ_INTERNAL_PUSH", "1")
                 .args(&args)
                 .output()
                 .context("failed to run git push --atomic")?;
@@ -431,7 +437,8 @@ impl GitRepo {
             // Fallback for older remotes without --atomic support.
             if stderr.contains("does not support atomic") {
                 let fb = Command::new("git")
-                    .current_dir(&self.root)
+                    .current_dir(wt_path)
+                    .env("GIT_MQ_INTERNAL_PUSH", "1")
                     .args(["push", &lease, rem, &target_push])
                     .output()?;
                 if !fb.status.success() {
