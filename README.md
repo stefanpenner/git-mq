@@ -17,10 +17,10 @@ You either let agents race to rebase and push directly to `main` (and watch two 
 
 | | GitHub Actions + Merge Queue | `git-mq` (local) | `git-mq` + build farm |
 |---|---|---|---|
-| **Overhead per landing** | 1–5 min (PR, queue, cold VM, cache restore) | **`< 1 s`** (warm worktree on disk) | **`< 2 s`** (warm build graph) |
-| **Verify a batch (4–16+ branches)** | Separate PR CI + queue re-runs | **1 incremental local run** | **1 parallel farm run** (2–90 s) |
-| **Cost & infrastructure** | PRs, CI runner minutes, paid MQ tier | **$0** (Git refs only) | **Your existing build cluster** |
-| **Bonus: agent landing overhead** | Remote PR polling + multi-MB CI logs | **0 tokens spent landing** | **0 tokens spent landing** |
+| **Landing overhead** | minutes | **ms** | **seconds** |
+| **Verify a batch (4–16+ branches)** | minutes – tens of minutes | **seconds – minutes** | **seconds** |
+| **Infrastructure cost** | GHA minutes + MQ tier | **$0** (Git refs) | **your build farm** |
+| **Agent landing overhead** | PR polling + MB logs | **0 tokens, `<= 2 KB` card** | **0 tokens, `<= 2 KB` card** |
 
 *Measured on a 400-target Linux + Windows Rust/Bazel repo:* cold CI takes 5–15 min per PR; `git-mq` on one warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on warm cache hits).
 
