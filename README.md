@@ -10,11 +10,14 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
 `git-mq` runs that loop locally on one warm worktree. Only verified `main` hits `origin`:
 
 ```text
-  agent worktrees            local queue (refs/mq/*)         one warm runner
-  ───────────────            ───────────────────────         ───────────────
-  auth ──▶ git mq submit ─┐                                ┌─ pass ─▶ atomic push to origin/main
-  api  ──▶ git mq submit ─┼─▶ batch 4–16+ branches ────────┤
-  ui   ──▶ git mq submit ─┘     (2–90 s, warm cache)       └─ fail ─▶ bisect ─▶ <=2 KB card ─▶ git mq claim
+worktrees (parallel or stacked: auth -> api -> ui)
+    │  git mq submit (~50 ms)
+    ▼
+[ local queue: refs/mq/* ] ──▶ [ 1 warm runner: batch 4–16+ (2–90 s) ]
+    ▲                                │                         │
+    │ fix & resubmit            fail ▼                    pass ▼
+    └─── git mq claim ◀─── error card ◀─── bisect      push green main
+                                                       & clean worktrees
 ```
 
 | Cloud workflow | Local workflow (`git-mq`) |
@@ -22,7 +25,7 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
 | Open a PR, wait for cold CI (5–15 min) | `git mq submit` (local ref, ~50 ms conflict check) |
 | Stacked PRs | `git mq worktree new api --from auth` (lands in order) |
 | GitHub Merge Queue | `git mq drain` (batches 4–16+ branches on 1 warm worktree) |
-| Poll CI logs, clean up stale branches | `<= 2 KB` failure cards (`git mq claim`), cleaned up on land |
+| Poll CI logs, clean up stale branches | small error cards (`git mq claim`), cleaned up on land |
 
 Measured on a 400-target Linux + Windows Rust/Bazel repo: cold CI took 5–15 min per PR; `git-mq` with Bazel RBE verified a 4-branch batch in 2–90 s (`< 2 s` on warm cache hits).
 
@@ -53,7 +56,7 @@ Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS
 1. Commit changes in a clean worktree.
 2. Run `git mq submit --name <slug> --drain` to enqueue and start a background drain.
 3. Run `git mq sync` to stay rebased on `main`.
-4. Run `git mq claim --next --owner <agent>` to grab a failure card, then `git mq submit --replaces <id>` or `git mq discard <id>`.
+4. Run `git mq claim --next --owner <agent>` to grab an error card, then `git mq submit --replaces <id>` or `git mq discard <id>`.
 ```
 
 For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
@@ -88,7 +91,7 @@ git mq worktree rm auth --archive           # snapshot dirty work to a Git ref, 
 ```
 
 - **Parent rewrites don't break children:** `git mq sync` rebases stacked worktrees cleanly via `--onto` even if `auth` amends or runs `git reset`. Multiple `--from` flags work too (e.g. `--from auth --from db`).
-- **Worktrees don't pile up on disk:** clean worktrees are removed automatically when their commit lands (running `[hooks] on_prune` to drop Bazel/Cargo caches). Expired empty leases are deleted automatically; expired dirty ones show up as `<= 2 KB` cards in `git mq claim --next`.
+- **Worktrees don't pile up on disk:** clean worktrees are removed automatically when their commit lands (running `[hooks] on_prune` to drop Bazel/Cargo caches). Expired empty leases are deleted automatically; expired dirty ones show up as error cards in `git mq claim --next`.
 - Use `git mq worktree renew` for long tasks and `git mq worktree adopt --scan` to clean up pre-existing worktrees.
 
 ## Config (`.mq.toml`)
