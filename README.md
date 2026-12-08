@@ -13,7 +13,7 @@ Or they skip testing combined changes, and branches that pass alone break `main`
 `git-mq` shifts the merge queue left, into Git itself.
 An agent finishes a branch, runs `git mq submit`, and moves on.
 One runner applies queued branches onto a single warm worktree, runs your test suite once for the batch, and pushes atomically to `main`.
-If a batch fails, the runner bisects it, lands the passing branches, and hands back a 2 KB JSON failure card for the one commit that broke.
+If a batch fails, the runner bisects it, lands the passing branches, and quarantines the one commit that broke with a 2 KB JSON failure card (read by `git mq watch`, claimed by any fixer via `git mq claim --next`, or pushed to your harness via `[hooks] on_failure`).
 
 ## What changes in practice
 
@@ -26,20 +26,36 @@ If a batch fails, the runner bisects it, lands the passing branches, and hands b
 
 ## Try it on your repo
 
+### 1. Install and initialize
+
 ```sh
 cargo install --git https://github.com/stefanpenner/git-mq
 # Add --no-default-features to build without TUI dependencies.
 
 cd /path/to/your/repo
 git mq init                   # creates .mq.toml
-git add .mq.toml && git commit -m "Add .mq.toml" && git push
 ```
 
-Now have each agent work in its own worktree and submit when ready:
+### 2. Add five lines to `AGENTS.md`
+
+Every `git mq` command outputs compact JSON automatically when stdout is not a TTY.
+Add this block to your repo's `AGENTS.md` (and commit it with `.mq.toml`):
+
+```text
+1. Commit all changes in a clean worktree.
+2. Run `git mq submit --name <slug>` to enqueue your branch.
+3. Run `git mq watch <id>` if you need to wait for land or quarantine.
+4. Run `git mq status` to check queue state and `behind_target` (run `git mq sync` to rebase).
+5. Run `git mq claim --next --owner <agent>` to lease one failure card (<=2 KB), fix it, and run `git mq submit --replaces <id>` (or `git mq discard <id>`).
+```
+
+To expose the same commands to MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
 
 ```sh
-git mq submit --name fix-parser
+git add .mq.toml AGENTS.md && git commit -m "Enable git-mq" && git push
 ```
+
+### 3. Drain and watch
 
 Drain the queue whenever you want (from a shell, a hook, or a coordinator):
 
@@ -102,22 +118,7 @@ retry_exit_codes = [34, 36, 75]
 max_retries = 2
 ```
 
-## Wiring coding agents
-
-Add five lines to `AGENTS.md`.
-Every command outputs compact JSON automatically when stdout is not a TTY.
-
-```text
-1. Commit all changes in a clean worktree.
-2. Run `git mq submit --name <slug>` to enqueue your branch.
-3. Run `git mq watch <id>` if you need to wait for land or quarantine.
-4. Run `git mq status` to check queue state and `behind_target` (run `git mq sync` to rebase).
-5. Run `git mq claim --next --owner <agent>` to lease one failure card (<=2 KB), fix it, and run `git mq submit --replaces <id>` (or `git mq discard <id>`).
-```
-
-To expose the same commands to MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
-
-### How local agents pick up landed commits
+## How local agents pick up landed commits
 
 - Linked Git worktrees share one `refs/remotes/origin/*` store. When `git mq drain` fetches or pushes `origin/main`, every local worktree sees the new commit immediately.
 - New worktrees created from `origin/main` start current automatically.
