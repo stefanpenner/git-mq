@@ -19,17 +19,14 @@ If a batch fails, it bisects the batch, lands the passing branches, and quaranti
 
 ## Impact
 
-| | GHA + GitHub Merge Queue | `git-mq` (local) | `git-mq` + build farm (RBE / Buck2) |
+| | GitHub Actions + Merge Queue | `git-mq` (local) | `git-mq` + build farm |
 |---|---|---|---|
-| **Build & test runner** | Cold ephemeral VM + cache restore | **One super-warm worktree** | **Warm local graph + parallel remote workers** |
-| **Checks per 4-branch batch** | 4× PR CI + queue re-run | **1× incremental run** | **1× parallel farm run** *(seconds when warm)* |
-| **Cost & infrastructure** | PRs, GHA minutes, paid MQ tier | **Git refs only** (free, local) | **Git refs + your existing cluster** |
-| **Broken combinations on `main`** | Blocked | **Blocked** (auto-bisect) | **Blocked** (auto-bisect) |
-| **Failure handoff** | Remote CI logs (MBs) | **`<= 2 KB` JSON card + repro** | **`<= 2 KB` JSON card + repro** |
-| **Duplicate repair work** | Manual / ad hoc | **Atomic Git CAS lease** (`claim --next`) | **Atomic Git CAS lease** (`claim --next`) |
-| **Bonus: agent tokens spent landing** | Polling, rebasing, reading CI logs | **0** (`submit` and move on) | **0** |
+| **Overhead per landing** | PR + cloud queue + cold VM boot | **`git mq submit` + warm worktree** | **`git mq submit` + warm graph + RBE** |
+| **Verify 4 branches** | 4× PR CI + queue re-run (10–30+ min) | **1× incremental run** (seconds–mins) | **1× parallel farm run** (2–90 s) |
+| **Cost** | Paid GHA minutes + MQ tier | **$0** (local Git refs) | **Your existing build cluster** |
+| **Agent coordination** | Remote polling + MBs of CI logs | **Local Git refs + `<= 2 KB` failure card** | **Same** (0 tokens spent landing) |
 
-*Measured on a 400-target Linux + Windows Rust/Bazel monorepo:* cold CI takes 5–15 min per PR; `git-mq` on one warm worktree with Bazel RBE verifies a 4-branch batch in **2–90 s** (`< 2 s` on warm cache hits).
+Agents coordinate locally at Git speed while offloading heavy compiles and multi-platform tests to a warm runner or build farm. *(Measured on a 400-target Linux + Windows Rust/Bazel monorepo: `< 2 s` warm cache hit, 2–90 s incremental.)*
 
 ## Try it
 
