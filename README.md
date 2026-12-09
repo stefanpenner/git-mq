@@ -48,10 +48,11 @@ After `drain` pushes `origin/main`, every linked worktree sees the new tip immed
 Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS.md` (and set `MQ_OWNER` / `MQ_SESSION` if you want failure cards to link back to the agent session):
 
 ```text
-1. Commit changes in a clean worktree.
-2. Run `git mq submit --name <slug> --drain` to enqueue and start a background drain.
-3. Run `git mq sync` to stay rebased on `main`.
-4. Run `git mq claim --next --owner <agent>` to grab an error card, then `git mq submit --replaces <id>` or `git mq discard <id>`.
+1. When planning work, inspect in-flight queue and worktrees (`git mq status`, `git mq wt dag`, `git mq failures`, and touched files in active/queued/quarantined worktrees) to see how your plan or in-flight work should adapt (avoid collisions, sequence/stack with `--from` / `--after`, claim overlapping work, or land conflict-free prerequisites first).
+2. Create or work in a clean worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`) and commit changes.
+3. Run `git mq submit --name <slug> --drain` to enqueue and start a background drain.
+4. Run `git mq sync` to stay rebased on `main`.
+5. Run `git mq claim --next --owner <agent>` to grab an error card, then `git mq submit --replaces <id>` or `git mq discard <id>`.
 ```
 
 For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
