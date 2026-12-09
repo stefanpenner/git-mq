@@ -84,6 +84,8 @@ pub struct WorktreeLease {
     pub failure_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 /// Options for `git mq wt new`.
@@ -146,6 +148,8 @@ pub struct DagNode {
     pub queue_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -486,6 +490,13 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         bail!("cannot resolve target branch '{target_branch}'");
     }
 
+    let main_root = repo.main_root();
+    let _pool_lock = if cfg.worktrees.pool_size > 0 && opts.path.is_none() {
+        Some(StateLock::acquire_blocking(paths)?)
+    } else {
+        None
+    };
+
     let existing = load_all_leases_unlocked(paths);
     if let Some(dup) = existing
         .iter()
@@ -548,31 +559,46 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         _ => repo.create_diamond_merge_base(&from_shas, &opts.name)?,
     };
 
-    let main_root = repo.main_root();
-    let wt_path = match &opts.path {
-        Some(p) if p.is_absolute() => p.clone(),
-        Some(p) => main_root.join(p),
-        None => main_root.join(&cfg.worktrees.dir).join(&opts.name),
+    let allocated_slot = if opts.path.is_none() && cfg.worktrees.pool_size > 0 {
+        allocate_free_slot_unlocked(&existing, &main_root, &cfg, &target_sha)
+    } else {
+        None
     };
-    if wt_path.exists() {
-        bail!(
-            "worktree path '{}' already exists (use `git mq wt adopt` to adopt an existing worktree)",
-            wt_path.display()
-        );
-    }
-    if let Some(parent_dir) = wt_path.parent() {
-        fs::create_dir_all(parent_dir)?;
-    }
+
+    let (slot_name, wt_path) = match (&opts.path, allocated_slot) {
+        (Some(p), _) if p.is_absolute() => (None, p.clone()),
+        (Some(p), _) => (None, main_root.join(p)),
+        (None, Some((sname, spath))) => (Some(sname), spath),
+        (None, None) => (None, main_root.join(&cfg.worktrees.dir).join(&opts.name)),
+    };
 
     let branch = format!("wt/{}", opts.name);
-    let wt_str = wt_path
-        .to_str()
-        .ok_or_else(|| anyhow!("non-utf8 worktree path"))?;
-    run_git(
-        &main_root,
-        &["worktree", "add", "-B", &branch, wt_str, &base_sha],
-    )
-    .with_context(|| format!("failed to create worktree '{}'", opts.name))?;
+    if slot_name.is_some() && wt_path.join(".git").exists() {
+        run_git(&wt_path, &["reset", "--hard"])
+            .with_context(|| format!("failed to reset parked slot '{}'", wt_path.display()))?;
+        run_git(&wt_path, &["clean", "-fdx"])
+            .with_context(|| format!("failed to clean parked slot '{}'", wt_path.display()))?;
+        run_git(&wt_path, &["checkout", "--force", "-B", &branch, &base_sha])
+            .with_context(|| format!("failed to checkout '{}' in slot '{}'", opts.name, wt_path.display()))?;
+    } else {
+        if wt_path.exists() {
+            bail!(
+                "worktree path '{}' already exists (use `git mq wt adopt` to adopt an existing worktree)",
+                wt_path.display()
+            );
+        }
+        if let Some(parent_dir) = wt_path.parent() {
+            fs::create_dir_all(parent_dir)?;
+        }
+        let wt_str = wt_path
+            .to_str()
+            .ok_or_else(|| anyhow!("non-utf8 worktree path"))?;
+        run_git(
+            &main_root,
+            &["worktree", "add", "-B", &branch, wt_str, &base_sha],
+        )
+        .with_context(|| format!("failed to create worktree '{}'", opts.name))?;
+    }
 
     let canonical_path = canonicalize_best_effort(&wt_path);
     let base_ref = base_ref_name(&opts.name);
@@ -610,10 +636,15 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         submitted_sha: None,
         failure_id: None,
         archive_ref: None,
+        slot: slot_name,
     };
 
     {
-        let _lock = StateLock::acquire_blocking(paths)?;
+        let _lock = if _pool_lock.is_none() {
+            Some(StateLock::acquire_blocking(paths)?)
+        } else {
+            None
+        };
         // Re-check uniqueness under lock.
         if let Some(dup) = read_lease_unlocked(paths, &lease.name) {
             if dup.state != LeaseState::Reaped {
@@ -622,6 +653,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         }
         save_lease_unlocked(paths, &lease)?;
     }
+    drop(_pool_lock);
 
     let _ = append_event(
         paths,
@@ -795,6 +827,7 @@ pub fn wt_dag(repo: &GitRepo, paths: &MqPaths) -> Result<DagReport> {
             submitted_item_id: l.submitted_item_id.clone(),
             queue_state,
             failure_id: l.failure_id.clone(),
+            slot: l.slot.clone(),
         });
     }
 
@@ -1016,6 +1049,7 @@ pub fn wt_adopt_single(
         submitted_sha: None,
         failure_id: None,
         archive_ref: None,
+        slot: None,
     };
 
     let _lock = StateLock::acquire_blocking(paths)?;
@@ -1100,9 +1134,12 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             continue;
         }
 
-        // Case 2: Clean AND 0 unlanded commits -> auto-reap!
         let clean = is_worktree_clean_at(&canon).unwrap_or(false);
         let unlanded = has_unlanded_commits_at(&canon, &target_sha);
+        if is_pool_slot_path(&canon, &main_root, &cfg) && clean && !unlanded {
+            skipped.push(wt_display);
+            continue;
+        }
         if clean && !unlanded {
             let wt_str = canon.to_str().unwrap_or(&wt_display);
             let _ = run_git(&main_root, &["worktree", "remove", "--force", wt_str]);
@@ -1155,6 +1192,7 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             submitted_sha: None,
             failure_id: Some(wt_card_id(&name)),
             archive_ref: None,
+            slot: None,
         };
 
         {
@@ -1308,7 +1346,7 @@ pub fn wt_rm(
         archived_sha_out = Some(snap_sha);
     }
 
-    remove_worktree_and_refs(repo, paths, &main_root, &lease);
+    let parked = reap_or_park_worktree_and_refs(repo, paths, &cfg, &main_root, &lease, &target_sha);
 
     let outcome = if archived_ref_out.is_some() {
         "archived"
@@ -1333,7 +1371,9 @@ pub fn wt_rm(
         }
     }
 
-    fire_on_prune(&cfg, &main_root, &lease.path, name, outcome);
+    if !parked {
+        fire_on_prune(&cfg, &main_root, &lease.path, name, outcome);
+    }
 
     let _ = append_event(
         paths,
@@ -1595,7 +1635,8 @@ pub fn sweep_expired_leases(
         };
 
         if is_empty && !has_live_dep {
-            remove_worktree_and_refs(repo, paths, &main_root, lease);
+            let parked =
+                reap_or_park_worktree_and_refs(repo, paths, cfg, &main_root, lease, target_sha);
             {
                 let _lock = StateLock::acquire_blocking(paths)?;
                 if let Some(mut cur) = read_lease_unlocked(paths, &lease.name) {
@@ -1608,7 +1649,9 @@ pub fn sweep_expired_leases(
                     }
                 }
             }
-            fire_on_prune(cfg, &main_root, &lease.path, &lease.name, "expired_empty");
+            if !parked {
+                fire_on_prune(cfg, &main_root, &lease.path, &lease.name, "expired_empty");
+            }
             let _ = append_event(
                 paths,
                 &EventRecord {
@@ -1720,7 +1763,8 @@ pub fn on_item_settled(
         };
 
         if safe_to_reap {
-            remove_worktree_and_refs(repo, paths, &main_root, &lease);
+            let parked =
+                reap_or_park_worktree_and_refs(repo, paths, cfg, &main_root, &lease, target_sha);
             crate::engine::metrics::record(
                 &crate::engine::metrics::repo_metrics_path(&paths.root),
                 &crate::engine::metrics::MetricsEvent::Worktree {
@@ -1740,7 +1784,9 @@ pub fn on_item_settled(
                     save_lease_unlocked(paths, &cur)?;
                 }
             }
-            fire_on_prune(cfg, &main_root, &lease.path, lease_name, "landed");
+            if !parked {
+                fire_on_prune(cfg, &main_root, &lease.path, lease_name, "landed");
+            }
         } else {
             // Safety belt: mark landed=true (monotonic), NEVER delete stray dirty/unsubmitted files!
             let all_leases = load_all_leases_unlocked(paths);
@@ -1837,6 +1883,132 @@ fn lease_has_own_unlanded_commits(
     true
 }
 
+fn effective_slot_prefix(cfg: &MqConfig) -> &str {
+    let p = cfg.worktrees.slot_prefix.trim();
+    if p.is_empty() {
+        "wt-slot-"
+    } else {
+        p
+    }
+}
+
+fn slot_name_for_index(cfg: &MqConfig, idx: usize) -> String {
+    format!("{}{idx}", effective_slot_prefix(cfg))
+}
+
+fn is_pool_slot_path(wt_path: &Path, main_root: &Path, cfg: &MqConfig) -> bool {
+    if cfg.worktrees.pool_size == 0 {
+        return false;
+    }
+    let dir_canon = canonicalize_best_effort(&main_root.join(&cfg.worktrees.dir));
+    let wt_canon = canonicalize_best_effort(wt_path);
+    let Some(parent) = wt_canon.parent() else {
+        return false;
+    };
+    if parent != dir_canon {
+        return false;
+    }
+    let Some(name) = wt_canon.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(suffix) = name.strip_prefix(effective_slot_prefix(cfg)) else {
+        return false;
+    };
+    suffix
+        .parse::<usize>()
+        .is_ok_and(|idx| (1..=cfg.worktrees.pool_size).contains(&idx))
+}
+
+fn allocate_free_slot_unlocked(
+    existing: &[WorktreeLease],
+    main_root: &Path,
+    cfg: &MqConfig,
+    target_sha: &str,
+) -> Option<(String, PathBuf)> {
+    for idx in 1..=cfg.worktrees.pool_size {
+        let slot_name = slot_name_for_index(cfg, idx);
+        let slot_path = main_root.join(&cfg.worktrees.dir).join(&slot_name);
+        let slot_canon = canonicalize_best_effort(&slot_path);
+        let in_use = existing.iter().any(|l| {
+            l.state != LeaseState::Reaped
+                && (l.slot.as_deref() == Some(slot_name.as_str())
+                    || canonicalize_best_effort(Path::new(&l.path)) == slot_canon)
+        });
+        if in_use {
+            continue;
+        }
+        if slot_path.exists() {
+            if !slot_path.join(".git").exists() {
+                continue;
+            }
+            if run_git(&slot_path, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+                continue;
+            }
+            let clean = is_worktree_clean_at(&slot_path).unwrap_or(false);
+            let unlanded =
+                !target_sha.is_empty() && has_unlanded_commits_at(&slot_path, target_sha);
+            if !clean || unlanded {
+                continue;
+            }
+        }
+        return Some((slot_name, slot_path));
+    }
+    None
+}
+
+fn clean_lease_refs(repo: &GitRepo, paths: &MqPaths, main_root: &Path, lease: &WorktreeLease) {
+    repo.delete_local_ref(&base_ref_name(&lease.name));
+    if lease.branch.starts_with("wt/") {
+        let _ = run_git(main_root, &["branch", "-D", &lease.branch]);
+    }
+    let card_id = wt_card_id(&lease.name);
+    let _ = fs::remove_file(paths.failure_path(&card_id));
+    repo.delete_local_ref(&format!("refs/mq/claimed/{card_id}"));
+}
+
+fn park_slot_and_clean_refs(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    main_root: &Path,
+    lease: &WorktreeLease,
+    target_sha: &str,
+) -> bool {
+    let wt_path = Path::new(&lease.path);
+    if target_sha.is_empty() || !wt_path.join(".git").exists() {
+        return false;
+    }
+    let ok = run_git(wt_path, &["reset", "--hard"]).is_ok()
+        && run_git(wt_path, &["clean", "-fdx"]).is_ok()
+        && run_git(
+            wt_path,
+            &["checkout", "--detach", "--force", target_sha],
+        )
+        .is_ok();
+    if !ok {
+        return false;
+    }
+    clean_lease_refs(repo, paths, main_root, lease);
+    true
+}
+
+fn reap_or_park_worktree_and_refs(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    main_root: &Path,
+    lease: &WorktreeLease,
+    target_sha: &str,
+) -> bool {
+    if lease.slot.is_some()
+        && is_pool_slot_path(Path::new(&lease.path), main_root, cfg)
+        && park_slot_and_clean_refs(repo, paths, main_root, lease, target_sha)
+    {
+        return true;
+    }
+    remove_worktree_and_refs(repo, paths, main_root, lease);
+    false
+}
+
 fn remove_worktree_and_refs(
     repo: &GitRepo,
     paths: &MqPaths,
@@ -1853,13 +2025,7 @@ fn remove_worktree_and_refs(
         }
         let _ = run_git(main_root, &["worktree", "prune", "--expire", "now"]);
     }
-    repo.delete_local_ref(&base_ref_name(&lease.name));
-    if lease.branch.starts_with("wt/") {
-        let _ = run_git(main_root, &["branch", "-D", &lease.branch]);
-    }
-    let card_id = wt_card_id(&lease.name);
-    let _ = fs::remove_file(paths.failure_path(&card_id));
-    repo.delete_local_ref(&format!("refs/mq/claimed/{card_id}"));
+    clean_lease_refs(repo, paths, main_root, lease);
 }
 
 fn write_abandoned_card(
@@ -2066,6 +2232,7 @@ mod tests {
             submitted_sha: None,
             failure_id: None,
             archive_ref: None,
+            slot: None,
         };
         let leases = vec![mk("a", &[]), mk("b", &["a"])];
         assert!(would_introduce_cycle(&leases, "c", &["c".into()]));

@@ -830,6 +830,7 @@ mod tests {
                         submitted_item_id: None,
                         queue_state: None,
                         failure_id: None,
+                        slot: None,
                     },
                     DagNode {
                         name: "api".into(),
@@ -849,6 +850,7 @@ mod tests {
                         submitted_item_id: None,
                         queue_state: None,
                         failure_id: None,
+                        slot: None,
                     },
                 ],
                 ..Default::default()

@@ -3066,3 +3066,98 @@ printf '{"id":{"testSummary":{"label":"//app:app_test"}},"testSummary":{"overall
     // Both share //app:app_test => suspects=[c1, c2] => normal binary bisect takes 3 verify calls (not 2!).
     assert_eq!(dr_coupled["verify_calls"], 3, "expected binary bisect fallback (3 calls): {dr_coupled}");
 }
+
+#[test]
+fn t32_wt_slot_pool_reuse_overflow_dirty_archive_and_adopt_scan() {
+    let tmp = TempDir::new().unwrap();
+    let prune_log = tmp.path().join("prune.log");
+    let cfg = format!(
+        r#"
+[queue]
+batch_size = 4
+
+[worktrees]
+dir = ".worktrees"
+pool_size = 2
+
+[hooks]
+on_prune = "echo $MQ_LEASE_ID:$MQ_OUTCOME >> '{}'"
+
+[[gates]]
+name = "ok"
+run = "true"
+"#,
+        prune_log.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    // 1. First lease allocates wt-slot-1.
+    let wt1 = f.mq_json(&["wt", "new", "feat-a"]);
+    let p1 = PathBuf::from(wt1["lease"]["path"].as_str().unwrap());
+    assert_eq!(wt1["lease"]["slot"], "wt-slot-1");
+    assert_eq!(p1.file_name().unwrap().to_str().unwrap(), "wt-slot-1");
+
+    // 2. Removing clean feat-a parks wt-slot-1 (directory persists, detached HEAD, on_prune NOT called).
+    let rm1 = f.mq_json(&["wt", "rm", "feat-a"]);
+    assert_eq!(rm1["outcome"], "discarded");
+    assert!(p1.exists(), "parked slot directory must stay on disk");
+    assert_eq!(git(&p1, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    assert!(!prune_log.exists(), "parking a slot must not fire on_prune");
+
+    // 3. `wt adopt --scan` must keep clean parked slot warm!
+    let scan1 = f.mq_json(&["wt", "adopt", "--scan"]);
+    assert_eq!(scan1["reaped"].as_array().unwrap().len(), 0, "scan1={scan1}");
+    assert!(p1.exists(), "parked slot must survive wt adopt --scan");
+
+    // 4. Next lease reuses wt-slot-1! Also test landing via submit + drain parks it cleanly.
+    let wt2 = f.mq_json(&["wt", "new", "feat-b"]);
+    let p2 = PathBuf::from(wt2["lease"]["path"].as_str().unwrap());
+    assert_eq!(wt2["lease"]["slot"], "wt-slot-1");
+    assert_eq!(p2, p1);
+    fs::write(p2.join("b.txt"), "hello\n").unwrap();
+    git(&p2, &["add", "b.txt"]);
+    git(&p2, &["commit", "-m", "feat-b"]);
+    let sub2 = serde_json::from_str::<Value>(&mq_in(&p2, &["--json", "submit"]).1).unwrap();
+    let dr2 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr2["landed"], serde_json::json!([sub2["id"].as_str().unwrap()]));
+    assert!(p1.exists(), "landed slot must stay parked on disk");
+    assert_eq!(git(&p1, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    assert!(!prune_log.exists(), "landing a slotted lease must not fire on_prune");
+
+    // 5. Concurrent occupancy up to pool_size=2 + overflow to ephemeral dir!
+    let w_a = f.mq_json(&["wt", "new", "conc-1"]);
+    let w_b = f.mq_json(&["wt", "new", "conc-2"]);
+    let w_c = f.mq_json(&["wt", "new", "conc-3"]);
+    assert_eq!(w_a["lease"]["slot"], "wt-slot-1");
+    assert_eq!(w_b["lease"]["slot"], "wt-slot-2");
+    assert!(w_c["lease"]["slot"].is_null(), "overflow must have slot=None: {w_c}");
+    let p_c = PathBuf::from(w_c["lease"]["path"].as_str().unwrap());
+    assert_eq!(p_c.file_name().unwrap().to_str().unwrap(), "conc-3");
+
+    // Removing overflow worktree removes directory and DOES fire on_prune.
+    let rm_c = f.mq_json(&["wt", "rm", "conc-3"]);
+    assert_eq!(rm_c["outcome"], "discarded");
+    assert!(!p_c.exists(), "overflow worktree must be removed");
+    let plog = fs::read_to_string(&prune_log).unwrap();
+    assert!(plog.contains("conc-3:discarded"), "prune log={plog}");
+
+    // 6. Dirty slot protection: dirty conc-1 cannot be removed without --archive/--force;
+    //    `wt rm conc-1 --archive` archives FIRST then parks slot so next wt new reuses wt-slot-1!
+    let p_a = PathBuf::from(w_a["lease"]["path"].as_str().unwrap());
+    fs::write(p_a.join("dirty.txt"), "keep-me\n").unwrap();
+    let (rc_dirty, _, _) = f.mq(&["wt", "rm", "conc-1"]);
+    assert_ne!(rc_dirty, 0, "dirty slot must refuse bare wt rm");
+    let rm_arch = f.mq_json(&["wt", "rm", "conc-1", "--archive"]);
+    assert_eq!(rm_arch["outcome"], "archived");
+    assert_eq!(
+        git(&f.work, &["show", "refs/mq/archived/conc-1:dirty.txt"]),
+        "keep-me"
+    );
+    assert!(p_a.exists(), "archived slot stays parked");
+    assert!(!p_a.join("dirty.txt").exists(), "parked slot must be clean");
+
+    // Next wt new reuses wt-slot-1 while conc-2 still holds wt-slot-2.
+    let w_d = f.mq_json(&["wt", "new", "conc-4"]);
+    assert_eq!(w_d["lease"]["slot"], "wt-slot-1");
+    assert_eq!(PathBuf::from(w_d["lease"]["path"].as_str().unwrap()), p_a);
+}

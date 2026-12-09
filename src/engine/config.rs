@@ -263,12 +263,18 @@ impl Default for WorktreeConfig {
     }
 }
 
+fn default_slot_prefix() -> String {
+    "wt-slot-".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorktreesConfig {
     pub dir: String,
     pub default_ttl_secs: u64,
     pub protect: Vec<String>,
+    pub pool_size: usize,
+    pub slot_prefix: String,
 }
 
 impl Default for WorktreesConfig {
@@ -277,6 +283,8 @@ impl Default for WorktreesConfig {
             dir: ".worktrees".into(),
             default_ttl_secs: 1800,
             protect: Vec::new(),
+            pool_size: 0,
+            slot_prefix: default_slot_prefix(),
         }
     }
 }
