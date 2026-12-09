@@ -1,6 +1,6 @@
 # Firecracker KVM Sandbox Example (`git-mq-firecracker`)
 
-Reference [`[executor] kind = "cmd"`](../../README.md#sandboxed-execution-executor) integration that runs every `git-mq` speculative batch and bisect split inside a fresh copy-on-write Firecracker MicroVM over host-local `AF_VSOCK`.
+Runs `git-mq` gates inside ephemeral Firecracker microVMs over host-local `AF_VSOCK` via [`[executor] kind = "cmd"`](../../README.md#sandboxed-execution-executor).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/firecracker-dark.svg">
