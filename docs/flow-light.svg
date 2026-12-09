@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 456" width="1060" height="456" role="img" aria-label="git-mq local workflow: parallel or stacked agent worktrees (auth, api, ui) submit in ~50 ms into /repo/.git refs/mq/queue/* inside one Local Host; git-mq drain scopes and verifies speculative batches of 4-16+ branches on one warm worktree in 2-90 s (&lt;2 s warm), optionally offloading to a remote REAPI/RBE build cluster and cache; passing commits push atomically to origin/main in ~1 s and clean up worktrees, while failures auto-bisect in O(log n) runs into &lt;= 2 KB error cards claimed in &lt;10 ms for submit --replaces.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 600" width="1060" height="600" role="img" aria-label="git-mq local workflow comparing usual Git + Cloud PR with git-mq: 1. git mq wt new feat &amp;&amp; cd .worktrees/feat (or git checkout -b), 2. unchanged git commit, 3. git mq submit --wait (verify, push &amp; clean) into /repo/.git inside one Local Host running git-mq drain and 1 Warm Worktree with optional remote build cluster and cache, and 4. git mq sync to rebase main or stacked parents.">
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
@@ -25,12 +25,49 @@
     </marker>
   </defs>
 
-  <rect width="1060" height="456" rx="14" fill="#ffffff"/>
+  <rect width="1060" height="600" rx="14" fill="#ffffff"/>
 
+  <!-- ==================== TOP TERMINAL DIFF: USUAL GIT vs WITH GIT-MQ ==================== -->
+  <!-- Left Terminal (x=20..498, y=16..152) -->
+  <rect x="20" y="16" width="478" height="136" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="36" y="35" class="sans eyebrow-sm" style="fill:#6e7781;">Usual Git + Cloud PR</text>
+  <rect x="32" y="44" width="454" height="96" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="46" y="64" class="mono code" style="font-size:11px;fill:#59636e;">$ git checkout -b feat</text>
+  <text x="46" y="84" class="mono code" style="font-size:11px;fill:#59636e;">$ git commit -m &quot;add auth&quot;</text>
+  <text x="46" y="106" class="mono code" style="font-size:11px;fill:#59636e;">$ git push -u origin feat</text>
+  <text x="236" y="106" class="mono" style="font-size:9.5px;fill:#6e7781;"># open PR, wait CI, merge</text>
+  <text x="46" y="128" class="mono code" style="font-size:11px;fill:#59636e;">$ git pull --rebase origin main</text>
+
+  <!-- Center Arrow -->
+  <line x1="506" y1="88" x2="550" y2="88" stroke="#0969da" stroke-width="2" marker-end="url(#arr-blue-light)"/>
+
+  <!-- Right Terminal (x=562..1040, y=16..152) -->
+  <rect x="562" y="16" width="478" height="136" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="578" y="35" class="sans eyebrow-sm" style="fill:#0969da;">With git-mq</text>
+  <rect x="574" y="44" width="454" height="96" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+
+  <rect x="580" y="49" width="442" height="20" rx="5" fill="#eaeef2"/>
+  <text x="588" y="63" class="mono code" style="font-size:11px;">$ git mq wt new feat &amp;&amp; cd .worktrees/feat</text>
+  <text x="878" y="63" class="mono" style="font-size:9.5px;fill:#6e7781;"># or checkout -b</text>
+
+  <text x="588" y="84" class="mono code" style="font-size:11px;">$ git commit -m &quot;add auth&quot;</text>
+  <text x="878" y="84" class="mono" style="font-size:9.5px;fill:#6e7781;"># unchanged</text>
+
+  <rect x="580" y="92" width="442" height="21" rx="5" fill="#ddf4ff"/>
+  <text x="588" y="106" class="mono code" style="font-size:11px;fill:#0969da;">$ git mq submit --wait</text>
+  <text x="878" y="106" class="mono" style="font-size:9.5px;fill:#0969da;"># verify, push &amp; clean</text>
+
+  <rect x="580" y="115" width="442" height="21" rx="5" fill="#dafbe1"/>
+  <text x="588" y="129" class="mono code" style="font-size:11px;fill:#1a7f37;">$ git mq sync</text>
+  <text x="878" y="129" class="mono" style="font-size:9.5px;fill:#1a7f37;"># rebase main / parent</text>
+
+  <!-- ==================== MAIN SINGLE-HOST ARCHITECTURE ==================== -->
   <!-- Zone headers -->
-  <text x="108" y="24" text-anchor="middle" class="sans eyebrow">1. Agent Worktrees</text>
-  <text x="524" y="24" text-anchor="middle" class="sans eyebrow">2. Local Host (git-mq · Warm Runner)</text>
-  <text x="949" y="24" text-anchor="middle" class="sans eyebrow">3. Remote Services</text>
+  <text x="108" y="176" text-anchor="middle" class="sans eyebrow">1. Agent Worktrees</text>
+  <text x="524" y="176" text-anchor="middle" class="sans eyebrow">2. Local Host (git-mq · Warm Runner)</text>
+  <text x="949" y="176" text-anchor="middle" class="sans eyebrow">3. Remote Services</text>
+
+  <g transform="translate(0,152)">
 
   <!-- ==================== LEFT ZONE: AGENT WORKTREES (x=20..196, y=112..414) ==================== -->
   <rect x="20" y="112" width="176" height="302" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
@@ -216,4 +253,5 @@
   <line x1="768" y1="348" x2="854" y2="348" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#arr-green-light)"/>
   <text x="821" y="338" text-anchor="middle" class="mono small" style="font-weight:700;fill:#1a7f37;">✓ pass</text>
   <text x="821" y="363" text-anchor="middle" class="mono small" style="fill:#1a7f37;">git push</text>
+  </g>
 </svg>

@@ -10,7 +10,7 @@ Local merge queue and stacked worktrees stored in Git refs.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
-  <img alt="git-mq local workflow: parallel or stacked agent worktrees submit to /repo/.git inside a local host running git-mq drain and one warm worktree with optional remote build cluster and cache; passing batches push verified origin/main and clean worktrees, failures auto-bisect into <= 2 KB error cards for submit --replaces" src="docs/flow-light.svg" width="1060">
+  <img alt="git-mq workflow: side-by-side command comparison from standard Git (checkout -b, commit, push PR, pull --rebase) to git-mq (wt new + cd, unchanged commit, submit --wait, sync) above a single-host pipeline with agent worktrees, git-mq drain, warm worktree, optional remote build cluster and cache, origin/main atomic push, and <= 2 KB failure cards" src="docs/flow-light.svg" width="1060">
 </picture>
 
 Queue overhead is **~37–106 ms per commit** across `4–64` branch batches ([benchmark](examples/bench.rs)), so gate speed sets throughput:
