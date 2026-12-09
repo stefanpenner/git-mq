@@ -3,12 +3,13 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
 use crate::cli::commands::build_status_json;
-use crate::core::state::Priority;
+use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_config, load_trusted_target_config};
 use crate::engine::daemon::{
     cancel_item, claim_failure, load_failures, load_state, maybe_spawn_auto_drain, retry_item,
     submit_item, sync_worktree, SubmitOptions,
 };
+use crate::engine::fixer::WatchGuard;
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
 use crate::engine::wt::{self, wt_dag, wt_new, wt_renew, wt_rm, WtNewOptions};
@@ -110,7 +111,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "mq_submit",
-            "description": "Pin a commit (default HEAD) and enqueue it in git-mq. Follow up by watching the returned id with `git mq watch <id>` (directly or via a watcher subagent/agent) and addressing any quarantine (`--replaces <id>` or `cancel`).",
+            "description": "Pin a commit (default HEAD) and enqueue it in git-mq. Prefer `wait: true` (directly or via a watcher subagent/agent) to block passively until landed or receive the <=2 KB failure card; for stacked submits, pass `wait: false` and follow up with `git mq watch <id>`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -124,7 +125,10 @@ fn tool_definitions() -> Value {
                     "local_only": { "type": "boolean" },
                     "allow_dirty": { "type": "boolean" },
                     "no_preflight": { "type": "boolean" },
-                    "drain": { "type": "boolean" }
+                    "drain": { "type": "boolean" },
+                    "wait": { "type": "boolean" },
+                    "timeout_secs": { "type": "integer" },
+                    "poll_ms": { "type": "integer" }
                 }
             }
         },
@@ -266,6 +270,9 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                 .unwrap_or_default();
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
             let force_drain = args.get("drain").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
+            let poll_ms = args.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(250);
             let item = submit_item(
                 repo,
                 paths,
@@ -291,8 +298,10 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .get("no_preflight")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    register_watcher_pid: wait.then(std::process::id),
                 },
             )?;
+            let watch_guard = wait.then(|| WatchGuard::adopt(&paths.root, &item.id));
             let auto_drain_cfg = load_trusted_target_config(repo, local_only)
                 .map(|(cfg, _, _, _)| cfg.queue.auto_drain)
                 .unwrap_or(false);
@@ -301,12 +310,43 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
             } else {
                 false
             };
+            if let Some(_guard) = watch_guard {
+                let start = std::time::Instant::now();
+                loop {
+                    let state = load_state(paths, repo, "", "", 4);
+                    if let Some(cur) = state.items.iter().find(|i| i.id == item.id) {
+                        match &cur.state {
+                            ItemState::Landed => return Ok(serde_json::to_value(cur)?),
+                            ItemState::Quarantined(_) => {
+                                let fail_path = paths.failure_path(&item.id);
+                                if let Ok(raw) = std::fs::read_to_string(&fail_path) {
+                                    if let Ok(card) = serde_json::from_str::<Value>(&raw) {
+                                        return Ok(card);
+                                    }
+                                }
+                                return Ok(serde_json::to_value(cur)?);
+                            }
+                            ItemState::Queued | ItemState::Testing => {}
+                        }
+                    }
+                    if let Some(limit) = timeout_secs {
+                        if start.elapsed() >= std::time::Duration::from_secs(limit) {
+                            return Ok(json!({
+                                "status": "timeout",
+                                "id": item.id,
+                                "next_action": format!("Still in queue; continue watching with `git mq watch {}`.", item.id)
+                            }));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(poll_ms.max(25)));
+                }
+            }
             let mut val = serde_json::to_value(&item)?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "next_action".into(),
                     json!(format!(
-                        "Watch `{id}` with `git mq watch {id}` (directly or via a watcher subagent/agent); on exit 1 (quarantined), fix the failure card and run `git mq submit --replaces {id}` (or `git mq cancel {id}`).",
+                        "Watch `{id}` with `git mq watch {id}` (directly or via a watcher subagent/agent); on exit 1 (quarantined), fix the failure card and run `git mq submit --replaces {id} --wait` (or `git mq cancel {id}`).",
                         id = item.id
                     )),
                 );

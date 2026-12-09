@@ -37,6 +37,7 @@ pub struct SubmitOptions {
     pub local_only: bool,
     pub allow_dirty: bool,
     pub no_preflight: bool,
+    pub register_watcher_pid: Option<u32>,
 }
 
 /// Structured error returned when `git mq submit` rejects a conflicting branch during preflight.
@@ -630,23 +631,35 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         } else {
             state.items.push(item.clone());
         }
+        if let Some(pid) = opts.register_watcher_pid {
+            crate::engine::fixer::write_watcher_pid(&paths.root, &id, pid);
+        }
         Ok(())
     })?;
-    if let Some(ref meta) = leased_meta {
-        wt::mark_lease_submitted(repo, paths, &meta.lease_name, &id, &sha)?;
+    let post_submit = (|| -> Result<()> {
+        if let Some(ref meta) = leased_meta {
+            wt::mark_lease_submitted(repo, paths, &meta.lease_name, &id, &sha)?;
+        }
+        append_event(
+            paths,
+            &EventRecord {
+                ts,
+                kind: "submitted".into(),
+                item_id: Some(id.clone()),
+                batch_number: None,
+                sha: Some(sha),
+                duration_secs: None,
+                detail: Some(format!("priority={}", opts.priority)),
+            },
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = post_submit {
+        if opts.register_watcher_pid.is_some() {
+            let _ = fs::remove_file(crate::engine::fixer::watcher_pid_path(&paths.root, &id));
+        }
+        return Err(err);
     }
-    append_event(
-        paths,
-        &EventRecord {
-            ts,
-            kind: "submitted".into(),
-            item_id: Some(id),
-            batch_number: None,
-            sha: Some(sha),
-            duration_secs: None,
-            detail: Some(format!("priority={}", opts.priority)),
-        },
-    )?;
 
     Ok(item)
 }

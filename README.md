@@ -29,16 +29,16 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
 ```sh
 cargo install --git https://github.com/stefanpenner/git-mq   # --no-default-features skips the TUI
 cd /path/to/your/repo
-git mq init                                                  # writes .mq.toml
+git mq init                                                  # writes .mq.toml (auto_drain = true)
 git mq hook install                                          # blocks direct pushes to main
 ```
 
 From any worktree or branch:
 
 ```sh
-git mq submit                 # ~50 ms conflict check, enqueues HEAD
-git mq watch <id>             # wait passively for land (exit 0) or failure card (exit 1)
-git mq drain --once --push    # tests the batch, bisects failures, pushes green main
+git mq submit --wait          # enqueue + wait passively (exit 0 = landed, exit 1 = <=2 KB failure card)
+git mq submit                 # non-blocking enqueue (~50 ms); follow with `git mq watch <id>` for stacks
+git mq drain --once --push    # manual drain: tests the batch, bisects failures, pushes green main
 git mq ui                     # live dashboard
 ```
 
@@ -51,10 +51,10 @@ Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS
 ```text
 1. When planning work, inspect in-flight queue and worktrees (`git mq status`, `git mq wt dag`, `git mq failures`, and touched files in active/queued/quarantined worktrees) to see how your plan or in-flight work should adapt (avoid collisions, sequence/stack with `--from` / `--after`, claim overlapping work, or land conflict-free prerequisites first).
 2. Create or work in a clean worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`) and commit changes.
-3. Run `git mq submit --name <slug> --drain` (or `git mq submit` when `auto_drain = true`) to enqueue and start a background drain.
-4. Watch the returned item with `git mq watch <id>` (directly or via a watcher subagent/agent) until it lands (exit `0`) or quarantines (exit `1`). While watched, `git mq fix` defers to the watcher; if quarantined, inspect the printed `<= 2 KB` failure card, fix it in the worktree, and run `git mq submit --replaces <id>` (or `git mq discard <id>`), then watch again until landed.
+3. Run `git mq submit --wait` (directly or via a watcher subagent/agent; add `--drain` if `auto_drain = false`). For stacked submits, use `git mq submit` then `git mq watch <id>`.
+4. On exit `0`, your commit landed. On exit `1` (quarantined), inspect the returned `<= 2 KB` failure card, fix it while the worktree is warm, and run `git mq submit --replaces <id> --wait` (or `git mq discard <id>`). While waited/watched, `git mq fix` defers to you.
 5. Run `git mq sync` to stay rebased on `main`.
-6. Run `git mq claim --next --owner <agent>` to grab an unwatched/orphaned error card, then `git mq submit --replaces <id>` or `git mq discard <id>`.
+6. Run `git mq claim --next --owner <agent>` to grab an unwatched/orphaned error card, then `git mq submit --replaces <id> --wait` or `git mq discard <id>`.
 ```
 
 For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
@@ -76,7 +76,7 @@ For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
 }
 ```
 
-3. While the submitter (or its watcher subagent) runs `git mq watch <id>`, `git mq fix` skips duplicate dispatch and `git mq watch` exits `1` with the `<= 2 KB` failure card so the warm submitter can fix & resubmit (`git mq submit --replaces <id>`); otherwise `[hooks] on_fail` (`git mq fix`) or another agent via `git mq claim --next --owner <agent>` (with TTL takeover if a fixer crashes) picks it up and submits a replacement (`--replaces <id>`) or drops it (`git mq discard <id>`).
+3. When submitting with `git mq submit --wait` (or `git mq watch <id>`), `git-mq` holds zero-race watcher ownership so `git mq fix` skips duplicate dispatch and exits `1` with the `<= 2 KB` failure card directly to the warm submitter (`git mq submit --replaces <id> --wait`). For unwatched or orphaned items, `[hooks] on_fail` (`git mq fix`) or another agent via `git mq claim --next --owner <agent>` (with TTL takeover if a fixer crashes) picks it up and submits a replacement (`--replaces <id> --wait`) or drops it (`git mq discard <id>`).
 
 ## Stacked worktrees (optional)
 
@@ -101,7 +101,7 @@ git mq worktree rm auth --archive           # snapshot dirty work to a Git ref, 
 target_branch = "auto"
 batch_size = 4
 adaptive_batch = true
-auto_drain = false      # true: start a background drain automatically on submit
+auto_drain = true       # git mq init default; set false when running a separate `git mq drain` daemon
 direct_push = "block"   # enforced by `git mq hook install` ("block", "block_during_drain", "allow")
 
 [[gates]]

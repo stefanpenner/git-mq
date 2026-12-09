@@ -389,8 +389,46 @@ fn prune_and_count_active(fixers_dir: &Path) -> usize {
     alive
 }
 
+pub fn watcher_pid_path(mq_root: &Path, item_id: &str) -> PathBuf {
+    mq_root.join("watchers").join(format!("{item_id}.pid"))
+}
+
+pub fn write_watcher_pid(mq_root: &Path, item_id: &str, pid: u32) {
+    let pid_path = watcher_pid_path(mq_root, item_id);
+    if let Some(dir) = pid_path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(&pid_path, pid.to_string());
+}
+
+/// RAII guard that keeps `.git/mq/watchers/<id>.pid` alive while waiting on an item.
+pub struct WatchGuard {
+    pid_path: PathBuf,
+}
+
+impl WatchGuard {
+    pub fn acquire(mq_root: &Path, id: &str) -> Self {
+        write_watcher_pid(mq_root, id, std::process::id());
+        Self {
+            pid_path: watcher_pid_path(mq_root, id),
+        }
+    }
+
+    pub fn adopt(mq_root: &Path, id: &str) -> Self {
+        Self {
+            pid_path: watcher_pid_path(mq_root, id),
+        }
+    }
+}
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.pid_path);
+    }
+}
+
 pub fn active_watcher_pid(mq_root: &Path, item_id: &str) -> Option<u32> {
-    let pid_path = mq_root.join("watchers").join(format!("{item_id}.pid"));
+    let pid_path = watcher_pid_path(mq_root, item_id);
     let pid = fs::read_to_string(&pid_path)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());

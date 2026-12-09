@@ -169,9 +169,9 @@ def render_svg(t):
 
   <rect x="444" y="320" width="268" height="104" rx="12" fill="{t["warn_bg"]}" stroke="{t["warn_border"]}" stroke-width="1.5"/>
   <text x="578" y="348" text-anchor="middle" class="sans" style="font-size:15px;font-weight:650;fill:{t["warn_text"]};">Error Card</text>
-  <text x="578" y="369" text-anchor="middle" class="mono" style="font-size:12.5px;font-weight:600;fill:{t["warn_text"]};">git mq claim --next</text>
+  <text x="578" y="369" text-anchor="middle" class="mono" style="font-size:12.5px;font-weight:600;fill:{t["warn_text"]};">submit --wait · claim --next</text>
   <text x="578" y="389" text-anchor="middle" class="sans" style="font-size:11.5px;fill:{t["warn_text"]};">gate · repro · tail · agent session</text>
-  <text x="578" y="409" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:{t["warn_text"]};opacity:0.72;">&lt;10 ms local claim</text>
+  <text x="578" y="409" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:{t["warn_text"]};opacity:0.72;">exit 1 card · &lt;10 ms claim</text>
 
   <!-- Loop back from Error Card -> Queue -->
   <path d="M 444 372 L 404 372 Q 394 372 394 362 L 394 214" fill="none" stroke="{t["warn_border"]}" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrow-warn)"/>

@@ -2387,3 +2387,112 @@ run = "exit 0"
         "submit next_action must guide `--replaces <id>`: {next}"
     );
 }
+
+#[test]
+fn t34_submit_wait_lands_quarantines_defers_fixer_and_times_out() {
+    let tmp = TempDir::new().unwrap();
+    let fixer_marker = tmp.path().join("fixer-ran");
+    let cfg = format!(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "check"
+run = "test ! -f BAD_FILE"
+
+[fixer]
+command = "touch '{m}' && exit 0"
+max_concurrent = 2
+max_attempts = 2
+
+[hooks]
+on_fail = 'git mq fix --item "$MQ_ITEM_ID"'
+"#,
+        m = fixer_marker.display()
+    );
+    let f = TestRepo::new(&cfg);
+
+    let bin_dir = bin().parent().unwrap().to_path_buf();
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(&orig_path));
+    let test_path = std::env::join_paths(paths).unwrap();
+
+    // 1. `submit --wait --drain` on a passing commit: exits 0 with single landed JSON object.
+    f.commit_branch("feat-pass", &[("good.txt", "ok\n")]);
+    let out_pass = Command::new(bin())
+        .current_dir(&f.work)
+        .env("PATH", &test_path)
+        .args(["submit", "--branch", "feat-pass", "--name", "pass", "--wait", "--drain", "--poll-ms", "25"])
+        .output()
+        .expect("spawn submit --wait pass");
+    assert_eq!(
+        out_pass.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_pass.stdout),
+        String::from_utf8_lossy(&out_pass.stderr)
+    );
+    let pass_json: Value =
+        serde_json::from_slice(&out_pass.stdout).expect("single valid JSON object on stdout");
+    assert_eq!(pass_json["state"]["state"], "landed");
+    assert!(pass_json["landed_sha"].as_str().is_some());
+    let pass_id = pass_json["id"].as_str().unwrap();
+    assert!(!f.work.join(".git/mq/watchers").join(format!("{pass_id}.pid")).exists());
+
+    // 2. `submit --wait --drain` on a failing commit: exits 1 with <=2 KB failure card JSON
+    //    AND WatchGuard is registered before drain spawns, so on_fail `git mq fix` skips!
+    f.commit_branch("feat-fail", &[("BAD_FILE", "boom\n")]);
+    let out_fail = Command::new(bin())
+        .current_dir(&f.work)
+        .env("PATH", &test_path)
+        .args(["submit", "--branch", "feat-fail", "--name", "fail", "--wait", "--drain", "--poll-ms", "25"])
+        .output()
+        .expect("spawn submit --wait fail");
+    assert_eq!(
+        out_fail.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_fail.stdout),
+        String::from_utf8_lossy(&out_fail.stderr)
+    );
+    assert!(out_fail.stdout.len() <= 2048, "failure card exceeded 2048 bytes");
+    let fail_json: Value =
+        serde_json::from_slice(&out_fail.stdout).expect("single failure card JSON on stdout");
+    assert_eq!(fail_json["reason"], "gate_failed");
+    assert_eq!(fail_json["gate"], "check");
+    let fail_id = fail_json["item_id"].as_str().unwrap();
+    assert!(
+        !fixer_marker.exists(),
+        "on_fail fixer must defer to active `submit --wait` watcher"
+    );
+    assert!(!f.work.join(".git/mq/watchers").join(format!("{fail_id}.pid")).exists());
+
+    // 3. `submit --wait --timeout-secs 1` without drain: exits 2 with timeout JSON & id.
+    f.commit_branch("feat-timeout", &[("timeout.txt", "wait\n")]);
+    let out_to = Command::new(bin())
+        .current_dir(&f.work)
+        .env("PATH", &test_path)
+        .args(["submit", "--branch", "feat-timeout", "--name", "to", "--wait", "--timeout-secs", "1", "--poll-ms", "25"])
+        .output()
+        .expect("spawn submit --wait timeout");
+    assert_eq!(
+        out_to.status.code(),
+        Some(2),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_to.stdout),
+        String::from_utf8_lossy(&out_to.stderr)
+    );
+    let to_json: Value =
+        serde_json::from_slice(&out_to.stdout).expect("single timeout JSON on stdout");
+    assert_eq!(to_json["status"], "timeout");
+    let to_id = to_json["id"].as_str().unwrap();
+    assert!(to_json["next_action"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("git mq watch {to_id}")));
+    assert!(!f.work.join(".git/mq/watchers").join(format!("{to_id}.pid")).exists());
+}

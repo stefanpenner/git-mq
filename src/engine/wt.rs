@@ -637,7 +637,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
     );
 
     let next_action = format!(
-        "Work in {}, commit changes, run `git mq submit`, and watch with `git mq watch <id>` (directly or via a watcher subagent/agent) to address any quarantine.",
+        "Work in {}, commit changes, and run `git mq submit --wait` (directly or via a watcher subagent/agent) to land or receive a <=2 KB failure card on quarantine.",
         lease.path
     );
     crate::engine::metrics::record(

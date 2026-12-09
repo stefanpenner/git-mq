@@ -153,6 +153,15 @@ pub struct SubmitArgs {
     /// Spawn a detached background drain if no drainer currently holds DrainLock.
     #[arg(long)]
     pub drain: bool,
+    /// Block passively after enqueuing until the item lands (exit 0) or is quarantined (exit 1).
+    #[arg(long, alias = "watch")]
+    pub wait: bool,
+    /// Optional timeout in seconds when `--wait` is set.
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+    /// Poll interval in milliseconds when `--wait` is set.
+    #[arg(long, default_value_t = 250)]
+    pub poll_ms: u64,
 }
 
 #[derive(Debug, Args)]

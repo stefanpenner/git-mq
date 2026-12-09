@@ -351,6 +351,7 @@ strategy = "cherry-pick"
 bisect = "binary"
 push_policy = "auto"
 direct_push = "block"           # "block" (default), "block_during_drain", or "allow"
+auto_drain = true               # true: start a background drain automatically on submit
 poll_secs = 10
 
 [[gates]]

@@ -13,7 +13,7 @@ use crate::engine::daemon::{
     sync_worktree, PreflightConflictError, SubmitOptions,
 };
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
-use crate::engine::fixer::{run_fix, FixOptions};
+use crate::engine::fixer::{run_fix, FixOptions, WatchGuard};
 use crate::engine::git::GitRepo;
 use crate::engine::hook::{
     install_pre_push_hook, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
@@ -125,7 +125,7 @@ fn cmd_init(repo: &GitRepo, verify_cmd: Option<&str>, force: bool, json: bool) -
     fs::write(&dest, render_default_config(verify_cmd))?;
     let payload = serde_json::json!({
         "created": dest.display().to_string(),
-        "next_action": "Commit .mq.toml on your target branch, then run `git mq submit`."
+        "next_action": "Commit .mq.toml on your target branch, then run `git mq submit --wait`."
     });
     emit(&payload, json, || format!("wrote {}", dest.display()))?;
     Ok(0)
@@ -156,6 +156,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             local_only,
             allow_dirty: args.allow_dirty,
             no_preflight: args.no_preflight,
+            register_watcher_pid: if args.wait { Some(std::process::id()) } else { None },
         },
     ) {
         Ok(it) => it,
@@ -184,6 +185,8 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         }
     };
 
+    let watch_guard = args.wait.then(|| WatchGuard::adopt(&paths.root, &item.id));
+
     let auto_drain_cfg = load_trusted_target_config(repo, local_only)
         .map(|(cfg, _, _, _)| cfg.queue.auto_drain)
         .unwrap_or(false);
@@ -193,6 +196,35 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         false
     };
 
+    metrics::record(
+        &metrics::repo_metrics_path(&paths.root),
+        &MetricsEvent::Submit {
+            ts: metrics::now_unix(),
+            repo: repo.repo_name(),
+            stacked: !item.after.is_empty(),
+        },
+    );
+
+    if let Some(guard) = watch_guard {
+        if !json {
+            eprintln!(
+                "submitted {} ({}) -> {} (waiting...)",
+                item.id,
+                &item.sha[..8.min(item.sha.len())],
+                item.ref_name
+            );
+        }
+        return wait_for_item(
+            repo,
+            paths,
+            &item.id,
+            args.poll_ms,
+            args.timeout_secs,
+            json,
+            guard,
+        );
+    }
+
     let mut payload = serde_json::json!({
         "id": item.id,
         "slug": item.slug,
@@ -201,7 +233,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         "priority": item.priority,
         "after": item.after,
         "state": item.state,
-        "next_action": format!("Watch `{id}` with `git mq watch {id}` (directly or via a watcher subagent/agent); on exit 1 (quarantined), fix the failure card and run `git mq submit --replaces {id}` (or `git mq cancel {id}`).", id = item.id),
+        "next_action": format!("Watch `{id}` with `git mq watch {id}` (directly or via a watcher subagent/agent); on exit 1 (quarantined), fix the failure card and run `git mq submit --replaces {id} --wait` (or `git mq cancel {id}`).", id = item.id),
     });
     if auto_drain_spawned {
         payload["auto_drain_spawned"] = serde_json::json!(true);
@@ -212,14 +244,6 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
     if let Some(ref lid) = item.lease_id {
         payload["lease_id"] = serde_json::json!(lid);
     }
-    metrics::record(
-        &metrics::repo_metrics_path(&paths.root),
-        &MetricsEvent::Submit {
-            ts: metrics::now_unix(),
-            repo: repo.repo_name(),
-            stacked: !item.after.is_empty(),
-        },
-    );
     emit(&payload, json, || {
         format!("submitted {} ({}) -> {}\nnext: git mq watch {}", item.id, &item.sha[..8.min(item.sha.len())], item.ref_name, item.id)
     })?;
@@ -656,26 +680,6 @@ fn cmd_failures(
     Ok(0)
 }
 
-struct WatchGuard {
-    pid_path: std::path::PathBuf,
-}
-
-impl WatchGuard {
-    fn acquire(mq_root: &std::path::Path, id: &str) -> Self {
-        let dir = mq_root.join("watchers");
-        let _ = fs::create_dir_all(&dir);
-        let pid_path = dir.join(format!("{id}.pid"));
-        let _ = fs::write(&pid_path, std::process::id().to_string());
-        Self { pid_path }
-    }
-}
-
-impl Drop for WatchGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.pid_path);
-    }
-}
-
 fn cmd_watch(
     repo: &GitRepo,
     paths: &MqPaths,
@@ -684,7 +688,19 @@ fn cmd_watch(
     timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<i32> {
-    let _watch_guard = WatchGuard::acquire(&paths.root, id);
+    let guard = WatchGuard::acquire(&paths.root, id);
+    wait_for_item(repo, paths, id, poll_ms, timeout_secs, json, guard)
+}
+
+fn wait_for_item(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    id: &str,
+    poll_ms: u64,
+    timeout_secs: Option<u64>,
+    json: bool,
+    _watch_guard: WatchGuard,
+) -> Result<i32> {
     let start = Instant::now();
     loop {
         let state = load_state(paths, repo, "", "", 4);
@@ -720,7 +736,17 @@ fn cmd_watch(
         }
         if let Some(limit) = timeout_secs {
             if start.elapsed() >= Duration::from_secs(limit) {
-                bail!("watch timed out waiting for '{id}'");
+                let payload = serde_json::json!({
+                    "status": "timeout",
+                    "id": id,
+                    "next_action": format!("Still in queue; continue watching with `git mq watch {id}`."),
+                });
+                if json {
+                    println!("{}", serde_json::to_string(&payload)?);
+                } else {
+                    eprintln!("watch timed out waiting for '{id}' (continue with: git mq watch {id})");
+                }
+                return Ok(2);
             }
         }
         std::thread::sleep(Duration::from_millis(poll_ms.max(25)));
