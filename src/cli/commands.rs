@@ -42,8 +42,9 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             item,
             background,
             dry_run,
+            force,
             local_only,
-        } => cmd_fix(&repo, &paths, item, background, dry_run, local_only, json),
+        } => cmd_fix(&repo, &paths, item, background, dry_run, force, local_only, json),
         Command::Failures { latest, id, all } => {
             cmd_failures(&repo, &paths, latest, id.as_deref(), all, json)
         }
@@ -549,12 +550,14 @@ fn cmd_claim(
     Ok(code)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_fix(
     repo: &GitRepo,
     paths: &MqPaths,
     item_id: Option<String>,
     background: bool,
     dry_run: bool,
+    force: bool,
     local_only: bool,
     json: bool,
 ) -> Result<i32> {
@@ -565,6 +568,7 @@ fn cmd_fix(
             item_id,
             background,
             dry_run,
+            force,
             local_only,
         },
     )?;
@@ -652,6 +656,26 @@ fn cmd_failures(
     Ok(0)
 }
 
+struct WatchGuard {
+    pid_path: std::path::PathBuf,
+}
+
+impl WatchGuard {
+    fn acquire(mq_root: &std::path::Path, id: &str) -> Self {
+        let dir = mq_root.join("watchers");
+        let _ = fs::create_dir_all(&dir);
+        let pid_path = dir.join(format!("{id}.pid"));
+        let _ = fs::write(&pid_path, std::process::id().to_string());
+        Self { pid_path }
+    }
+}
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.pid_path);
+    }
+}
+
 fn cmd_watch(
     repo: &GitRepo,
     paths: &MqPaths,
@@ -660,6 +684,7 @@ fn cmd_watch(
     timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<i32> {
+    let _watch_guard = WatchGuard::acquire(&paths.root, id);
     let start = Instant::now();
     loop {
         let state = load_state(paths, repo, "", "", 4);

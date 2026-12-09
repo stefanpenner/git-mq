@@ -78,6 +78,8 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
+        force: bool,
+        #[arg(long)]
         local_only: bool,
     },
     /// Re-enqueue a quarantined item.

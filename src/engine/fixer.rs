@@ -21,6 +21,7 @@ pub struct FixOptions {
     pub item_id: Option<String>,
     pub background: bool,
     pub dry_run: bool,
+    pub force: bool,
     pub local_only: bool,
 }
 
@@ -68,6 +69,24 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
                 cfg.fixer.max_concurrent
             ),
         });
+    }
+
+    if !opts.force {
+        if let Some(ref id) = opts.item_id {
+            if let Some(pid) = active_watcher_pid(&paths.root, id) {
+                return Ok(FixReport {
+                    status: "watched".into(),
+                    item_id: Some(id.clone()),
+                    attempt: 0,
+                    worktree: None,
+                    pid: Some(pid),
+                    prompt: None,
+                    next_action: format!(
+                        "Active watcher (pid {pid}) is already handling '{id}'; skipping fixer dispatch."
+                    ),
+                });
+            }
+        }
     }
 
     if opts.dry_run {
@@ -370,6 +389,18 @@ fn prune_and_count_active(fixers_dir: &Path) -> usize {
     alive
 }
 
+pub fn active_watcher_pid(mq_root: &Path, item_id: &str) -> Option<u32> {
+    let pid_path = mq_root.join("watchers").join(format!("{item_id}.pid"));
+    let pid = fs::read_to_string(&pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    if let Some(p) = pid.filter(|&p| is_pid_alive(p)) {
+        return Some(p);
+    }
+    let _ = fs::remove_file(&pid_path);
+    None
+}
+
 #[cfg(unix)]
 fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -415,5 +446,18 @@ mod tests {
         fs::write(dir.path().join("alive.pid"), std::process::id().to_string()).unwrap();
         assert_eq!(prune_and_count_active(dir.path()), 1);
         assert!(!dir.path().join("dead.pid").exists());
+    }
+
+    #[test]
+    fn active_watcher_pid_detects_live_and_prunes_dead() {
+        let dir = TempDir::new().unwrap();
+        let watchers = dir.path().join("watchers");
+        fs::create_dir_all(&watchers).unwrap();
+        fs::write(watchers.join("dead-1.pid"), "999999").unwrap();
+        fs::write(watchers.join("live-1.pid"), std::process::id().to_string()).unwrap();
+
+        assert_eq!(active_watcher_pid(dir.path(), "dead-1"), None);
+        assert!(!watchers.join("dead-1.pid").exists());
+        assert_eq!(active_watcher_pid(dir.path(), "live-1"), Some(std::process::id()));
     }
 }
