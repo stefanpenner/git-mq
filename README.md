@@ -162,7 +162,7 @@ scope = "impact"                           # writes target list to MQ_VERIFY_TAR
 summary_format = "bazel_bep"               # reads failed_targets/passed_targets from Bazel BEP JSON
 ```
 
-The built-in `bazel` driver reads Bazel tags (`mq-barrier`, `mq-always-verify`, `mq-ignore-affected`), expands explicit `universe` suites via `tests(...)`, and falls back to `MQ_VERIFY_MODE=full` whenever a commit edits `BUILD`/`BUILD.bazel`/`*.bzl`/`MODULE.bazel`/`.bazelrc`, touches a `MODULE.bazel`-referenced input, hits an `mq-barrier` target, or fails/times out. Custom build systems can configure `cmd` instead (reads `{schema_version, base_sha, changes}` on stdin and writes `{schema_version, results}` on stdout).
+The built-in `bazel` driver reads Bazel tags (`mq-barrier`, `mq-always-verify`, `mq-ignore-affected`), expands explicit `universe` suites via `tests(...)`, and falls back to `MQ_VERIFY_MODE=full` whenever a commit edits `BUILD`/`BUILD.bazel`/`*.bzl`/`MODULE.bazel`/`.bazelrc`, touches a `MODULE.bazel`-referenced input, hits an `mq-barrier` target, or fails/times out. With `[impact]` enabled, the scheduler automatically puts narrow commits in a fast lane (`fast_lane_max_targets`, default `16`), packs commits with overlapping `verify` targets together, isolates `barrier` commits, and bounds deferral via `max_defer_secs` (default `300`, or set `schedule = "fifo"` to keep strict FIFO ordering). Custom build systems can configure `cmd` instead (reads `{schema_version, base_sha, changes}` on stdin and writes `{schema_version, results}` on stdout).
 
 Gates run as plain shell commands, so pointing one at Bazel RBE, Buck2, or a remote test cluster tests whole batches in parallel with a warm local analysis cache.
 

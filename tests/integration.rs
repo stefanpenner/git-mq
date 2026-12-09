@@ -3516,3 +3516,115 @@ run = "test ! -f bad_parent.txt"
     assert_eq!(item(&st, &l_id)["state"]["reason"], "gate_failed");
     assert_eq!(st["counts"]["quarantined"], 1, "{st}");
 }
+
+#[test]
+fn t42_graph_aware_scheduling_fast_lane_affinity_and_upstream_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let impact_script = r#"#!/usr/bin/env sh
+set -eu
+python3 -c '
+import json, sys
+req = json.load(sys.stdin)
+heavy = [f"//core:t{i}" for i in range(20)]
+res = {}
+for ch in req["changes"]:
+    cid = ch["id"]
+    paths = ch["paths"]
+    if any(p.endswith("BARRIER") for p in paths):
+        res[cid] = {"mode": "barrier", "reason": "barrier", "affected": [], "verify": []}
+    elif any(p.startswith("site/") for p in paths):
+        res[cid] = {"mode": "scoped", "affected": ["//site:smoke_test"], "verify": ["//site:smoke_test"]}
+    elif any(p.startswith("core/") for p in paths):
+        res[cid] = {"mode": "scoped", "affected": heavy, "verify": heavy}
+    else:
+        res[cid] = {"mode": "scoped", "affected": ["//misc:t"], "verify": ["//misc:t"]}
+print(json.dumps({"schema_version": 1, "results": res}))
+'
+"#;
+
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+adaptive_batch = false
+
+[impact]
+cmd = "sh ./mock_impact.sh"
+fast_lane_max_targets = 16
+max_defer_secs = 300
+timeout_secs = 30
+
+[[gates]]
+name = "verify"
+run = "sh ./mock_gate.sh"
+scope = "impact"
+summary_format = "bazel_bep"
+"#,
+    );
+
+    fs::write(f.work.join("mock_impact.sh"), impact_script).unwrap();
+    let gate_script = r#"#!/usr/bin/env sh
+set -eu
+echo "${MQ_VERIFY_MODE}:$(tr '\n' ',' < "$MQ_VERIFY_TARGETS_FILE")" >> "$(git rev-parse --git-common-dir)/mock_gate_modes.txt"
+printf '{"id":{"testSummary":{"label":"//site:smoke_test"}},"testSummary":{"overallStatus":"PASSED"}}\n' > "$MQ_SUMMARY_JSON"
+"#;
+    fs::write(f.work.join("mock_gate.sh"), gate_script).unwrap();
+    for p in ["mock_impact.sh", "mock_gate.sh"] {
+        let fp = f.work.join(p);
+        let mut perms = fs::metadata(&fp).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fp, perms).unwrap();
+    }
+    git(&f.work, &["add", "mock_impact.sh", "mock_gate.sh"]);
+    git(&f.work, &["commit", "-m", "add mock impact and gate"]);
+    git(&f.work, &["push", "origin", "main"]);
+
+    // Enqueue in worst-case FIFO order: [barrier, site-1, site-2, common, win32(--after common)].
+    f.commit_branch("barrier-b", &[("BARRIER", "1\n")]);
+    f.commit_branch("site-1-b", &[("site/1.html", "1\n")]);
+    f.commit_branch("site-2-b", &[("site/2.html", "2\n")]);
+    f.commit_branch("common-b", &[("core/common.rs", "1\n")]);
+    f.commit_branch("win32-b", &[("core/win32.rs", "1\n")]);
+
+    let b_id = f.submit("barrier-b", "barrier", &[]);
+    let s1_id = f.submit("site-1-b", "site-1", &[]);
+    let s2_id = f.submit("site-2-b", "site-2", &[]);
+    let c_id = f.submit("common-b", "common", &[]);
+    let w_id = f.submit("win32-b", "win32", &["--after", &c_id]);
+
+    // Batch 1: fast-lane co-batches [site-1, site-2] ahead of barrier and core refactors.
+    let r1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(
+        r1["landed"].as_array().unwrap(),
+        &vec![Value::String(s1_id.clone()), Value::String(s2_id.clone())],
+        "{r1}"
+    );
+
+    // Batch 2: heavy scoped [common, win32] runs next in upstream-before-downstream order.
+    let r2 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(
+        r2["landed"].as_array().unwrap(),
+        &vec![Value::String(c_id.clone()), Value::String(w_id.clone())],
+        "{r2}"
+    );
+
+    // Batch 3: isolated barrier lands last in `full` mode.
+    let r3 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(
+        r3["landed"].as_array().unwrap(),
+        &vec![Value::String(b_id.clone())],
+        "{r3}"
+    );
+
+    let modes_log = fs::read_to_string(f.bare.join("mock_gate_modes.txt"))
+        .or_else(|_| fs::read_to_string(f.work.join(".git/mock_gate_modes.txt")))
+        .unwrap();
+    let lines: Vec<&str> = modes_log.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 gate runs, got: {modes_log}");
+    assert!(lines[0].starts_with("scoped:"), "{lines:?}");
+    assert!(lines[1].starts_with("scoped:"), "{lines:?}");
+    assert!(lines[2].starts_with("full:"), "{lines:?}");
+}

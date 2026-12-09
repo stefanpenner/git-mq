@@ -3,12 +3,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::core::bisect::{run_bisect_with_plan, BatchCheck, BisectDecision};
-use crate::core::scheduler::{adaptive_batch_size, select_batch_with_leases, LeaseDepContext};
+use crate::core::scheduler::{
+    adaptive_batch_size, select_batch_with_impact, select_batch_with_leases, ImpactSchedulePolicy,
+    LeaseDepContext,
+};
 use crate::core::state::{
     ActiveBatch, BisectNode, GateProgress, ItemState, Priority, QuarantineReason, QueueItem,
     QueueState,
 };
-use crate::engine::config::{load_trusted_config, MqConfig};
+use crate::engine::config::{load_trusted_config, ImpactScheduleMode, MqConfig};
 use crate::engine::daemon::{
     cancel_in_state, load_state, now_unix, quarantine_item, reap_expired_owners_in_state, record_landed,
     update_state,
@@ -129,6 +132,51 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
 
         // Sweep expired worktree leases at the start of each drain cycle (no-op if wt unused).
         let _ = wt::sweep_expired_leases(repo, paths, &cfg, &base_sha);
+        let wt_path = resolve_worktree_path(opts, &cfg, paths);
+
+        // Lock-safe pre-selection graph impact analysis (NO StateLock held across analyzer I/O).
+        // Skips when paused or <= 1 runnable item is waiting (so Coalesce avoids wasted queries).
+        let mut pre_impact_secs = 0.0f64;
+        let (mut pre_paths_map, mut pre_impact_map): (
+            HashMap<String, Vec<String>>,
+            HashMap<String, ItemImpact>,
+        ) = if let Some(impact_cfg) = cfg
+            .impact
+            .as_ref()
+            .filter(|c| c.schedule == ImpactScheduleMode::Auto)
+        {
+            let snap = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
+            if !snap.paused {
+                let snap_leases = wt::build_lease_dep_context(paths, &snap.items);
+                let preview = select_batch_with_leases(&snap.items, usize::MAX, &snap_leases);
+                if preview.batch.len() > 1 {
+                    let pre_start = std::time::Instant::now();
+                    let _ = repo.prepare_warm_worktree(&wt_path, &base_sha);
+                    let candidates: Vec<&QueueItem> = preview
+                        .batch
+                        .iter()
+                        .take(64)
+                        .filter_map(|id| snap.items.iter().find(|i| &i.id == id))
+                        .collect();
+                    let mut pmap = HashMap::with_capacity(candidates.len());
+                    let mut changes = Vec::with_capacity(candidates.len());
+                    for it in candidates {
+                        let paths_changed = item_changed_paths(repo, &wt_path, &base_sha, it);
+                        pmap.insert(it.id.clone(), paths_changed.clone());
+                        changes.push((it.id.clone(), paths_changed));
+                    }
+                    let imap = analyze_batch(impact_cfg, &wt_path, &base_sha, &changes);
+                    pre_impact_secs = pre_start.elapsed().as_secs_f64();
+                    (pmap, imap)
+                } else {
+                    (HashMap::new(), HashMap::new())
+                }
+            } else {
+                (HashMap::new(), HashMap::new())
+            }
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
 
         // Phase 1 (short StateLock RMW): recover any orphaned Testing items from a prior SIGKILL,
         // reconcile external queue refs, select the next batch, and mark ONLY selected items Testing.
@@ -171,7 +219,26 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             state.effective_batch_size = eff_batch;
 
             let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
-            let plan = select_batch_with_leases(&state.items, eff_batch, &lease_ctx);
+            let plan = match cfg.impact.as_ref() {
+                Some(imp_cfg)
+                    if imp_cfg.schedule == ImpactScheduleMode::Auto
+                        && !pre_impact_map.is_empty() =>
+                {
+                    let policy = ImpactSchedulePolicy {
+                        fast_lane_max_targets: imp_cfg.fast_lane_max_targets,
+                        max_defer_secs: imp_cfg.max_defer_secs,
+                    };
+                    select_batch_with_impact(
+                        &state.items,
+                        eff_batch,
+                        &lease_ctx,
+                        &pre_impact_map,
+                        &policy,
+                        now_unix(),
+                    )
+                }
+                _ => select_batch_with_leases(&state.items, eff_batch, &lease_ctx),
+            };
             // Children of OWNED failures hold (plan.blocked: no action). Children of cancelled /
             // abandoned ancestors can never land: cancel them so their submitters get an answer.
             let cascade: Vec<(String, QuarantineReason, String)> = plan
@@ -201,7 +268,12 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 return Ok(Phase1::Empty);
             }
 
-            if !opts.once && !coalesced && cfg.queue.coalesce_secs > 0 && plan.batch.len() == 1 {
+            if !opts.once
+                && !coalesced
+                && cfg.queue.coalesce_secs > 0
+                && plan.batch.len() == 1
+                && plan.ready_count <= 1
+            {
                 if let Some(it) = state.items.iter().find(|i| i.id == plan.batch[0]) {
                     let age = now_unix().saturating_sub(it.submitted_at);
                     if age < cfg.queue.coalesce_secs {
@@ -287,24 +359,39 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             } => (batch_number, batch_items),
         };
 
-        let wt_path = resolve_worktree_path(opts, &cfg, paths);
         let mut stale_lease_hit = false;
         let allow_push = cfg.queue.push_policy != "approve" || opts.push;
         let mut quarantined_in_bisect: HashSet<String> = HashSet::new();
 
-        let mut impact_secs = 0.0f64;
+        let mut impact_secs = pre_impact_secs;
         let (item_paths_map, batch_impact_map) = if let Some(ref impact_cfg) = cfg.impact {
-            let imp_start = std::time::Instant::now();
-            let _ = repo.prepare_warm_worktree(&wt_path, &base_sha);
             let mut pmap: HashMap<String, Vec<String>> = HashMap::with_capacity(batch_items.len());
-            let mut changes: Vec<(String, Vec<String>)> = Vec::with_capacity(batch_items.len());
+            let mut imap: HashMap<String, ItemImpact> = HashMap::with_capacity(batch_items.len());
+            let mut missing_changes: Vec<(String, Vec<String>)> = Vec::new();
+            let mut delta_start: Option<std::time::Instant> = None;
+
             for it in &batch_items {
-                let paths_changed = item_changed_paths(repo, &wt_path, &base_sha, it);
-                pmap.insert(it.id.clone(), paths_changed.clone());
-                changes.push((it.id.clone(), paths_changed));
+                if let (Some(paths_changed), Some(imp)) =
+                    (pre_paths_map.remove(&it.id), pre_impact_map.remove(&it.id))
+                {
+                    pmap.insert(it.id.clone(), paths_changed);
+                    imap.insert(it.id.clone(), imp);
+                } else {
+                    if delta_start.is_none() {
+                        delta_start = Some(std::time::Instant::now());
+                        let _ = repo.prepare_warm_worktree(&wt_path, &base_sha);
+                    }
+                    let paths_changed = item_changed_paths(repo, &wt_path, &base_sha, it);
+                    pmap.insert(it.id.clone(), paths_changed.clone());
+                    missing_changes.push((it.id.clone(), paths_changed));
+                }
             }
-            let imap = analyze_batch(impact_cfg, &wt_path, &base_sha, &changes);
-            impact_secs = imp_start.elapsed().as_secs_f64();
+            if !missing_changes.is_empty() {
+                imap.extend(analyze_batch(impact_cfg, &wt_path, &base_sha, &missing_changes));
+            }
+            if let Some(ds) = delta_start {
+                impact_secs += ds.elapsed().as_secs_f64();
+            }
             let _ = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
                 for (id, imp) in &imap {
                     if let Some(rec) = state.items.iter_mut().find(|i| &i.id == id) {

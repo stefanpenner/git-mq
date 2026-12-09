@@ -23,6 +23,18 @@ pub struct MqConfig {
     pub fixer: FixerConfig,
 }
 
+/// Batch ordering policy when `[impact]` is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImpactScheduleMode {
+    /// Order ready commits by graph impact: small fast-lane batches first, verify-affinity
+    /// packing, barrier isolation, anti-starvation, and upstream-before-downstream deps.
+    #[default]
+    Auto,
+    /// Preserve strict priority + FIFO batch ordering (impact still scopes gate verification).
+    Fifo,
+}
+
 /// Optional dependency-graph analyzer configuration (`[impact]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,6 +57,12 @@ pub struct ImpactConfig {
     pub timeout_secs: u64,
     /// Failure fallback policy (`"barrier"`).
     pub on_error: String,
+    /// Batch scheduling mode (`"auto"` or `"fifo"`).
+    pub schedule: ImpactScheduleMode,
+    /// Maximum `verify` target count eligible for SJF fast-lane selection (`0` disables fast lane).
+    pub fast_lane_max_targets: usize,
+    /// Maximum seconds a barrier/heavy commit may be deferred past faster queued commits (`0` disables).
+    pub max_defer_secs: u64,
 }
 
 impl Default for ImpactConfig {
@@ -59,6 +77,9 @@ impl Default for ImpactConfig {
             exclude_affected: Vec::new(),
             timeout_secs: 60,
             on_error: "barrier".into(),
+            schedule: ImpactScheduleMode::Auto,
+            fast_lane_max_targets: 16,
+            max_defer_secs: 300,
         }
     }
 }
@@ -586,5 +607,35 @@ on_abandon = "echo abandoned"
         assert_eq!(custom.worktrees.protect, vec!["keep-me", ".agent-wt/pinned"]);
         assert_eq!(custom.hooks.on_prune, "echo pruned");
         assert_eq!(custom.hooks.on_abandon, "echo abandoned");
+    }
+
+    #[test]
+    fn parses_impact_schedule_defaults_and_overrides() {
+        let with_defaults: MqConfig = toml::from_str(
+            r#"
+[impact]
+driver = "bazel"
+"#,
+        )
+        .expect("valid default impact toml");
+        let imp = with_defaults.impact.expect("impact configured");
+        assert_eq!(imp.schedule, ImpactScheduleMode::Auto);
+        assert_eq!(imp.fast_lane_max_targets, 16);
+        assert_eq!(imp.max_defer_secs, 300);
+
+        let with_overrides: MqConfig = toml::from_str(
+            r#"
+[impact]
+driver = "bazel"
+schedule = "fifo"
+fast_lane_max_targets = 8
+max_defer_secs = 60
+"#,
+        )
+        .expect("valid override impact toml");
+        let imp = with_overrides.impact.expect("impact configured");
+        assert_eq!(imp.schedule, ImpactScheduleMode::Fifo);
+        assert_eq!(imp.fast_lane_max_targets, 8);
+        assert_eq!(imp.max_defer_secs, 60);
     }
 }

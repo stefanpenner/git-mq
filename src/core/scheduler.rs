@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::core::state::{ItemState, QueueItem};
+use crate::engine::impact::{ImpactMode, ItemImpact};
 
 /// Result of inspecting the queue for the next runnable batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +10,9 @@ pub struct SchedulePlan {
     /// Every dependency of an item in `batch` is either already `Landed`
     /// or appears earlier in `batch`.
     pub batch: Vec<String>,
+    /// Number of non-held `Queued` items currently runnable (not blocked on unsubmitted
+    /// pending leases, quarantined failures, cancellations, or cycles).
+    pub ready_count: usize,
     /// Queued items held behind an ancestor quarantined with an active (owned) failure:
     /// `(item, blocking ancestor)`. They stay `Queued` and are never batched
     /// (`formal/tla/StackOwnership.tla`: descendants hold, no DepFailed).
@@ -18,6 +22,24 @@ pub struct SchedulePlan {
     pub dep_cancelled: Vec<(String, String)>,
     /// Queued items participating in a dependency cycle.
     pub dep_cycles: Vec<String>,
+}
+
+/// Configuration parameters governing graph-aware batch ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImpactSchedulePolicy {
+    /// Maximum `verify` target count eligible for SJF fast-lane selection (`0` disables).
+    pub fast_lane_max_targets: usize,
+    /// Maximum seconds a barrier or heavy item waits before bypassing faster items (`0` disables).
+    pub max_defer_secs: u64,
+}
+
+impl Default for ImpactSchedulePolicy {
+    fn default() -> Self {
+        Self {
+            fast_lane_max_targets: 16,
+            max_defer_secs: 300,
+        }
+    }
 }
 
 /// Compute effective batch size with adaptive narrowing after consecutive failures.
@@ -70,7 +92,59 @@ pub fn select_batch_with_leases(
     max_batch: usize,
     leases: &LeaseDepContext,
 ) -> SchedulePlan {
+    select_batch_with_impact(
+        items,
+        max_batch,
+        leases,
+        &HashMap::new(),
+        &ImpactSchedulePolicy::default(),
+        0,
+    )
+}
+
+/// Select the next batch using precomputed dependency-graph impacts while strictly preserving
+/// `Priority`, `--after` topological order, and `StackOwnership.tla` hold/cancel invariants.
+///
+/// When `impacts` is empty, behaves identically to deterministic priority + FIFO scheduling.
+pub fn select_batch_with_impact(
+    items: &[QueueItem],
+    max_batch: usize,
+    leases: &LeaseDepContext,
+    impacts: &HashMap<String, ItemImpact>,
+    policy: &ImpactSchedulePolicy,
+    now_secs: u64,
+) -> SchedulePlan {
     let limit = max_batch.max(1);
+    let prep = prepare_schedule(items, leases);
+
+    let batch = if impacts.is_empty() {
+        admit_fifo_batch(&prep, limit)
+    } else {
+        admit_impact_batch(&prep, limit, impacts, policy, now_secs)
+    };
+
+    SchedulePlan {
+        batch,
+        ready_count: prep.ready_count,
+        blocked: prep.blocked,
+        dep_cancelled: prep.dep_cancelled,
+        dep_cycles: prep.dep_cycles,
+    }
+}
+
+struct PreparedSchedule<'a> {
+    by_id: HashMap<&'a str, &'a QueueItem>,
+    effective_ctx: LeaseDepContext,
+    landed: HashSet<&'a str>,
+    queued: Vec<&'a QueueItem>,
+    held: HashSet<&'a str>,
+    ready_count: usize,
+    blocked: Vec<(String, String)>,
+    dep_cancelled: Vec<(String, String)>,
+    dep_cycles: Vec<String>,
+}
+
+fn prepare_schedule<'a>(items: &'a [QueueItem], leases: &LeaseDepContext) -> PreparedSchedule<'a> {
     let by_id: HashMap<&str, &QueueItem> = items.iter().map(|i| (i.id.as_str(), i)).collect();
 
     // Build effective lease->item map, supplementing caller context with any item.lease_id entries.
@@ -82,7 +156,9 @@ pub fn select_batch_with_leases(
                 && !effective_ctx.pending_leases.contains(lid)
                 && !effective_ctx.landed_leases.contains(lid)
             {
-                let entry = best_by_lease.entry(lid.as_str()).or_insert((item.submitted_at, item.id.as_str()));
+                let entry = best_by_lease
+                    .entry(lid.as_str())
+                    .or_insert((item.submitted_at, item.id.as_str()));
                 if item.submitted_at >= entry.0 {
                     *entry = (item.submitted_at, item.id.as_str());
                 }
@@ -146,34 +222,75 @@ pub fn select_batch_with_leases(
         }
     }
 
-    // 2. Greedily admit ready items into the batch while respecting topological order.
+    // Compute how many non-held queued items are runnable without waiting on pending leases.
+    let mut runnable: HashSet<&str> = landed.clone();
+    loop {
+        let mut added = false;
+        for item in &queued {
+            let id = item.id.as_str();
+            if held.contains(id) || runnable.contains(id) {
+                continue;
+            }
+            if deps_ready(item, &by_id, &effective_ctx, &runnable) {
+                runnable.insert(id);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let ready_count = runnable.len().saturating_sub(landed.len());
+
+    PreparedSchedule {
+        by_id,
+        effective_ctx,
+        landed,
+        queued,
+        held,
+        ready_count,
+        blocked,
+        dep_cancelled,
+        dep_cycles,
+    }
+}
+
+fn deps_ready(
+    item: &QueueItem,
+    by_id: &HashMap<&str, &QueueItem>,
+    ctx: &LeaseDepContext,
+    admitted: &HashSet<&str>,
+) -> bool {
+    item.after.iter().all(|dep| {
+        if ctx.is_landed(dep) {
+            return true;
+        }
+        if ctx.is_pending(dep) {
+            // Unsubmitted active/claimable lease: hold in Queued without failing.
+            return false;
+        }
+        let resolved = ctx.resolve_id(dep);
+        if admitted.contains(resolved) {
+            true
+        } else {
+            !by_id.contains_key(resolved)
+        }
+    })
+}
+
+fn admit_fifo_batch(prep: &PreparedSchedule<'_>, limit: usize) -> Vec<String> {
     let mut batch: Vec<String> = Vec::new();
-    let mut admitted: HashSet<&str> = landed.clone();
+    let mut admitted: HashSet<&str> = prep.landed.clone();
     let mut progress = true;
 
     while batch.len() < limit && progress {
         progress = false;
-        for item in &queued {
+        for item in &prep.queued {
             let id = item.id.as_str();
-            if held.contains(id) || admitted.contains(id) {
+            if prep.held.contains(id) || admitted.contains(id) {
                 continue;
             }
-            let deps_ready = item.after.iter().all(|dep| {
-                if effective_ctx.is_landed(dep) {
-                    return true;
-                }
-                if effective_ctx.is_pending(dep) {
-                    // Unsubmitted active/claimable lease: hold in Queued without failing.
-                    return false;
-                }
-                let resolved = effective_ctx.resolve_id(dep);
-                if admitted.contains(resolved) {
-                    true
-                } else {
-                    !by_id.contains_key(resolved)
-                }
-            });
-            if deps_ready {
+            if deps_ready(item, &prep.by_id, &prep.effective_ctx, &admitted) {
                 batch.push(item.id.clone());
                 admitted.insert(id);
                 progress = true;
@@ -181,13 +298,287 @@ pub fn select_batch_with_leases(
             }
         }
     }
+    batch
+}
 
-    SchedulePlan {
-        batch,
-        blocked,
-        dep_cancelled,
-        dep_cycles,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeedTier {
+    Overdue = 0,
+    FastScoped = 1,
+    HeavyScoped = 2,
+    BarrierOrUnknown = 3,
+}
+
+fn classify_seed_tier(
+    item: &QueueItem,
+    impact: Option<&ItemImpact>,
+    policy: &ImpactSchedulePolicy,
+    now_secs: u64,
+) -> SeedTier {
+    if policy.max_defer_secs > 0 && now_secs.saturating_sub(item.submitted_at) >= policy.max_defer_secs
+    {
+        return SeedTier::Overdue;
     }
+    match impact {
+        Some(imp) if imp.mode == ImpactMode::Scoped => {
+            if policy.fast_lane_max_targets > 0 && imp.verify.len() <= policy.fast_lane_max_targets
+            {
+                SeedTier::FastScoped
+            } else {
+                SeedTier::HeavyScoped
+            }
+        }
+        _ => SeedTier::BarrierOrUnknown,
+    }
+}
+
+fn is_scoped_item(impact: Option<&ItemImpact>) -> bool {
+    impact.is_some_and(|imp| imp.mode == ImpactMode::Scoped)
+}
+
+fn is_overdue(item: &QueueItem, policy: &ImpactSchedulePolicy, now_secs: u64) -> bool {
+    policy.max_defer_secs > 0 && now_secs.saturating_sub(item.submitted_at) >= policy.max_defer_secs
+}
+
+fn admit_impact_batch(
+    prep: &PreparedSchedule<'_>,
+    limit: usize,
+    impacts: &HashMap<String, ItemImpact>,
+    policy: &ImpactSchedulePolicy,
+    now_secs: u64,
+) -> Vec<String> {
+    let mut admitted: HashSet<&str> = prep.landed.clone();
+    let ready: Vec<&QueueItem> = prep
+        .queued
+        .iter()
+        .copied()
+        .filter(|it| {
+            !prep.held.contains(it.id.as_str())
+                && !admitted.contains(it.id.as_str())
+                && deps_ready(it, &prep.by_id, &prep.effective_ctx, &admitted)
+        })
+        .collect();
+
+    let Some(seed) = ready
+        .into_iter()
+        .min_by_key(|it| {
+            let imp = impacts.get(&it.id);
+            let tier = classify_seed_tier(it, imp, policy, now_secs);
+            let vlen = match tier {
+                SeedTier::Overdue => 0,
+                SeedTier::FastScoped | SeedTier::HeavyScoped => {
+                    imp.map(|i| i.verify.len()).unwrap_or(usize::MAX)
+                }
+                SeedTier::BarrierOrUnknown => usize::MAX,
+            };
+            (
+                std::cmp::Reverse(it.priority),
+                tier as u8,
+                vlen,
+                it.submitted_at,
+                it.id.as_str(),
+            )
+        })
+    else {
+        return Vec::new();
+    };
+
+    let mut chosen: Vec<&QueueItem> = vec![seed];
+    admitted.insert(seed.id.as_str());
+
+    let seed_imp = impacts.get(&seed.id);
+    let batch_is_barrier = !is_scoped_item(seed_imp);
+    let fast_lane_seed = policy.fast_lane_max_targets > 0
+        && seed_imp.is_some_and(|i| {
+            i.mode == ImpactMode::Scoped && i.verify.len() <= policy.fast_lane_max_targets
+        });
+    let mut batch_verify: HashSet<&str> = seed_imp
+        .map(|i| i.verify.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    type PackKey<'a> = (
+        std::cmp::Reverse<crate::core::state::Priority>,
+        usize,
+        std::cmp::Reverse<usize>,
+        u64,
+        &'a str,
+    );
+
+    while chosen.len() < limit {
+        let mut best: Option<(&QueueItem, PackKey<'_>)> = None;
+
+        for item in &prep.queued {
+            let id = item.id.as_str();
+            if prep.held.contains(id) || admitted.contains(id) {
+                continue;
+            }
+            if !deps_ready(item, &prep.by_id, &prep.effective_ctx, &admitted) {
+                continue;
+            }
+            let imp = impacts.get(&item.id);
+            let scoped = is_scoped_item(imp);
+
+            if batch_is_barrier {
+                // Barrier batch: co-batch other Barrier/unknown or overdue items; keep
+                // non-overdue Scoped commits out so they don't pay barrier bisect cost.
+                if scoped && !is_overdue(item, policy, now_secs) && item.priority <= seed.priority {
+                    continue;
+                }
+                let key = (
+                    std::cmp::Reverse(item.priority),
+                    0usize,
+                    std::cmp::Reverse(0usize),
+                    item.submitted_at,
+                    id,
+                );
+                if best.as_ref().is_none_or(|(_, bk)| key < *bk) {
+                    best = Some((item, key));
+                }
+                continue;
+            }
+
+            // Scoped batch: never pull a Barrier/unknown item into a Scoped batch.
+            let Some(c_imp) = imp.filter(|i| i.mode == ImpactMode::Scoped) else {
+                continue;
+            };
+
+            let mut overlap = 0usize;
+            for tgt in &c_imp.verify {
+                if batch_verify.contains(tgt.as_str()) {
+                    overlap += 1;
+                }
+            }
+            let marginal_cost = c_imp.verify.len().saturating_sub(overlap);
+
+            // Protect the fast lane from non-priority-override candidates pushing union > threshold.
+            if fast_lane_seed
+                && item.priority <= seed.priority
+                && batch_verify.len().saturating_add(marginal_cost) > policy.fast_lane_max_targets
+            {
+                continue;
+            }
+
+            let key = (
+                std::cmp::Reverse(item.priority),
+                marginal_cost,
+                std::cmp::Reverse(overlap),
+                item.submitted_at,
+                id,
+            );
+            if best.as_ref().is_none_or(|(_, bk)| key < *bk) {
+                best = Some((item, key));
+            }
+        }
+
+        let Some((next, _)) = best else {
+            break;
+        };
+        chosen.push(next);
+        admitted.insert(next.id.as_str());
+        if let Some(imp) = impacts.get(&next.id) {
+            for tgt in &imp.verify {
+                batch_verify.insert(tgt.as_str());
+            }
+        }
+    }
+
+    topological_order_within_batch(&chosen, &prep.effective_ctx, impacts)
+}
+
+fn edge_reaches(adj: &[Vec<usize>], start: usize, goal: usize) -> bool {
+    let mut stack = vec![start];
+    let mut visited = vec![false; adj.len()];
+    visited[start] = true;
+    while let Some(cur) = stack.pop() {
+        if cur == goal {
+            return true;
+        }
+        for &nxt in &adj[cur] {
+            if !visited[nxt] {
+                visited[nxt] = true;
+                stack.push(nxt);
+            }
+        }
+    }
+    false
+}
+
+/// Canonical Kahn topological pass over `chosen` honoring hard `after` edges and soft
+/// upstream-before-downstream strict-superset `affected` edges while preserving selection rank as
+/// the tie-breaker.
+fn topological_order_within_batch(
+    chosen: &[&QueueItem],
+    ctx: &LeaseDepContext,
+    impacts: &HashMap<String, ItemImpact>,
+) -> Vec<String> {
+    let n = chosen.len();
+    let idx_by_id: HashMap<&str, usize> = chosen
+        .iter()
+        .enumerate()
+        .map(|(idx, it)| (it.id.as_str(), idx))
+        .collect();
+    let mut in_deg = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    // Hard dependency edges (`after`).
+    for (u_idx, item) in chosen.iter().enumerate() {
+        for dep in &item.after {
+            let resolved = ctx.resolve_id(dep);
+            if let Some(&dep_idx) = idx_by_id.get(resolved) {
+                if dep_idx != u_idx && !adj[dep_idx].contains(&u_idx) {
+                    adj[dep_idx].push(u_idx);
+                    in_deg[u_idx] += 1;
+                }
+            }
+        }
+    }
+
+    // Soft build-graph edges: if scoped item `u`'s `affected` set is a strict superset of
+    // scoped item `d`'s non-empty `affected` set and `d` does not reach `u`, order `u` before `d`.
+    let aff_sets: Vec<Option<HashSet<&str>>> = chosen
+        .iter()
+        .map(|it| {
+            impacts
+                .get(&it.id)
+                .filter(|imp| imp.mode == ImpactMode::Scoped && !imp.affected.is_empty())
+                .map(|imp| imp.affected.iter().map(String::as_str).collect())
+        })
+        .collect();
+    for u_idx in 0..n {
+        let Some(ref ua) = aff_sets[u_idx] else {
+            continue;
+        };
+        for d_idx in 0..n {
+            if u_idx == d_idx {
+                continue;
+            }
+            let Some(ref da) = aff_sets[d_idx] else {
+                continue;
+            };
+            if ua.len() > da.len()
+                && da.iter().all(|t| ua.contains(t))
+                && !adj[u_idx].contains(&d_idx)
+                && !edge_reaches(&adj, d_idx, u_idx)
+            {
+                adj[u_idx].push(d_idx);
+                in_deg[d_idx] += 1;
+            }
+        }
+    }
+
+    let mut emitted = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        let Some(next) = (0..n).find(|&i| !emitted[i] && in_deg[i] == 0) else {
+            break;
+        };
+        emitted[next] = true;
+        out.push(chosen[next].id.clone());
+        for &child in &adj[next] {
+            in_deg[child] = in_deg[child].saturating_sub(1);
+        }
+    }
+    out
 }
 
 /// Nearest quarantined ancestor of `id` reachable through `after` edges, with whether it is a
@@ -449,5 +840,198 @@ mod tests {
         assert_eq!(adaptive_batch_size(4, true, 2), 1);
         assert_eq!(adaptive_batch_size(4, true, 99), 1);
         assert_eq!(adaptive_batch_size(4, false, 3), 4);
+    }
+
+    fn mk_scoped(verify: &[&str]) -> ItemImpact {
+        ItemImpact {
+            mode: ImpactMode::Scoped,
+            verify: verify.iter().map(|s| (*s).to_string()).collect(),
+            affected: verify.iter().map(|s| (*s).to_string()).collect(),
+            ..ItemImpact::default()
+        }
+    }
+
+    fn mk_barrier() -> ItemImpact {
+        ItemImpact {
+            mode: ImpactMode::Barrier,
+            ..ItemImpact::default()
+        }
+    }
+
+    #[test]
+    fn impact_scheduler_promotes_fast_lane_over_barrier_and_heavy_scoped() {
+        let items = vec![
+            mk("barrier", Priority::Normal, 1, &[], ItemState::Queued),
+            mk("site1", Priority::Normal, 2, &[], ItemState::Queued),
+            mk("site2", Priority::Normal, 3, &[], ItemState::Queued),
+            mk("core", Priority::Normal, 4, &[], ItemState::Queued),
+        ];
+        let heavy_targets: Vec<String> = (0..20).map(|i| format!("//core:t{i}")).collect();
+        let impacts = HashMap::from([
+            ("barrier".into(), mk_barrier()),
+            ("site1".into(), mk_scoped(&["//site:smoke"])),
+            ("site2".into(), mk_scoped(&["//site:smoke"])),
+            (
+                "core".into(),
+                ItemImpact {
+                    mode: ImpactMode::Scoped,
+                    verify: heavy_targets.clone(),
+                    affected: heavy_targets,
+                    ..ItemImpact::default()
+                },
+            ),
+        ]);
+        let policy = ImpactSchedulePolicy::default();
+        let p1 = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(p1.batch, vec!["site1", "site2"]);
+        assert_eq!(p1.ready_count, 4);
+
+        let rem1: Vec<QueueItem> = items
+            .iter()
+            .cloned()
+            .map(|mut it| {
+                if p1.batch.contains(&it.id) {
+                    it.state = ItemState::Landed;
+                }
+                it
+            })
+            .collect();
+        let p2 = select_batch_with_impact(&rem1, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(p2.batch, vec!["core"]);
+
+        let rem2: Vec<QueueItem> = rem1
+            .into_iter()
+            .map(|mut it| {
+                if p2.batch.contains(&it.id) {
+                    it.state = ItemState::Landed;
+                }
+                it
+            })
+            .collect();
+        let p3 = select_batch_with_impact(&rem2, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(p3.batch, vec!["barrier"]);
+    }
+
+    #[test]
+    fn impact_scheduler_affinity_packing_and_fast_lane_guard() {
+        let items = vec![
+            mk("a1", Priority::Normal, 1, &[], ItemState::Queued),
+            mk("docs", Priority::Normal, 2, &[], ItemState::Queued),
+            mk("a2", Priority::Normal, 3, &[], ItemState::Queued),
+            mk("big", Priority::Normal, 4, &[], ItemState::Queued),
+        ];
+        let big_targets: Vec<String> = (0..18).map(|i| format!("//big:t{i}")).collect();
+        let impacts = HashMap::from([
+            ("a1".into(), mk_scoped(&["//site:smoke"])),
+            ("docs".into(), mk_scoped(&["//docs:lint", "//docs:links"])),
+            ("a2".into(), mk_scoped(&["//site:smoke"])),
+            (
+                "big".into(),
+                ItemImpact {
+                    mode: ImpactMode::Scoped,
+                    verify: big_targets.clone(),
+                    affected: big_targets,
+                    ..ItemImpact::default()
+                },
+            ),
+        ]);
+        let policy = ImpactSchedulePolicy {
+            fast_lane_max_targets: 4,
+            max_defer_secs: 300,
+        };
+        let plan = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        // `a1` picks `a2` (0 marginal targets) before `docs` (2 marginal targets), and excludes `big`
+        // so the union stays <= 4 targets.
+        assert_eq!(plan.batch, vec!["a1", "a2", "docs"]);
+    }
+
+    #[test]
+    fn impact_scheduler_isolates_barriers_and_co_batches_them() {
+        let items = vec![
+            mk("b1", Priority::Normal, 1, &[], ItemState::Queued),
+            mk("b2", Priority::Normal, 2, &[], ItemState::Queued),
+            mk("f1", Priority::Normal, 3, &[], ItemState::Queued),
+        ];
+        let impacts = HashMap::from([
+            ("b1".into(), mk_barrier()),
+            ("b2".into(), mk_barrier()),
+            ("f1".into(), mk_scoped(&["//site:smoke"])),
+        ]);
+        let policy = ImpactSchedulePolicy::default();
+        // Fast runs first without barriers.
+        let p1 = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(p1.batch, vec!["f1"]);
+
+        // Once fast lands, the two barriers co-batch cleanly together.
+        let rem: Vec<QueueItem> = items
+            .into_iter()
+            .filter(|i| i.id != "f1")
+            .collect();
+        let p2 = select_batch_with_impact(&rem, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(p2.batch, vec!["b1", "b2"]);
+    }
+
+    #[test]
+    fn impact_scheduler_anti_starvation_promotes_overdue_barrier() {
+        let items = vec![
+            mk("old_barrier", Priority::Normal, 10, &[], ItemState::Queued),
+            mk("fresh_fast", Priority::Normal, 305, &[], ItemState::Queued),
+        ];
+        let impacts = HashMap::from([
+            ("old_barrier".into(), mk_barrier()),
+            ("fresh_fast".into(), mk_scoped(&["//site:smoke"])),
+        ]);
+        let policy = ImpactSchedulePolicy {
+            fast_lane_max_targets: 16,
+            max_defer_secs: 300,
+        };
+        // At t=309 (age 299 < 300): fast runs first.
+        let before = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 309);
+        assert_eq!(before.batch, vec!["fresh_fast"]);
+
+        // At t=310 (age 300 >= 300): overdue barrier jumps ahead and does NOT pull fresh_fast.
+        let overdue = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 310);
+        assert_eq!(overdue.batch, vec!["old_barrier"]);
+    }
+
+    #[test]
+    fn impact_scheduler_respects_priority_and_after_deps() {
+        let items = vec![
+            mk("low_fast", Priority::Low, 1, &[], ItemState::Queued),
+            mk("hi_barrier", Priority::High, 2, &[], ItemState::Queued),
+            mk("normal_parent", Priority::Normal, 3, &[], ItemState::Queued),
+            mk("normal_child", Priority::Normal, 4, &["normal_parent"], ItemState::Queued),
+        ];
+        let impacts = HashMap::from([
+            ("low_fast".into(), mk_scoped(&["//site:smoke"])),
+            ("hi_barrier".into(), mk_barrier()),
+            ("normal_parent".into(), mk_scoped(&["//a:t", "//b:t"])),
+            ("normal_child".into(), mk_scoped(&["//a:t"])),
+        ]);
+        let policy = ImpactSchedulePolicy::default();
+        // Priority High beats Low/Normal even if hi_barrier is a Barrier.
+        let p1 = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(p1.batch, vec!["hi_barrier"]);
+
+        // Remaining Normal items: parent must precede child despite child having fewer targets,
+        // and Low-priority `low_fast` trails behind them in the remaining fast-lane slot.
+        let rem: Vec<QueueItem> = items.into_iter().filter(|i| i.id != "hi_barrier").collect();
+        let p2 = select_batch_with_impact(&rem, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(p2.batch, vec!["normal_parent", "normal_child", "low_fast"]);
+    }
+
+    #[test]
+    fn impact_scheduler_orders_upstream_superset_before_downstream_without_after() {
+        let items = vec![
+            mk("downstream", Priority::Normal, 1, &[], ItemState::Queued),
+            mk("upstream", Priority::Normal, 2, &[], ItemState::Queued),
+        ];
+        let impacts = HashMap::from([
+            ("downstream".into(), mk_scoped(&["//win32:t"])),
+            ("upstream".into(), mk_scoped(&["//common:t", "//win32:t"])),
+        ]);
+        let policy = ImpactSchedulePolicy::default();
+        let plan = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        assert_eq!(plan.batch, vec!["upstream", "downstream"]);
     }
 }
