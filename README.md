@@ -3,11 +3,9 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Local PRs, stacked worktrees, and a merge queue in Git refs, for coding agents.
+Local PRs, stacked worktrees, and a merge queue stored in Git refs.
 
-GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They break down when local agents push branches all day: cold runners take minutes per PR, CI credits disappear, and agents burn context polling logs.
-
-`git-mq` runs that loop locally on one warm worktree. Only verified `main` hits `origin`:
+Cloud PR queues take minutes per branch, burn CI credits, and force coding agents to poll logs when dozens of branches land in a day. `git-mq` verifies speculative batches on one local worktree and only pushes passing commits to `origin/main`:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
@@ -15,7 +13,7 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
   <img alt="git-mq local workflow: parallel or stacked agent worktrees submit into a local Git refs queue, verified in speculative batches on one warm worktree; passing batches push verified origin/main and clean worktrees, failures auto-bisect into small error cards claimed by agents" src="docs/flow-light.svg" width="1060">
 </picture>
 
-**Built for 20+ parallel agents** ([Rust benchmark](examples/bench.rs)): `git-mq` adds **~37–106 ms/commit** of local queue overhead (`batch_size` 4–64), so throughput is bounded only by your gate:
+Local queue overhead is **~37–106 ms per commit** across `4–64` branch batches ([benchmark](examples/bench.rs)), so throughput is limited by your verification gate:
 
 | Gate profile | Typical gate time | `git-mq` (`16`-branch batch) | Serialized 1-by-1 |
 |---|---:|---:|---:|
@@ -24,7 +22,7 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
 | **1–2 min build** | `60–120 s` | **~475–950 / hr** | `30–60 / hr` |
 | **Multi-OS + formal matrix** | `4.1 min` (`9.9 min` p99) | **~230 / hr** (`~60/hr` at batch=4) | `~14 / hr` |
 
-## Try it in 10 seconds
+## Quick start
 
 ```sh
 cargo install --git https://github.com/stefanpenner/git-mq   # --no-default-features skips the TUI
@@ -36,34 +34,35 @@ git mq hook install                                          # blocks direct pus
 From any worktree or branch:
 
 ```sh
-git mq submit --wait          # enqueue + wait passively (exit 0 = landed, exit 1 = <=2 KB failure card)
+git mq submit --wait          # enqueue + block until landed (exit 0) or quarantined (exit 1)
 git mq submit                 # non-blocking enqueue (~50 ms); follow with `git mq watch <id>` for stacks
-git mq drain --once --push    # manual drain: tests the batch, bisects failures, pushes green main
-git mq impact <refA> [refB]   # check affected/verify targets and whether two refs are independent
+git mq drain --once --push    # verify next batch, bisect failures, push passing main
+git mq impact <refA> [refB]   # show affected/verify targets and whether two refs are independent
+git mq stats                  # print throughput, latency buckets, and impact metrics
 git mq ui                     # live dashboard
 ```
 
-After `drain` pushes `origin/main`, every linked worktree sees the new tip immediately (`git mq sync` rebases onto it; `[hooks] post_land` notifies long-running workers).
+After `drain` pushes `origin/main`, `git mq sync` rebases linked worktrees onto the new tip and `[hooks] post_land` notifies listeners.
 
-## Wire your agents (`AGENTS.md` or MCP)
+## Agent setup (`AGENTS.md` or MCP)
 
-Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS.md` (and set `MQ_OWNER` / `MQ_SESSION` if you want failure cards to link back to the agent session):
+All commands output compact JSON when stdout is not a TTY. Set `MQ_OWNER` and `MQ_SESSION` so failure cards link back to the agent session:
 
 ```text
-1. When planning work, inspect in-flight queue and worktrees (`git mq status`, `git mq wt dag`, `git mq failures`, and touched files in active/queued/quarantined worktrees) to see how your plan or in-flight work should adapt (avoid collisions, sequence/stack with `--from` / `--after`, claim overlapping work, or land conflict-free prerequisites first).
-2. Keep the primary root checkout strictly coordination-only (`git mq status`, `git mq wt`, `git mq claim`) — create or work in a clean leased worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`), and run all file edits, builds, tests, and commits there so root never contends on build locks or dirty trees.
-3. Run `git mq submit --wait` (directly or via a watcher subagent/agent; add `--drain` if `auto_drain = false`). For stacked submits, use `git mq submit` then `git mq watch <id>`.
-4. On exit `0`, your commit landed. On exit `1`, read the returned `<= 2 KB` card. If it is your failure, you OWN it for `owner_ttl_secs` (default 30 min; working in its worktree or `git mq claim <id>` extends it): fix it while warm and run `git mq submit --replaces <id> --wait`, or `git mq cancel <id>` (cascades to anything stacked on it). If it says `parent ... cancelled/abandoned`, your stack lost its base: restack and submit fresh, or drop it.
-5. Stacked on someone else's failure? Keep waiting: your item stays queued (blocked) and lands automatically once they fix it. If their owner window lapses, your waiter reaps it and you get `parent ... abandoned`.
+1. Before editing, check `git mq status`, `git mq wt dag`, and `git mq failures` to see active work, avoid file collisions, or stack with `--from` / `--after`.
+2. Keep the primary root checkout for coordination only (`status`, `wt`, `claim`). Create a leased worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`) for all edits, builds, tests, and commits.
+3. Submit with `git mq submit --wait` (add `--drain` if `auto_drain = false`). For stacked submits, run `git mq submit` then `git mq watch <id>`.
+4. On exit `0`, your commit landed. On exit `1`, read the `<= 2 KB` failure card. If it is your failure, fix it in the warm worktree and run `git mq submit --replaces <id> --wait`, or withdraw it with `git mq cancel <id>`.
+5. If stacked `--after` someone else's failure, keep waiting: your item stays queued and verifies once they replace it, or fails with `parent ... abandoned` if their `owner_ttl_secs` window expires.
 6. Run `git mq sync` to stay rebased on `main`.
 ```
 
-For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp` (includes `mq_submit`, `mq_status`, `mq_impact`, `mq_claim`, and `mq_wt_*`).
+For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp` (exposes `mq_submit`, `mq_status`, `mq_impact`, `mq_stats`, `mq_claim`, and `mq_wt_*`).
 
 ## When a batch fails
 
-1. `git-mq` bisects the batch, lands every passing branch onto `main`, and isolates the single commit that broke. With `[impact]` and `failed_targets` (or `summary_format = "bazel_bep"`), it partitions `(innocent, suspects)` and fast-quarantines independent sole culprits while still verifying every innocent commit before landing.
-2. The failing commit moves to `refs/mq/failed/<id>` with a `<= 2 KB` JSON card so the fixer never reads megabytes of CI logs:
+1. `git-mq` splits the batch, lands passing commits onto `main`, and isolates the commit that broke. When `[impact]` and `failed_targets` (or `summary_format = "bazel_bep"`) identify a single independent suspect, `git-mq` quarantines that suspect right away and runs one verify pass over the remaining items before landing them.
+2. Failed items move to `refs/mq/failed/<id>` with a `<= 2 KB` JSON error card:
 
 ```json
 {
@@ -77,11 +76,11 @@ For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp` (includes `mq_su
 }
 ```
 
-3. The submitter owns the failure (see [Stacks & ownership](#stacks--ownership)): `git mq submit --wait` exits `1` with the card straight to the warm submitter. A configured `[hooks] on_fail` fixer (`git mq fix <id>`) may act as the submitter's delegate while the owner window is open; `git mq claim --next` never takes a failure from a live owner.
+3. The submitter owns the failure during `owner_ttl_secs` (default `1800`s; see [Stacks & ownership](#stacks--ownership)). `git mq submit --wait` returns exit `1` with the card to the submitter. An optional `[hooks] on_fail` command (`git mq fix <id>`) may run on their behalf, while `git mq claim --next` only picks up abandoned or expired items.
 
 ## Stacks & ownership
 
-Every outcome has an owner. A failed item is **quarantined and owned by its submitter**, not handed to whoever claims it next. Model-checked in [`formal/tla/StackOwnership.tla`](formal/tla/StackOwnership.tla).
+Every quarantined item has one owner until fixed, cancelled, or reaped. Model-checked in [`formal/tla/StackOwnership.tla`](formal/tla/StackOwnership.tla).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/stacks-dark.svg">
@@ -89,36 +88,36 @@ Every outcome has an owner. A failed item is **quarantined and owned by its subm
   <img alt="git-mq submitter-accountable stacks: a failed item is quarantined and owned by its submitter, who fixes it with submit --replaces or cancels it; if the owner window lapses a waiter reaps it and its stacked descendants are cancelled. Children stacked --after a quarantined parent stay queued and land automatically once it is fixed." src="docs/stacks-light.svg" width="1060">
 </picture>
 
-- **Fix or cancel:** the owner runs `git mq submit --replaces <id>` to requeue a fix, or `git mq cancel <id>` to withdraw it. Working in the item's worktree or `git mq claim <id>` extends the owner window (`[queue] owner_ttl_secs`, default 1800). Ownership can be extended or handed off by explicit id, never revived after it lapses.
-- **Stacks wait, they don't churn:** items submitted `--after` a quarantined parent stay queued (`git mq status` lists them under `blocked`). No dep-failed, no retry, no restack: `--replaces` rewires them onto the fix and they verify automatically, in the same batch if possible. Bisect defers them while unrelated items keep landing.
-- **No orphans:** if the owner window lapses while someone is blocked on it, that waiter reaps it: the parent becomes `abandoned` and every unlanded descendant is cancelled, so each affected submitter gets an answer. A failure nobody waits on is left alone.
-- **Waiters drive progress:** `submit --wait` / `watch` keep a drain running when something is ready and reap expired owners, so no background daemon is required.
+- **Fix or cancel:** run `git mq submit --replaces <id>` to requeue a fix, or `git mq cancel <id>` to withdraw it. Editing inside the worktree or running `git mq claim <id>` renews the owner TTL (`[queue] owner_ttl_secs`). Ownership can be extended or transferred explicitly by ID, never revived after expiration.
+- **Blocked children hold in queue:** items submitted `--after` a quarantined parent wait under `blocked` in `git mq status`. When the parent submits `--replaces`, children retarget and verify automatically. During bisect, unrelated siblings continue landing while blocked dependents hold.
+- **Expired owners:** if the owner TTL expires while another item is waiting `--after` it, the waiter marks the parent `abandoned` and cancels unlanded descendants so blocked submitters unblock. Failures with no waiters stay quarantined.
+- **No daemon needed:** `submit --wait` and `watch` drive draining and expiry checks automatically while work is queued.
 
 ## Stacked worktrees (optional)
 
-If you manage worktrees yourself, skip this. `git mq worktree` (short alias: `git mq wt`) does nothing unless you use it.
+`git mq worktree` (`git mq wt`) is optional; if you manage Git worktrees yourself, you can ignore it.
 
 ```sh
-git mq wt new api --from auth                 # branch off auth; guaranteed to land after auth
-git mq wt dag                                # see live worktrees, slots, dependencies, and queue state
-git mq wt rm auth --archive                  # snapshot dirty work to a Git ref, then park/remove
+git mq wt new api --from auth                 # branch off auth and add `--after auth`
+git mq wt dag                                # show worktree slots, dependencies, and queue state
+git mq wt rm auth --archive                  # snapshot dirty work to refs/mq/archived/<name>, then remove/park
 ```
 
-- **Parent rewrites don't break children:** `git mq sync` rebases stacked worktrees cleanly via `--onto` even if `auth` amends or runs `git reset`. Multiple `--from` flags work too (e.g. `--from auth --from db`).
-- **Worktrees don't pile up on disk:** clean worktrees are removed automatically when their commit lands (running `[hooks] on_prune` to drop Bazel/Cargo caches). Expired empty leases are deleted automatically; expired dirty ones show up as salvage cards in `git mq claim --next` (salvage is a fresh submission, never a revival of a reaped item).
-- Use `git mq worktree renew` for long tasks and `git mq worktree adopt --scan` to clean up pre-existing worktrees.
+- **Parent rewrites:** `git mq sync` uses `git rebase --onto` from stored cut-points (`refs/mq/base/*`) even if `auth` amends or resets. Repeated `--from` flags create an octopus merge-base (`--from auth --from db`).
+- **Automatic cleanup:** clean worktrees are removed (or reset into a warm slot) after landing and run `[hooks] on_prune`. Expired empty leases are deleted; expired dirty worktrees become claimable error cards in `git mq claim --next`.
+- Use `git mq wt renew` to extend long tasks and `git mq wt adopt --scan` to clean up unmanaged worktrees.
 
-### Warm pooled worktrees (`pool_size`)
+### Warm worktree pool (`pool_size`)
 
-Build systems that key caches or daemons by workspace path (Bazel Skyframe output bases, Cargo `target/`, Buck2, CMake, Node) normally cold-start in every fresh worktree. Set `pool_size` under `[worktrees]` to recycle a fixed pool of warm worktree directories (`<dir>/wt-slot-1` .. `wt-slot-N`) across tasks:
+Build tools that key caches by workspace path (Bazel, Cargo `target/`, Buck2, CMake, Node) cold-start in fresh directories. Setting `pool_size` under `[worktrees]` reuses `<dir>/wt-slot-1` .. `wt-slot-N` across tasks:
 
-- **Task-named symlink aliases:** `git mq wt new feat-auth` creates a symlink `<dir>/feat-auth -> wt-slot-1` (on Unix) and displays `slot=wt-slot-1` alongside the alias path in `wt new`, `wt dag`, and `git mq ui`. Humans and agents navigate `<dir>/feat-auth`, while build tools resolve the stable `wt-slot-1` path and keep their analysis cache and daemon warm.
-- **Cache-preserving parking:** When a slotted worktree lands, is removed via `wt rm` (after `--archive` if dirty), or expires empty, `git-mq` deletes the alias symlink, detaches the slot cleanly via `git clean -fd`, and skips `[hooks] on_prune`. Gitignored build caches inside the worktree (`target/`, `node_modules/`, `build/`) stay warm by default; set `clean_ignored = true` if you want `git clean -fdx` instead.
-- **Dirty-slot safety & overflow:** Unlanded/dirty (`Claimable`) slots are never overwritten or recycled until claimed, archived, or discarded. If all slots are occupied, `git mq wt new` overflows seamlessly to an ephemeral `<dir>/<slug>` directory.
+- **Task symlinks:** `git mq wt new feat-auth` creates a symlink `<dir>/feat-auth -> wt-slot-1` (Unix) and shows `slot=wt-slot-1` in `wt new`, `wt dag`, and `git mq ui`. Agents work under `<dir>/feat-auth` while build tools keep using the stable `wt-slot-1` path.
+- **Cache reuse on release:** when a slotted worktree lands, is removed cleanly with `wt rm`, or expires empty, `git-mq` deletes the symlink, cleans tracked/untracked files (`git clean -fd`), and skips `[hooks] on_prune`. Ignored build directories (`target/`, `node_modules/`, `build/`) stay intact unless `clean_ignored = true` is set (`git clean -fdx`).
+- **Overflow:** unlanded or dirty (`Claimable`) slots are never reused until resolved. When every slot is busy, `wt new` falls back to `<dir>/<slug>`.
 
 ## Config (`.mq.toml`)
 
-`git-mq` reads `.mq.toml` from the target branch commit, so a candidate branch cannot weaken checks to get itself merged.
+`git-mq` loads `.mq.toml` from the target branch commit so candidate branches cannot weaken gates.
 
 ```toml
 [queue]
@@ -126,30 +125,30 @@ target_branch = "auto"
 batch_size = 4
 adaptive_batch = true
 auto_drain = true       # git mq init default; set false when running a separate `git mq drain` daemon
-coalesce_secs = 10      # optional: wait briefly when idle so burst submits batch together
-owner_ttl_secs = 1800   # how long a submitter owns its quarantined item before blocked waiters may reap it
+coalesce_secs = 10      # wait briefly when idle so concurrent submits batch together
+owner_ttl_secs = 1800   # seconds a submitter owns a quarantined item before blocked waiters may reap it
 direct_push = "block"   # enforced by `git mq hook install` ("block", "block_during_drain", "allow")
 
 [worktrees]
 dir = ".worktrees"
-pool_size = 4           # optional: recycle wt-slot-1..4 with <dir>/<slug> task symlinks (0 = off)
+pool_size = 4           # reuse wt-slot-1..4 with <dir>/<slug> task symlinks (0 = off)
 slot_prefix = "wt-slot-"
-clean_ignored = false   # keep gitignored build caches (target/, node_modules/) warm across reuses
+clean_ignored = false   # keep ignored build directories warm across slot reuse
 default_ttl_secs = 1800
-protect = []            # worktree names/paths never auto-reaped by `wt adopt --scan`
+protect = []            # worktree names/paths excluded from `wt adopt --scan`
 
 [[gates]]
 name = "test"
 run = "cargo test"
 paths = ["src/**", "tests/**", "Cargo.toml"]
-retry_exit_codes = [34, 36, 75]   # retry transient build-farm blips instead of bisecting
-retry_patterns = ["Operation timed out", "UNAVAILABLE"]   # also retry matching transient log lines
+retry_exit_codes = [34, 36, 75]   # retry transient infrastructure exit codes instead of bisecting
+retry_patterns = ["Operation timed out", "UNAVAILABLE"]   # retry matching transient log lines
 max_retries = 2
 ```
 
-### Graph-aware scoping (`[impact]`)
+### Build-graph scoping (`[impact]`)
 
-For monorepos or multi-target builds (such as Bazel), add an `[impact]` analyzer so `git-mq` verifies only affected targets and uses `failed_targets` for scope-guided blame:
+To test only affected targets on each commit and enable target-level bisect:
 
 ```toml
 [impact]
@@ -159,22 +158,22 @@ universe = ["//...", "//rbe:verify_matrix"]
 [[gates]]
 name = "verify"
 run = 'bazel test --config=rbe-verify --build_event_json_file="$MQ_SUMMARY_JSON" --target_pattern_file="$MQ_VERIFY_TARGETS_FILE"'
-scope = "impact"                           # sets MQ_VERIFY_MODE=scoped|full and MQ_VERIFY_TARGETS_FILE
-summary_format = "bazel_bep"               # harvests failed_targets/passed_targets natively from Bazel BEP
+scope = "impact"                           # writes target list to MQ_VERIFY_TARGETS_FILE and sets MQ_VERIFY_MODE
+summary_format = "bazel_bep"               # reads failed_targets/passed_targets from Bazel BEP JSON
 ```
 
-The built-in `bazel` driver reads Bazel tags directly (`mq-barrier`, `mq-always-verify`, `mq-ignore-affected`), resolves `.bzl` loads via `rbuildfiles(...)`, scans `MODULE.bazel` inputs, and fails closed to `barrier` (`MQ_VERIFY_MODE=full`) on any graph edit, error, or timeout. Custom build systems can set `cmd` instead (reads `{schema_version, base_sha, changes}` on stdin, returns `{schema_version, results}` on stdout).
+The built-in `bazel` driver reads Bazel tags (`mq-barrier`, `mq-always-verify`, `mq-ignore-affected`), expands explicit `universe` suites via `tests(...)`, and falls back to `MQ_VERIFY_MODE=full` whenever a commit edits `BUILD`/`BUILD.bazel`/`*.bzl`/`MODULE.bazel`/`.bazelrc`, touches a `MODULE.bazel`-referenced input, hits an `mq-barrier` target, or fails/times out. Custom build systems can configure `cmd` instead (reads `{schema_version, base_sha, changes}` on stdin and writes `{schema_version, results}` on stdout).
 
-Gates are plain shell commands, so pointing one at Bazel RBE, Buck2, or a remote test cluster verifies whole batches in parallel while keeping the local runner's analysis cache warm.
+Gates run as plain shell commands, so pointing one at Bazel RBE, Buck2, or a remote test cluster tests whole batches in parallel with a warm local analysis cache.
 
-- **Pre-push break-glass:** `git mq hook install` blocks direct pushes to `main` across all worktrees while letting `drain`, feature branches, and `refs/mq/*` through. Set `GIT_MQ_ALLOW_DIRECT_PUSH=1` for an idle override (`GIT_MQ_FORCE_DIRECT_PUSH=1` during an active drain).
-- **Remote mode (experimental):** By default (`queue_sync = "local"`), `refs/mq/*` stays local and offline. Setting `queue_sync = "remote"` syncs queue/failure/claim refs over `origin` so multiple machines can feed one runner (~300–800 ms submit latency; cards remain local). See [PR #1](https://github.com/stefanpenner/git-mq/pull/1) for the multi-machine RFC.
-- **How state is stored:** Queue refs (`refs/mq/{queue,failed,claimed}/*`), worktree cut-points (`refs/mq/base/*`), and lossless archives (`refs/mq/archived/*`) live in standard Git refs; local metadata lives in `.git/mq/`.
+- **Pre-push guard:** `git mq hook install` blocks direct pushes to `main` across worktrees while allowing `drain`, feature branches, and `refs/mq/*`. Set `GIT_MQ_ALLOW_DIRECT_PUSH=1` when idle (`GIT_MQ_FORCE_DIRECT_PUSH=1` during an active drain) to override.
+- **Remote sync (experimental):** `queue_sync = "local"` (default) keeps `refs/mq/*` local. Setting `queue_sync = "remote"` syncs queue, failure, and claim refs over `origin` so multiple hosts can share one runner (~300–800 ms submit latency; cards remain local). See [PR #1](https://github.com/stefanpenner/git-mq/pull/1).
+- **Storage layout:** queue refs (`refs/mq/{queue,failed,claimed}/*`), worktree cut-points (`refs/mq/base/*`), and archives (`refs/mq/archived/*`) live in Git refs; local state and logs live under `.git/mq/`.
 
 ## Formal verification
 
 - **Lean 4** (`formal/lean/MergeQueue.lean`, zero `sorry`): bisect, conservation, and truncation proofs.
-- **TLA+** (`formal/tla/`): model-checked specs for `StackOwnership` (every terminal state has an owner; stacks hold; waiters reap), `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, `WorktreeLease`, `FixerDispatch`, and `CancelReplacePrune`.
+- **TLA+** (`formal/tla/`): model-checked specs for `StackOwnership`, `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, `WorktreeLease`, `FixerDispatch`, and `CancelReplacePrune`.
 
 Run `./formal/verify.sh` to check both.
 
