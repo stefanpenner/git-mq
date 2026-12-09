@@ -2,6 +2,9 @@
 """Benchmark git-mq orchestration overhead and modeled batch throughput.
 
 Examples:
+  # Full ~3-minute verification suite matching the README claims:
+  python3 scripts/bench.py --suite
+
   # Pure orchestration ceiling (no-op gate):
   python3 scripts/bench.py --agents 20 --commits-per-agent 5 --batch-sizes 4 16 32 64
 
@@ -132,23 +135,45 @@ def bench_batch_size(batch_size: int, n_agents: int, commits_per_agent: int, gat
         total_wall = submit_wall + drain_wall
         rate_per_min = landed / (total_wall / 60.0)
         drain_rate_per_min = landed / (drain_wall / 60.0)
+        overhead_ms = (drain_wall / landed) * 1000.0 if landed and gate_secs <= 0 else None
+        extra = f" | overhead={overhead_ms:.1f}ms/commit" if overhead_ms is not None else ""
         print(
             f"batch_size={batch_size:<2d} | agents={n_agents} landed={landed:<3d} quarantined={quarantined:<2d} | "
-            f"submit={submit_wall:5.2f}s | drain={drain_wall:5.2f}s ({batches} runs) | "
+            f"submit={submit_wall:5.2f}s | drain={drain_wall:6.2f}s ({batches} runs) | "
             f"drain_rate={drain_rate_per_min:6.1f}/min ({drain_rate_per_min*60:,.0f}/hr) | "
-            f"e2e_rate={rate_per_min:6.1f}/min ({rate_per_min*60:,.0f}/hr)",
+            f"e2e_rate={rate_per_min:6.1f}/min ({rate_per_min*60:,.0f}/hr){extra}",
             flush=True,
         )
 
 
+def run_suite():
+    print("=== 1/4: Pure orchestration overhead (gate=0s, 20 agents x 5 commits = 100) ===", flush=True)
+    for bs in [4, 16, 64]:
+        bench_batch_size(bs, 20, 5, 0.0, 0.0)
+
+    print("\n=== 2/4: Warm cache-hit gate (gate=2s, batch_size=16, 16 agents x 2 commits = 32) ===", flush=True)
+    bench_batch_size(16, 16, 2, 2.0, 0.0)
+
+    print("\n=== 3/4: Incremental warm gate (gate=15s, batch_size=16, 16 agents x 2 commits = 32) ===", flush=True)
+    bench_batch_size(16, 16, 2, 15.0, 0.0)
+
+    print("\n=== 4/4: 1-minute build gate (gate=60s, batch_size=16, 16 agents x 2 commits = 32) ===", flush=True)
+    bench_batch_size(16, 16, 2, 60.0, 0.0)
+
+
 def main():
     p = argparse.ArgumentParser(description="Benchmark git-mq orchestration overhead and batch throughput.")
+    p.add_argument("--suite", action="store_true", help="Run the ~3-minute README claim verification suite")
     p.add_argument("--agents", type=int, default=20)
     p.add_argument("--commits-per-agent", type=int, default=5)
     p.add_argument("--batch-sizes", type=int, nargs="+", default=[4, 16, 32, 64])
     p.add_argument("--gate-secs", type=float, default=0.0)
     p.add_argument("--fail-rate", type=float, default=0.0)
     args = p.parse_args()
+
+    if args.suite:
+        run_suite()
+        return
 
     print(
         f"Benchmarking git-mq: {args.agents} parallel agents x {args.commits_per_agent} commits "
