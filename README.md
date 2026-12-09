@@ -50,7 +50,7 @@ Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS
 
 ```text
 1. When planning work, inspect in-flight queue and worktrees (`git mq status`, `git mq wt dag`, `git mq failures`, and touched files in active/queued/quarantined worktrees) to see how your plan or in-flight work should adapt (avoid collisions, sequence/stack with `--from` / `--after`, claim overlapping work, or land conflict-free prerequisites first).
-2. Create or work in a clean worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`) and commit changes.
+2. Keep the primary root checkout strictly coordination-only (`git mq status`, `git mq wt`, `git mq claim`) — create or work in a clean leased worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`), and run all file edits, builds, tests, and commits there so root never contends on build locks or dirty trees.
 3. Run `git mq submit --wait` (directly or via a watcher subagent/agent; add `--drain` if `auto_drain = false`). For stacked submits, use `git mq submit` then `git mq watch <id>`.
 4. On exit `0`, your commit landed. On exit `1` (quarantined), inspect the returned `<= 2 KB` failure card, fix it while the worktree is warm, and run `git mq submit --replaces <id> --wait` (or `git mq discard <id>`). While waited/watched, `git mq fix` defers to you.
 5. Run `git mq sync` to stay rebased on `main`.
