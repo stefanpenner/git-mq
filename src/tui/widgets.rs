@@ -306,8 +306,13 @@ fn render_stack_row<'a>(
             LeaseState::Reaped => ("·", GRAY),
         }
     };
-    let folder = compact_path(&node.path);
-    let mut tag = format!("  {}  {folder}", node.state.as_str());
+    let folder = compact_path(node.display_path());
+    let slot = node
+        .slot
+        .as_deref()
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default();
+    let mut tag = format!("  {}{slot}  {folder}", node.state.as_str());
     if node.expired && !node.landed {
         tag.push_str(" · expired");
     }
@@ -488,7 +493,7 @@ fn render_stack_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, node: &
         ]),
         Line::from(vec![
             Span::styled(" folder: ", Style::default().fg(GRAY)),
-            Span::styled(compact_path(&node.path), Style::default().fg(BLUE)),
+            Span::styled(compact_path(node.display_path()), Style::default().fg(BLUE)),
             Span::styled("  [y] yank", Style::default().fg(GRAY)),
         ]),
         Line::from(vec![
@@ -496,6 +501,15 @@ fn render_stack_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, node: &
             Span::styled(node.branch.clone(), Style::default().fg(PURPLE)),
         ]),
     ];
+    if let Some(ref slot) = node.slot {
+        lines.push(Line::from(vec![
+            Span::styled(" slot:   ", Style::default().fg(GRAY)),
+            Span::styled(
+                format!("{slot} ({})", compact_path(&node.path)),
+                Style::default().fg(OFF_WHITE),
+            ),
+        ]));
+    }
 
     if !node.from.is_empty() {
         lines.push(Line::from(vec![
@@ -831,6 +845,7 @@ mod tests {
                         queue_state: None,
                         failure_id: None,
                         slot: None,
+                        alias_path: None,
                     },
                     DagNode {
                         name: "api".into(),
@@ -851,6 +866,7 @@ mod tests {
                         queue_state: None,
                         failure_id: None,
                         slot: None,
+                        alias_path: None,
                     },
                 ],
                 ..Default::default()

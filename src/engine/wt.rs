@@ -86,6 +86,14 @@ pub struct WorktreeLease {
     pub archive_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_path: Option<String>,
+}
+
+impl WorktreeLease {
+    pub fn display_path(&self) -> &str {
+        self.alias_path.as_deref().unwrap_or(&self.path)
+    }
 }
 
 /// Options for `git mq wt new`.
@@ -150,6 +158,14 @@ pub struct DagNode {
     pub failure_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_path: Option<String>,
+}
+
+impl DagNode {
+    pub fn display_path(&self) -> &str {
+        self.alias_path.as_deref().unwrap_or(&self.path)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -574,9 +590,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
 
     let branch = format!("wt/{}", opts.name);
     if slot_name.is_some() && wt_path.join(".git").exists() {
-        run_git(&wt_path, &["reset", "--hard"])
-            .with_context(|| format!("failed to reset parked slot '{}'", wt_path.display()))?;
-        run_git(&wt_path, &["clean", "-fdx"])
+        clean_slot_worktree(&wt_path, cfg.worktrees.clean_ignored)
             .with_context(|| format!("failed to clean parked slot '{}'", wt_path.display()))?;
         run_git(&wt_path, &["checkout", "--force", "-B", &branch, &base_sha])
             .with_context(|| format!("failed to checkout '{}' in slot '{}'", opts.name, wt_path.display()))?;
@@ -601,6 +615,9 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
     }
 
     let canonical_path = canonicalize_best_effort(&wt_path);
+    let alias_path = slot_name
+        .as_deref()
+        .and_then(|sname| create_slot_alias_symlink(&main_root, &cfg, &opts.name, sname));
     let base_ref = base_ref_name(&opts.name);
     repo.update_local_ref(&base_ref, &base_sha)?;
 
@@ -637,6 +654,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         failure_id: None,
         archive_ref: None,
         slot: slot_name,
+        alias_path,
     };
 
     {
@@ -664,13 +682,13 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
             batch_number: None,
             sha: Some(base_sha.clone()),
             duration_secs: None,
-            detail: Some(format!("path={} ttl={}s", lease.path, ttl)),
+            detail: Some(format!("path={} ttl={}s", lease.display_path(), ttl)),
         },
     );
 
     let next_action = format!(
         "Work in {}, commit changes, and run `git mq submit --wait` (directly or via a watcher subagent/agent) to land or receive a <=2 KB failure card on quarantine.",
-        lease.path
+        lease.display_path()
     );
     crate::engine::metrics::record(
         &crate::engine::metrics::repo_metrics_path(&paths.root),
@@ -828,6 +846,7 @@ pub fn wt_dag(repo: &GitRepo, paths: &MqPaths) -> Result<DagReport> {
             queue_state,
             failure_id: l.failure_id.clone(),
             slot: l.slot.clone(),
+            alias_path: l.alias_path.clone(),
         });
     }
 
@@ -862,15 +881,21 @@ pub fn format_dag_human(rep: &DagReport) -> String {
             .map(|s| format!(" mq={s}"))
             .unwrap_or_default();
         let exp = if n.expired { " EXPIRED" } else { "" };
+        let slot = n
+            .slot
+            .as_deref()
+            .map(|s| format!(" slot={s}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "{} [{}]{}{}{}{} ({})",
+            "{} [{}]{}{}{}{}{} ({})",
             n.name,
             n.state.as_str(),
             deps,
             owner,
+            slot,
             q,
             exp,
-            n.path
+            n.display_path()
         ));
     }
     if !rep.claimable.is_empty() {
@@ -1050,6 +1075,7 @@ pub fn wt_adopt_single(
         failure_id: None,
         archive_ref: None,
         slot: None,
+        alias_path: None,
     };
 
     let _lock = StateLock::acquire_blocking(paths)?;
@@ -1193,6 +1219,7 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             failure_id: Some(wt_card_id(&name)),
             archive_ref: None,
             slot: None,
+            alias_path: None,
         };
 
         {
@@ -1956,7 +1983,70 @@ fn allocate_free_slot_unlocked(
     None
 }
 
+fn clean_slot_worktree(wt_path: &Path, clean_ignored: bool) -> Result<()> {
+    run_git(wt_path, &["reset", "--hard"])?;
+    let clean_flag = if clean_ignored { "-fdx" } else { "-fd" };
+    run_git(wt_path, &["clean", clean_flag])?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_slot_alias_symlink(
+    main_root: &Path,
+    cfg: &MqConfig,
+    lease_name: &str,
+    slot_name: &str,
+) -> Option<String> {
+    if lease_name == slot_name {
+        return None;
+    }
+    let dir_canon = canonicalize_best_effort(&main_root.join(&cfg.worktrees.dir));
+    let alias = dir_canon.join(lease_name);
+    if is_pool_slot_path(&alias, main_root, cfg) {
+        return None;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&alias) {
+        if meta.file_type().is_symlink() {
+            let points_to_slot = fs::read_link(&alias)
+                .ok()
+                .and_then(|t| t.to_str().map(|s| s.starts_with(effective_slot_prefix(cfg))))
+                .unwrap_or(false);
+            if points_to_slot {
+                let _ = fs::remove_file(&alias);
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    std::os::unix::fs::symlink(slot_name, &alias)
+        .ok()
+        .map(|()| alias.display().to_string())
+}
+
+#[cfg(not(unix))]
+fn create_slot_alias_symlink(
+    _main_root: &Path,
+    _cfg: &MqConfig,
+    _lease_name: &str,
+    _slot_name: &str,
+) -> Option<String> {
+    None
+}
+
+fn remove_slot_alias_symlink(lease: &WorktreeLease) {
+    let Some(ref alias) = lease.alias_path else {
+        return;
+    };
+    let p = Path::new(alias);
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = fs::remove_file(p);
+    }
+}
+
 fn clean_lease_refs(repo: &GitRepo, paths: &MqPaths, main_root: &Path, lease: &WorktreeLease) {
+    remove_slot_alias_symlink(lease);
     repo.delete_local_ref(&base_ref_name(&lease.name));
     if lease.branch.starts_with("wt/") {
         let _ = run_git(main_root, &["branch", "-D", &lease.branch]);
@@ -1969,6 +2059,7 @@ fn clean_lease_refs(repo: &GitRepo, paths: &MqPaths, main_root: &Path, lease: &W
 fn park_slot_and_clean_refs(
     repo: &GitRepo,
     paths: &MqPaths,
+    cfg: &MqConfig,
     main_root: &Path,
     lease: &WorktreeLease,
     target_sha: &str,
@@ -1977,8 +2068,7 @@ fn park_slot_and_clean_refs(
     if target_sha.is_empty() || !wt_path.join(".git").exists() {
         return false;
     }
-    let ok = run_git(wt_path, &["reset", "--hard"]).is_ok()
-        && run_git(wt_path, &["clean", "-fdx"]).is_ok()
+    let ok = clean_slot_worktree(wt_path, cfg.worktrees.clean_ignored).is_ok()
         && run_git(
             wt_path,
             &["checkout", "--detach", "--force", target_sha],
@@ -2001,7 +2091,7 @@ fn reap_or_park_worktree_and_refs(
 ) -> bool {
     if lease.slot.is_some()
         && is_pool_slot_path(Path::new(&lease.path), main_root, cfg)
-        && park_slot_and_clean_refs(repo, paths, main_root, lease, target_sha)
+        && park_slot_and_clean_refs(repo, paths, cfg, main_root, lease, target_sha)
     {
         return true;
     }
@@ -2233,11 +2323,48 @@ mod tests {
             failure_id: None,
             archive_ref: None,
             slot: None,
+            alias_path: None,
         };
         let leases = vec![mk("a", &[]), mk("b", &["a"])];
         assert!(would_introduce_cycle(&leases, "c", &["c".into()]));
         assert!(!would_introduce_cycle(&leases, "c", &["a".into(), "b".into()]));
         let cyclic = vec![mk("a", &["b"]), mk("b", &["c"])];
         assert!(would_introduce_cycle(&cyclic, "c", &["a".into()]));
+    }
+
+    #[test]
+    fn format_dag_human_shows_slot_and_alias_path() {
+        let rep = DagReport {
+            nodes: vec![DagNode {
+                name: "feat-auth".into(),
+                state: LeaseState::Active,
+                landed: false,
+                archived: false,
+                path: "/repo/local/wt-slot-1".into(),
+                branch: "wt/feat-auth".into(),
+                from: vec![],
+                deps: vec![],
+                dependents: vec![],
+                owner: Some("dev".into()),
+                session: None,
+                origin_session: None,
+                expires_at: 0,
+                expired: false,
+                submitted_item_id: None,
+                queue_state: None,
+                failure_id: None,
+                slot: Some("wt-slot-1".into()),
+                alias_path: Some("/repo/local/feat-auth".into()),
+            }],
+            edges: vec![],
+            claimable: vec![],
+            ready: vec!["feat-auth".into()],
+        };
+        let rendered = format_dag_human(&rep);
+        assert!(rendered.contains("slot=wt-slot-1"), "rendered={rendered}");
+        assert!(
+            rendered.contains("(/repo/local/feat-auth)"),
+            "rendered={rendered}"
+        );
     }
 }

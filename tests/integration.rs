@@ -3161,3 +3161,120 @@ run = "true"
     assert_eq!(w_d["lease"]["slot"], "wt-slot-1");
     assert_eq!(PathBuf::from(w_d["lease"]["path"].as_str().unwrap()), p_a);
 }
+
+#[test]
+fn t33_wt_slot_pool_alias_symlinks_and_clean_ignored() {
+    // 1. Default `clean_ignored = false` preserves gitignored build caches across park & reuse,
+    //    while removing untracked files, and creates task-named symlink aliases on Unix.
+    let cfg_keep = r#"
+[queue]
+batch_size = 4
+
+[worktrees]
+dir = ".worktrees"
+pool_size = 2
+
+[[gates]]
+name = "ok"
+run = "true"
+"#;
+    let f = TestRepo::new(cfg_keep);
+    fs::write(f.work.join(".gitignore"), "target/\n").unwrap();
+    git(&f.work, &["add", ".gitignore"]);
+    git(&f.work, &["commit", "-m", "ignore target"]);
+    git(&f.work, &["push", "origin", "main"]);
+
+    // Pre-create an unrelated real directory at .worktrees/keep-dir to ensure alias logic never touches it.
+    let real_user_dir = f.work.join(".worktrees/keep-dir");
+    fs::create_dir_all(&real_user_dir).unwrap();
+    fs::write(real_user_dir.join("note.txt"), "user\n").unwrap();
+
+    let wt1 = f.mq_json(&["wt", "new", "feat-alpha", "--owner", "dev1"]);
+    let p_slot = PathBuf::from(wt1["lease"]["path"].as_str().unwrap());
+    let alias1 = PathBuf::from(
+        wt1["lease"]["alias_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected alias_path in wt1={wt1}")),
+    );
+    assert_eq!(wt1["lease"]["slot"], "wt-slot-1");
+    assert_eq!(alias1.file_name().unwrap().to_str().unwrap(), "feat-alpha");
+    assert!(fs::symlink_metadata(&alias1).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_link(&alias1).unwrap(), PathBuf::from("wt-slot-1"));
+
+    // `wt dag` JSON includes `slot` and the task-named `alias_path`.
+    let dag = f.mq_json(&["wt", "dag"]);
+    assert_eq!(dag["nodes"][0]["slot"], "wt-slot-1", "dag={dag}");
+    assert_eq!(dag["nodes"][0]["alias_path"], alias1.display().to_string(), "dag={dag}");
+
+    // Write a gitignored cache file, commit feat.txt, and submit FROM the symlink!
+    // Because target/ is gitignored, the worktree is clean for submit & safe_to_reap.
+    fs::create_dir_all(alias1.join("target")).unwrap();
+    fs::write(alias1.join("target/cached.o"), "warm-cache\n").unwrap();
+    fs::write(alias1.join("feat.txt"), "alpha\n").unwrap();
+    git(&alias1, &["add", "feat.txt"]);
+    git(&alias1, &["commit", "-m", "feat alpha"]);
+    let sub = mq_json_in(&alias1, &["--json", "submit"]);
+    assert_eq!(sub["lease_id"], "feat-alpha");
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"], serde_json::json!([sub["id"].as_str().unwrap()]));
+
+    // Landing removes alias symlink and PRESERVES gitignored target/cached.o!
+    assert!(fs::symlink_metadata(&alias1).is_err(), "alias symlink must be removed on land");
+    assert_eq!(
+        fs::read_to_string(p_slot.join("target/cached.o")).unwrap(),
+        "warm-cache\n"
+    );
+
+    // Reusing the slot for feat-beta still sees target/cached.o and creates feat-beta -> wt-slot-1.
+    // Adding an untracked file and parking via `wt rm --force` cleans scratch.tmp (`-fd`) while keeping target/cached.o.
+    let wt2 = f.mq_json(&["wt", "new", "feat-beta"]);
+    let alias2 = PathBuf::from(wt2["lease"]["alias_path"].as_str().unwrap());
+    assert_eq!(alias2.file_name().unwrap().to_str().unwrap(), "feat-beta");
+    assert_eq!(
+        fs::read_to_string(alias2.join("target/cached.o")).unwrap(),
+        "warm-cache\n"
+    );
+    fs::write(alias2.join("scratch.tmp"), "untracked-temp\n").unwrap();
+    let rm2 = f.mq_json(&["wt", "rm", "feat-beta", "--force"]);
+    assert!(
+        fs::symlink_metadata(&alias2).is_err(),
+        "alias2 symlink must be removed on force rm; rm2={rm2} wt2={wt2}"
+    );
+    assert!(!p_slot.join("scratch.tmp").exists(), "untracked scratch.tmp must be cleaned");
+    assert_eq!(
+        fs::read_to_string(p_slot.join("target/cached.o")).unwrap(),
+        "warm-cache\n"
+    );
+
+    // Pre-existing real directory at .worktrees/keep-dir must never be overwritten or deleted!
+    let wt_keep = f.mq_json(&["wt", "new", "keep-dir"]);
+    assert!(wt_keep["lease"]["alias_path"].is_null(), "wt_keep={wt_keep}");
+    assert!(real_user_dir.is_dir() && !fs::symlink_metadata(&real_user_dir).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(real_user_dir.join("note.txt")).unwrap(), "user\n");
+    let _ = f.mq_json(&["wt", "rm", "keep-dir"]);
+    assert!(real_user_dir.join("note.txt").exists());
+
+    // 2. Setting `clean_ignored = true` wipes gitignored files on park (`git clean -fdx`).
+    let cfg_wipe = r#"
+[queue]
+batch_size = 4
+
+[worktrees]
+dir = ".worktrees"
+pool_size = 2
+clean_ignored = true
+"#;
+    git(&f.work, &["pull", "--ff-only", "origin", "main"]);
+    fs::write(f.work.join(".mq.toml"), cfg_wipe).unwrap();
+    git(&f.work, &["add", ".mq.toml"]);
+    git(&f.work, &["commit", "-m", "enable clean_ignored"]);
+    git(&f.work, &["push", "origin", "main"]);
+
+    let wt3 = f.mq_json(&["wt", "new", "feat-wipe"]);
+    let alias3 = PathBuf::from(wt3["lease"]["alias_path"].as_str().unwrap());
+    fs::create_dir_all(alias3.join("target")).unwrap();
+    fs::write(alias3.join("target/wipe_me.o"), "ephemeral\n").unwrap();
+    assert!(alias3.join("target/wipe_me.o").exists());
+    let _ = f.mq_json(&["wt", "rm", "feat-wipe"]);
+    assert!(!p_slot.join("target/wipe_me.o").exists(), "clean_ignored=true must remove target/wipe_me.o");
+}

@@ -948,10 +948,17 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
                 },
             )?;
             emit(&rep, json, || {
+                let slot_note = rep
+                    .lease
+                    .slot
+                    .as_deref()
+                    .map(|s| format!("slot={s} "))
+                    .unwrap_or_default();
                 format!(
-                    "created lease '{}' at {} (branch={} base={} deps=[{}])\nnext: {}",
+                    "created lease '{}' at {} ({}branch={} base={} deps=[{}])\nnext: {}",
                     rep.lease.name,
-                    rep.lease.path,
+                    rep.lease.display_path(),
+                    slot_note,
                     rep.lease.branch,
                     &rep.base_sha[..8.min(rep.base_sha.len())],
                     rep.lease.deps.join(", "),

@@ -65,7 +65,8 @@ impl AppState {
             .filter(|(n, _, _, _)| {
                 n.name.to_lowercase().contains(&query)
                     || n.branch.to_lowercase().contains(&query)
-                    || n.path.to_lowercase().contains(&query)
+                    || n.display_path().to_lowercase().contains(&query)
+                    || n.slot.as_deref().is_some_and(|s| s.to_lowercase().contains(&query))
             })
             .collect()
     }
@@ -144,7 +145,7 @@ impl AppState {
             .find(|n| {
                 item.lease_id.as_deref() == Some(n.name.as_str()) || n.branch == item.branch
             })
-            .map(|n| n.path.as_str())
+            .map(|n| n.display_path())
     }
 }
 
@@ -405,10 +406,11 @@ fn run_loop(
                     }
                     KeyCode::Char('y') => match app.current_row() {
                         Some(SelectableRow::Stack(node)) => {
-                            app.status_msg = if copy_to_clipboard(&node.path) {
-                                format!("Copied folder: {}", node.path)
+                            let folder = node.display_path();
+                            app.status_msg = if copy_to_clipboard(folder) {
+                                format!("Copied folder: {folder}")
                             } else {
-                                format!("Folder: {}", node.path)
+                                format!("Folder: {folder}")
                             };
                         }
                         Some(SelectableRow::Item(it)) => {
@@ -425,7 +427,7 @@ fn run_loop(
                     },
                     KeyCode::Char('Y') => {
                         let folder = match app.current_row() {
-                            Some(SelectableRow::Stack(node)) => Some(node.path),
+                            Some(SelectableRow::Stack(node)) => Some(node.display_path().to_string()),
                             Some(SelectableRow::Item(it)) => app.linked_folder(&it).map(str::to_string),
                             None => None,
                         };

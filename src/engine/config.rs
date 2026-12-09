@@ -275,6 +275,7 @@ pub struct WorktreesConfig {
     pub protect: Vec<String>,
     pub pool_size: usize,
     pub slot_prefix: String,
+    pub clean_ignored: bool,
 }
 
 impl Default for WorktreesConfig {
@@ -285,6 +286,7 @@ impl Default for WorktreesConfig {
             protect: Vec::new(),
             pool_size: 0,
             slot_prefix: default_slot_prefix(),
+            clean_ignored: false,
         }
     }
 }

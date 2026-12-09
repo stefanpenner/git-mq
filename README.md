@@ -84,14 +84,22 @@ For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp` (includes `mq_su
 If you manage worktrees yourself, skip this. `git mq worktree` (short alias: `git mq wt`) does nothing unless you use it.
 
 ```sh
-git mq worktree new api --from auth         # branch off auth; guaranteed to land after auth
-git mq worktree dag                         # see live worktrees, dependencies, and queue state
-git mq worktree rm auth --archive           # snapshot dirty work to a Git ref, then delete directory
+git mq wt new api --from auth                 # branch off auth; guaranteed to land after auth
+git mq wt dag                                # see live worktrees, slots, dependencies, and queue state
+git mq wt rm auth --archive                  # snapshot dirty work to a Git ref, then park/remove
 ```
 
 - **Parent rewrites don't break children:** `git mq sync` rebases stacked worktrees cleanly via `--onto` even if `auth` amends or runs `git reset`. Multiple `--from` flags work too (e.g. `--from auth --from db`).
 - **Worktrees don't pile up on disk:** clean worktrees are removed automatically when their commit lands (running `[hooks] on_prune` to drop Bazel/Cargo caches). Expired empty leases are deleted automatically; expired dirty ones show up as error cards in `git mq claim --next`.
 - Use `git mq worktree renew` for long tasks and `git mq worktree adopt --scan` to clean up pre-existing worktrees.
+
+### Warm pooled worktrees (`pool_size`)
+
+Build systems that key caches or daemons by workspace path (Bazel Skyframe output bases, Cargo `target/`, Buck2, CMake, Node) normally cold-start in every fresh worktree. Set `pool_size` under `[worktrees]` to recycle a fixed pool of warm worktree directories (`<dir>/wt-slot-1` .. `wt-slot-N`) across tasks:
+
+- **Task-named symlink aliases:** `git mq wt new feat-auth` creates a symlink `<dir>/feat-auth -> wt-slot-1` (on Unix) and displays `slot=wt-slot-1` alongside the alias path in `wt new`, `wt dag`, and `git mq ui`. Humans and agents navigate `<dir>/feat-auth`, while build tools resolve the stable `wt-slot-1` path and keep their analysis cache and daemon warm.
+- **Cache-preserving parking:** When a slotted worktree lands, is removed via `wt rm` (after `--archive` if dirty), or expires empty, `git-mq` deletes the alias symlink, detaches the slot cleanly via `git clean -fd`, and skips `[hooks] on_prune`. Gitignored build caches inside the worktree (`target/`, `node_modules/`, `build/`) stay warm by default; set `clean_ignored = true` if you want `git clean -fdx` instead.
+- **Dirty-slot safety & overflow:** Unlanded/dirty (`Claimable`) slots are never overwritten or recycled until claimed, archived, or discarded. If all slots are occupied, `git mq wt new` overflows seamlessly to an ephemeral `<dir>/<slug>` directory.
 
 ## Config (`.mq.toml`)
 
@@ -105,6 +113,14 @@ adaptive_batch = true
 auto_drain = true       # git mq init default; set false when running a separate `git mq drain` daemon
 coalesce_secs = 10      # optional: wait briefly when idle so burst submits batch together
 direct_push = "block"   # enforced by `git mq hook install` ("block", "block_during_drain", "allow")
+
+[worktrees]
+dir = ".worktrees"
+pool_size = 4           # optional: recycle wt-slot-1..4 with <dir>/<slug> task symlinks (0 = off)
+slot_prefix = "wt-slot-"
+clean_ignored = false   # keep gitignored build caches (target/, node_modules/) warm across reuses
+default_ttl_secs = 1800
+protect = []            # worktree names/paths never auto-reaped by `wt adopt --scan`
 
 [[gates]]
 name = "test"
