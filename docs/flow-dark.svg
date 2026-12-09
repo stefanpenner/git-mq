@@ -1,119 +1,217 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 456" width="1060" height="456" role="img" aria-label="git-mq local workflow: parallel or stacked agent worktrees submit in ~50 ms into a local Git refs queue, drain in under 200 ms onto one warm worktree running speculative batches in 2 to 90 seconds (under 2 seconds warm); passing batches push origin/main in ~1 s and clean up worktrees, failures auto-bisect in O(log n) runs into error cards claimed locally in under 10 ms">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 456" width="1060" height="456" role="img" aria-label="git-mq local workflow: parallel or stacked agent worktrees (auth, api, ui) submit in ~50 ms into /repo/.git refs/mq/queue/* inside one Local Host; git-mq drain scopes and verifies speculative batches of 4-16+ branches on one warm worktree in 2-90 s (&lt;2 s warm), optionally offloading to a remote REAPI/RBE build cluster and cache; passing commits push atomically to origin/main in ~1 s and clean up worktrees, while failures auto-bisect in O(log n) runs into &lt;= 2 KB error cards claimed in &lt;10 ms for submit --replaces.">
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
-      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; fill: #8b949e; }
-      .h2 { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; fill: #e6edf3; }
-      .body { font-size: 12.5px; font-weight: 400; fill: #8b949e; }
-      .code { font-size: 12.5px; font-weight: 600; fill: #e6edf3; }
-      .code-sm { font-size: 11.5px; font-weight: 500; fill: #8b949e; }
-      .pill { font-size: 12px; font-weight: 600; fill: #e6edf3; }
-      .edge { font-size: 12px; font-weight: 500; fill: #8b949e; }
-      .time { font-size: 10.5px; font-weight: 500; letter-spacing: 0.01em; fill: #6e7681; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; fill: #6e7681; }
+      .eyebrow-sm { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+      .title { font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .body { font-size: 11.5px; fill: #8b949e; }
+      .code { font-size: 11.5px; font-weight: 600; fill: #e6edf3; }
+      .small { font-size: 10.5px; fill: #8b949e; }
+      .pill-txt { font-size: 10px; font-weight: 700; }
     </style>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <marker id="arr-blue-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#388bfd"/>
+    </marker>
+    <marker id="arr-green-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2ea043"/>
+    </marker>
+    <marker id="arr-muted-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e7681"/>
     </marker>
-    <marker id="arrow-pass" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3fb950"/>
-    </marker>
-    <marker id="arrow-fail" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <marker id="arr-red-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f85149"/>
-    </marker>
-    <marker id="arrow-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d29922"/>
     </marker>
   </defs>
 
-  <!-- Outer frame -->
-  <rect x="0.5" y="0.5" width="1059" height="455" rx="14" fill="#0d1117" stroke="#30363d"/>
+  <rect width="1060" height="456" rx="14" fill="#0d1117"/>
 
-  <!-- Column eyebrows -->
-  <text x="134" y="38" text-anchor="middle" class="sans eyebrow">1. Agent Worktrees</text>
-  <text x="394" y="38" text-anchor="middle" class="sans eyebrow">2. Local Queue</text>
-  <text x="656" y="38" text-anchor="middle" class="sans eyebrow">3. Warm Runner</text>
-  <text x="924" y="38" text-anchor="middle" class="sans eyebrow">4. Outcome</text>
+  <!-- Zone headers -->
+  <text x="108" y="24" text-anchor="middle" class="sans eyebrow">1. Agent Worktrees</text>
+  <text x="524" y="24" text-anchor="middle" class="sans eyebrow">2. Local Host (git-mq · Warm Runner)</text>
+  <text x="949" y="24" text-anchor="middle" class="sans eyebrow">3. Remote Services</text>
 
-  <!-- 1. Agent Worktrees -->
-  <rect x="34" y="58" width="200" height="202" rx="12" fill="#161b22" stroke="#30363d"/>
+  <!-- ==================== LEFT ZONE: AGENT WORKTREES (x=20..196, y=124..414) ==================== -->
+  <rect x="20" y="124" width="176" height="290" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="34" y="146" class="sans eyebrow-sm" style="fill:#6e7681;">Parallel or Stacked</text>
 
-  <rect x="52" y="76" width="164" height="38" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="66" y="100" class="mono code">auth</text>
-  <text x="202" y="100" text-anchor="end" class="sans body">root</text>
+  <!-- Stacked worktree pills (y=158, 200, 242) -->
+  <rect x="32" y="158" width="152" height="30" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <g transform="translate(40,165) scale(0.85)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#3fb950" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#3fb950" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#3fb950" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#3fb950" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="60" y="177" class="mono code">auth</text>
+  <text x="158" y="177" text-anchor="end" class="mono" style="font-size:10px;fill:#6e7681;">root</text>
+  <circle cx="172" cy="173" r="3.6" fill="#2ea043"/>
 
-  <line x1="134" y1="114" x2="134" y2="128" stroke="#6e7681" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="50" y1="188" x2="50" y2="197" stroke="#6e7681" stroke-width="1.3" marker-end="url(#arr-muted-dark)"/>
 
-  <rect x="52" y="132" width="164" height="38" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="66" y="156" class="mono code">api</text>
-  <text x="202" y="156" text-anchor="end" class="mono code-sm">--from auth</text>
+  <rect x="32" y="200" width="152" height="30" rx="6" fill="#0d1117" stroke="#f85149" stroke-width="0.9"/>
+  <g transform="translate(40,207) scale(0.85)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#f85149" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#f85149" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#f85149" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#f85149" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="60" y="219" class="mono code">api</text>
+  <text x="158" y="219" text-anchor="end" class="mono" style="font-size:9.5px;fill:#f85149;">--from auth</text>
+  <circle cx="172" cy="215" r="3.6" fill="#f85149"/>
 
-  <line x1="134" y1="170" x2="134" y2="184" stroke="#6e7681" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <line x1="50" y1="230" x2="50" y2="239" stroke="#6e7681" stroke-width="1.3" marker-end="url(#arr-muted-dark)"/>
 
-  <rect x="52" y="188" width="164" height="38" rx="8" fill="#0d1117" stroke="#30363d"/>
-  <text x="66" y="212" class="mono code">ui</text>
-  <text x="202" y="212" text-anchor="end" class="mono code-sm">--from api</text>
+  <rect x="32" y="242" width="152" height="30" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <g transform="translate(40,249) scale(0.85)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#3fb950" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#3fb950" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#3fb950" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#3fb950" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="60" y="261" class="mono code">ui</text>
+  <text x="158" y="261" text-anchor="end" class="mono" style="font-size:9.5px;fill:#8b949e;">--from api</text>
+  <circle cx="172" cy="257" r="3.6" fill="#2ea043"/>
 
-  <text x="134" y="247" text-anchor="middle" class="sans body">parallel or stacked</text>
+  <!-- CLI submit / replace card (y=286..400) -->
+  <rect x="32" y="286" width="152" height="114" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="108" y="311" text-anchor="middle" class="mono code">git mq submit</text>
+  <text x="108" y="328" text-anchor="middle" class="mono" style="font-size:10px;fill:#6e7681;">~50 ms · --wait</text>
+  <line x1="46" y1="343" x2="170" y2="343" stroke="#30363d" stroke-width="1"/>
+  <text x="108" y="366" text-anchor="middle" class="mono" style="font-size:11px;font-weight:700;fill:#d29922;">fix → --replaces</text>
+  <text x="108" y="384" text-anchor="middle" class="mono" style="font-size:10px;fill:#6e7681;">&lt;10 ms claim</text>
 
-  <!-- Edge: Worktrees -> Local Queue -->
-  <line x1="234" y1="150" x2="306" y2="150" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow)"/>
-  <rect x="242" y="116" width="58" height="22" rx="6" fill="#21262d"/>
-  <text x="271" y="131" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#e6edf3;">submit</text>
-  <text x="271" y="168" text-anchor="middle" class="mono time">~50 ms</text>
+  <!-- ==================== CENTER ZONE: SINGLE LOCAL HOST FRAME (x=264..784, y=38..432) ==================== -->
+  <rect x="264" y="38" width="520" height="394" rx="14" fill="#11161f" stroke="#30363d" stroke-width="1.8"/>
 
-  <!-- 2. Local Queue -->
-  <rect x="310" y="92" width="168" height="116" rx="12" fill="#161b22" stroke="#30363d"/>
-  <text x="394" y="126" text-anchor="middle" class="sans h2">Git Refs Queue</text>
-  <rect x="328" y="140" width="132" height="26" rx="6" fill="#21262d"/>
-  <text x="394" y="157" text-anchor="middle" class="mono pill">refs/mq/queue/*</text>
-  <text x="394" y="190" text-anchor="middle" class="sans body">$0 · offline · ordered</text>
+  <!-- Host header bar -->
+  <g transform="translate(282,47) scale(1.0)"><rect x="2.2" y="2.4" width="11.6" height="4.8" rx="1.2" fill="none" stroke="#e6edf3" stroke-width="1.4"/><rect x="2.2" y="8.8" width="11.6" height="4.8" rx="1.2" fill="none" stroke="#e6edf3" stroke-width="1.4"/><circle cx="4.8" cy="4.8" r="0.8" fill="#e6edf3"/><circle cx="4.8" cy="11.2" r="0.8" fill="#e6edf3"/></g>
+  <text x="304" y="59" class="sans" style="font-size:12.5px;font-weight:700;letter-spacing:0.04em;fill:#e6edf3;">LOCAL HOST</text>
+  <text x="404" y="59" class="mono small" style="fill:#6e7681;">dev machine or runner</text>
 
-  <!-- Edge: Local Queue -> Warm Runner -->
-  <line x1="478" y1="150" x2="536" y2="150" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow)"/>
-  <rect x="483" y="116" width="48" height="22" rx="6" fill="#21262d"/>
-  <text x="507" y="131" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#e6edf3;">drain</text>
-  <text x="507" y="168" text-anchor="middle" class="mono time">&lt;200 ms</text>
+  <rect x="608" y="45" width="158" height="20" rx="6" fill="#21262d" stroke="#30363d" stroke-width="0.9"/>
+  <text x="687" y="58.5" text-anchor="middle" class="mono pill-txt" style="fill:#8b949e;">executor = &quot;local&quot;</text>
 
-  <!-- 3. Warm Runner -->
-  <rect x="540" y="78" width="232" height="144" rx="12" fill="#0e223d" stroke="#58a6ff" stroke-width="1.6"/>
-  <text x="656" y="112" text-anchor="middle" class="sans h2">1 Warm Worktree</text>
-  <text x="656" y="138" text-anchor="middle" class="sans body">Speculative batch: 4–16+ branches</text>
-  <text x="656" y="159" text-anchor="middle" class="sans body">Local gates, Bazel RBE, or Buck2</text>
-  <rect x="568" y="177" width="176" height="26" rx="13" fill="#0d1117" stroke="#58a6ff" stroke-opacity="0.55"/>
-  <text x="656" y="194" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#58a6ff;">2–90 s · &lt;2 s warm</text>
+  <!-- Top inside host: 1 Warm Worktree (blue execution card, x=282..766, y=86..204, h=118) -->
+  <rect x="282" y="86" width="484" height="118" rx="12" fill="#0c2d6b" stroke="#388bfd" stroke-width="1.6"/>
+  <g transform="translate(298,95) scale(0.96)"><rect x="2" y="2.8" width="12" height="10.4" rx="1.8" fill="none" stroke="#58a6ff" stroke-width="1.5"/><path d="M4.8 6.2L7.2 8 4.8 9.8M8.5 10h2.8" fill="none" stroke="#58a6ff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="320" y="106" class="sans title">1 Warm Worktree</text>
+  <rect x="626" y="94" width="126" height="19" rx="6" fill="#0d1117" stroke="#388bfd" stroke-width="0.9"/>
+  <text x="689" y="107" text-anchor="middle" class="mono pill-txt" style="fill:#58a6ff;">2–90 s · &lt;2 s warm</text>
 
-  <!-- 4a. PASS -> origin/main -->
-  <path d="M 772 116 L 818 116" fill="none" stroke="#3fb950" stroke-width="1.9" marker-end="url(#arrow-pass)"/>
-  <text x="795" y="106" text-anchor="middle" class="sans" style="font-size:12px;font-weight:600;fill:#56d364;">pass</text>
+  <!-- Two side-by-side execution boxes (y=117..165, h=48) -->
+  <rect x="296" y="117" width="224" height="48" rx="8" fill="#0d1117" stroke="#388bfd" stroke-width="1.1"/>
+  <text x="310" y="136" class="sans body" style="font-weight:700;fill:#58a6ff;">Speculative Batch</text>
+  <text x="310" y="153" class="mono small">4–16+ branches · [impact]</text>
 
-  <rect x="822" y="58" width="204" height="116" rx="12" fill="#0f291a" stroke="#3fb950" stroke-width="1.5"/>
-  <text x="924" y="90" text-anchor="middle" class="mono" style="font-size:15.5px;font-weight:700;fill:#56d364;">origin/main</text>
-  <text x="924" y="114" text-anchor="middle" class="sans" style="font-size:12.5px;fill:#56d364;">1 atomic push (verified)</text>
-  <text x="924" y="133" text-anchor="middle" class="sans" style="font-size:12.5px;fill:#56d364;">+ clean up worktrees</text>
-  <text x="924" y="157" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:#56d364;opacity:0.72;">~1 s push + cleanup</text>
+  <rect x="528" y="117" width="224" height="48" rx="8" fill="#0d1117" stroke="#388bfd" stroke-width="1.1" stroke-dasharray="4 3"/>
+  <text x="542" y="136" class="sans body" style="font-weight:700;fill:#58a6ff;">Auto-Bisect</text>
+  <text x="542" y="153" class="mono small">O(log n) · keep good PRs</text>
 
-  <!-- 4b. FAIL -> Auto-Bisect -->
-  <path d="M 772 188 L 796 188 Q 804 188 804 196 L 804 238 Q 804 246 812 246 L 818 246" fill="none" stroke="#f85149" stroke-width="1.9" marker-end="url(#arrow-fail)"/>
-  <text x="792" y="178" text-anchor="middle" class="sans" style="font-size:12px;font-weight:600;fill:#ff7b72;">fail</text>
+  <!-- Warm runner properties strip (y=174..195, 3 pills x w=146, gap=9) -->
+  <rect x="296" y="174" width="146" height="21" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <g transform="translate(305,177.5) scale(0.8)"><path d="M9 1.8L3.8 9h4.1l-.9 5.2L12.2 7H8.1Z" fill="none" stroke="#58a6ff" stroke-width="1.4" stroke-linejoin="round"/></g>
+  <text x="323" y="188" class="mono pill-txt" style="fill:#8b949e;">warm build cache</text>
 
-  <rect x="822" y="194" width="204" height="104" rx="12" fill="#2d1317" stroke="#f85149" stroke-width="1.5"/>
-  <text x="924" y="224" text-anchor="middle" class="sans" style="font-size:15px;font-weight:650;fill:#ff7b72;">Auto-Bisect</text>
-  <text x="924" y="246" text-anchor="middle" class="sans" style="font-size:12.5px;fill:#ff7b72;">land good siblings,</text>
-  <text x="924" y="264" text-anchor="middle" class="sans" style="font-size:12.5px;fill:#ff7b72;">isolate bad commit</text>
-  <text x="924" y="284" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:#ff7b72;opacity:0.72;">O(log n) runs</text>
+  <rect x="451" y="174" width="146" height="21" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <g transform="translate(460,177.5) scale(0.8)"><rect x="2" y="2.8" width="12" height="10.4" rx="1.8" fill="none" stroke="#58a6ff" stroke-width="1.5"/><path d="M4.8 6.2L7.2 8 4.8 9.8M8.5 10h2.8" fill="none" stroke="#58a6ff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="478" y="188" class="mono pill-txt" style="fill:#8b949e;">any toolchain</text>
 
-  <!-- Error Card (bottom center, generous spacing) -->
-  <path d="M 924 298 L 924 362 Q 924 372 914 372 L 716 372" fill="none" stroke="#d29922" stroke-width="1.8" marker-end="url(#arrow-warn)"/>
+  <rect x="606" y="174" width="146" height="21" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <g transform="translate(615,177.5) scale(0.8)"><path d="M2.2 4.2a1.4 1.4 0 0 1 1.4-1.4h3l1.3 1.5h4.5a1.4 1.4 0 0 1 1.4 1.4v5.8a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4Z" fill="none" stroke="#58a6ff" stroke-width="1.4" stroke-linejoin="round"/></g>
+  <text x="633" y="188" class="mono pill-txt" style="fill:#8b949e;">pool_size slots</text>
 
-  <rect x="444" y="320" width="268" height="104" rx="12" fill="#291e08" stroke="#d29922" stroke-width="1.5"/>
-  <text x="578" y="348" text-anchor="middle" class="sans" style="font-size:15px;font-weight:650;fill:#e3b341;">Error Card</text>
-  <text x="578" y="369" text-anchor="middle" class="mono" style="font-size:12.5px;font-weight:600;fill:#e3b341;">submit --wait · claim --next</text>
-  <text x="578" y="389" text-anchor="middle" class="sans" style="font-size:11.5px;fill:#e3b341;">gate · repro · tail · agent session</text>
-  <text x="578" y="409" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:#e3b341;opacity:0.72;">exit 1 card · &lt;10 ms claim</text>
+  <!-- Host-internal drain <-> runner channel (y=204..250) -->
+  <line x1="370" y1="248" x2="370" y2="209" stroke="#388bfd" stroke-width="1.8" marker-end="url(#arr-blue-dark)"/>
+  <rect x="380" y="218" width="124" height="20" rx="6" fill="#0c2d6b" stroke="#388bfd" stroke-width="1"/>
+  <text x="442" y="231.5" text-anchor="middle" class="mono pill-txt" style="fill:#58a6ff;">drain · &lt;200 ms</text>
 
-  <!-- Loop back from Error Card -> Queue -->
-  <path d="M 444 372 L 404 372 Q 394 372 394 362 L 394 214" fill="none" stroke="#d29922" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#arrow-warn)"/>
-  <text x="380" y="286" text-anchor="end" class="mono edge">fix &amp; --replaces</text>
-  <text x="380" y="302" text-anchor="end" class="mono time">~50 ms</text>
+  <line x1="566" y1="206" x2="566" y2="245" stroke="#2ea043" stroke-width="1.8" marker-end="url(#arr-green-dark)"/>
+  <rect x="576" y="218" width="144" height="20" rx="6" fill="#21262d" stroke="#30363d" stroke-width="0.9"/>
+  <text x="648" y="231.5" text-anchor="middle" class="mono pill-txt" style="fill:#e6edf3;">pass / fail → bisect</text>
+
+  <!-- Bottom inside host (y=250..414, h=164) -->
+  <!-- Left sub-card: /repo/.git (x=282..482, w=200) -->
+  <rect x="282" y="250" width="200" height="164" rx="10" fill="#161b22" stroke="#30363d"/>
+  <g transform="translate(294,259) scale(0.95)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#e6edf3" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#e6edf3" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#e6edf3" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#e6edf3" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="314" y="271" class="mono" style="font-size:13px;font-weight:700;fill:#e6edf3;">/repo/.git</text>
+
+  <rect x="294" y="284" width="176" height="42" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="304" y="302" class="mono code">refs/mq/queue/*</text>
+  <text x="304" y="317" class="mono small">$0 · offline · ordered</text>
+
+  <rect x="294" y="334" width="176" height="42" rx="7" fill="#2b2111" stroke="#d29922" stroke-width="0.9"/>
+  <text x="304" y="352" class="mono code" style="fill:#d29922;">refs/mq/failed/*</text>
+  <text x="304" y="367" class="mono small">&lt;= 2 KB card · owned</text>
+
+  <rect x="294" y="384" width="176" height="20" rx="5" fill="#21262d"/>
+  <text x="382" y="397.5" text-anchor="middle" class="mono pill-txt" style="fill:#8b949e;">refs/mq/base/* · stacks</text>
+
+  <!-- Right sub-card: git-mq drain (x=504..766, w=262) -->
+  <rect x="504" y="250" width="262" height="164" rx="10" fill="#161b22" stroke="#30363d"/>
+  <g transform="translate(516,259) scale(0.95)"><rect x="2" y="2.8" width="12" height="10.4" rx="1.8" fill="none" stroke="#e6edf3" stroke-width="1.5"/><path d="M4.8 6.2L7.2 8 4.8 9.8M8.5 10h2.8" fill="none" stroke="#e6edf3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="537" y="271" class="mono" style="font-size:13px;font-weight:700;fill:#e6edf3;">git-mq drain</text>
+  <text x="754" y="271" text-anchor="end" class="mono small" style="fill:#6e7681;">coordinator</text>
+
+  <rect x="516" y="284" width="238" height="38" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="528" y="300" class="sans body" style="font-weight:700;fill:#e6edf3;">1. Speculate &amp; Scope</text>
+  <text x="528" y="315" class="mono small">merge batch · [impact] targets</text>
+
+  <rect x="516" y="330" width="238" height="38" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="528" y="346" class="sans body" style="font-weight:700;fill:#e6edf3;">2. Bisect &amp; Quarantine</text>
+  <text x="528" y="361" class="mono small">isolate bad commit · land rest</text>
+
+  <rect x="516" y="376" width="238" height="26" rx="6" fill="#12261e" stroke="#2ea043" stroke-width="0.9"/>
+  <text x="528" y="393" class="sans pill-txt" style="fill:#3fb950;">3. Push &amp; Clean</text>
+  <text x="744" y="393" text-anchor="end" class="mono pill-txt" style="fill:#3fb950;">~1 s</text>
+
+  <!-- Host-internal links between /repo/.git and git-mq drain -->
+  <line x1="483" y1="305" x2="500" y2="305" stroke="#388bfd" stroke-width="1.6" marker-end="url(#arr-blue-dark)"/>
+  <line x1="503" y1="355" x2="486" y2="355" stroke="#f85149" stroke-width="1.6" marker-end="url(#arr-red-dark)"/>
+
+  <!-- ==================== EXTERNAL ARROWS LEFT (x=196..282) ==================== -->
+  <line x1="198" y1="305" x2="278" y2="305" stroke="#388bfd" stroke-width="1.8" marker-end="url(#arr-blue-dark)"/>
+  <text x="230" y="295" text-anchor="middle" class="mono small" style="font-weight:700;fill:#58a6ff;">submit</text>
+  <text x="230" y="320" text-anchor="middle" class="mono" style="font-size:10px;fill:#6e7681;">~50 ms</text>
+
+  <line x1="280" y1="355" x2="201" y2="355" stroke="#f85149" stroke-width="1.8" marker-end="url(#arr-red-dark)"/>
+  <text x="230" y="345" text-anchor="middle" class="mono small" style="font-weight:700;fill:#f85149;">exit 1 card</text>
+  <text x="230" y="370" text-anchor="middle" class="mono" style="font-size:10px;fill:#6e7681;">&lt;= 2 KB</text>
+
+  <!-- ==================== RIGHT ZONE: REMOTE SERVICES (x=858..1040, w=182, cx=949) ==================== -->
+  <!-- Remote Build & Cache container (y=54..234, h=180) -->
+  <rect x="858" y="54" width="182" height="180" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="870" y="72" class="sans eyebrow-sm" style="font-size:9.5px;letter-spacing:0.05em;fill:#6e7681;">Remote Build &amp; Cache</text>
+
+  <!-- Optional Build & Test Cluster sub-card (y=82..148) -->
+  <rect x="868" y="82" width="162" height="66" rx="8" fill="#0d1117" stroke="#388bfd" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="878" y="100" class="sans" style="font-size:12.5px;font-weight:700;fill:#e6edf3;">Build Cluster</text>
+  <text x="1020" y="100" text-anchor="end" class="mono" style="font-size:9.5px;fill:#6e7681;">optional</text>
+  <text x="878" y="116" class="mono" style="font-size:10px;fill:#8b949e;">remote compile &amp; test</text>
+
+  <rect x="878" y="124" width="44" height="17" rx="4" fill="#0c2d6b" stroke="#388bfd" stroke-width="0.8"/>
+  <text x="900" y="136" text-anchor="middle" class="mono" style="font-size:9.5px;font-weight:700;fill:#58a6ff;">w1</text>
+  <rect x="927" y="124" width="44" height="17" rx="4" fill="#0c2d6b" stroke="#388bfd" stroke-width="0.8"/>
+  <text x="949" y="136" text-anchor="middle" class="mono" style="font-size:9.5px;font-weight:700;fill:#58a6ff;">w2</text>
+  <rect x="976" y="124" width="44" height="17" rx="4" fill="#0c2d6b" stroke="#388bfd" stroke-width="0.8"/>
+  <text x="998" y="136" text-anchor="middle" class="mono" style="font-size:9.5px;font-weight:700;fill:#58a6ff;">w3</text>
+
+  <!-- Remote Cache sub-card (y=156..224) -->
+  <rect x="868" y="156" width="162" height="68" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="878" y="174" class="sans" style="font-size:12.5px;font-weight:700;fill:#e6edf3;">Remote Cache</text>
+  <text x="1020" y="174" text-anchor="end" class="mono" style="font-size:9.5px;fill:#6e7681;">optional</text>
+  <text x="878" y="190" class="mono" style="font-size:10px;fill:#8b949e;">CAS · AC · HTTP</text>
+  <rect x="878" y="197" width="124" height="20" rx="5" fill="#0c2d6b" stroke="#388bfd" stroke-width="0.8"/>
+  <g transform="translate(884,200.5) scale(0.76)"><path d="M9 1.8L3.8 9h4.1l-.9 5.2L12.2 7H8.1Z" fill="none" stroke="#58a6ff" stroke-width="1.4" stroke-linejoin="round"/></g>
+  <text x="949" y="210.5" text-anchor="middle" class="mono pill-txt" style="fill:#58a6ff;">shared warm hits</text>
+
+  <!-- origin/main green card (x=858..1040, y=268..414, w=182, h=146) -->
+  <rect x="858" y="268" width="182" height="146" rx="12" fill="#12261e" stroke="#2ea043" stroke-width="1.5"/>
+  <circle cx="882" cy="291" r="10.5" fill="#2ea043"/>
+  <path d="M877.5 291.5 L880.8 294.8 L887.2 287.8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="899" y="295" class="mono" style="font-size:13px;font-weight:700;fill:#3fb950;">origin/main</text>
+
+  <rect x="870" y="312" width="158" height="48" rx="8" fill="#0d1117" stroke="#2ea043" stroke-width="1"/>
+  <text x="881" y="331" class="mono code" style="fill:#3fb950;">✓ 1 atomic push</text>
+  <text x="881" y="348" class="sans small">verified commits only</text>
+
+  <rect x="870" y="370" width="158" height="28" rx="7" fill="#0d1117" stroke="#30363d" stroke-width="0.9"/>
+  <text x="949" y="388" text-anchor="middle" class="mono pill-txt" style="fill:#8b949e;">~1 s push + cleanup</text>
+
+  <!-- ==================== EXTERNAL ARROWS RIGHT (x=766..858) ==================== -->
+  <!-- Warm Worktree -> Remote Build & Cache (optional remote exec / shared cache) -->
+  <line x1="768" y1="138" x2="854" y2="138" stroke="#388bfd" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#arr-blue-dark)"/>
+  <text x="821" y="127" text-anchor="middle" class="mono" style="font-size:10px;font-weight:700;fill:#58a6ff;">optional</text>
+  <text x="821" y="152" text-anchor="middle" class="mono" style="font-size:10px;fill:#8b949e;">RBE / cache</text>
+
+  <!-- Host drain -> origin/main (push) -->
+  <line x1="768" y1="348" x2="854" y2="348" stroke="#2ea043" stroke-width="1.8" marker-end="url(#arr-green-dark)"/>
+  <text x="821" y="338" text-anchor="middle" class="mono small" style="font-weight:700;fill:#3fb950;">✓ pass</text>
+  <text x="821" y="363" text-anchor="middle" class="mono small" style="fill:#3fb950;">git push</text>
 </svg>

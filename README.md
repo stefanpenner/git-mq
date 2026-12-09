@@ -10,7 +10,7 @@ Cloud PR queues take minutes per branch, burn CI credits, and force coding agent
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
-  <img alt="git-mq local workflow: parallel or stacked agent worktrees submit into a local Git refs queue, verified in speculative batches on one warm worktree; passing batches push verified origin/main and clean worktrees, failures auto-bisect into small error cards claimed by agents" src="docs/flow-light.svg" width="1060">
+  <img alt="git-mq local workflow: parallel or stacked agent worktrees submit to /repo/.git inside a local host running git-mq drain and one warm worktree with optional remote build cluster and cache; passing batches push verified origin/main and clean worktrees, failures auto-bisect into <= 2 KB error cards for submit --replaces" src="docs/flow-light.svg" width="1060">
 </picture>
 
 Local queue overhead is **~37–106 ms per commit** across `4–64` branch batches ([benchmark](examples/bench.rs)), so throughput is limited by your verification gate:
@@ -168,7 +168,15 @@ Gates run as plain shell commands, so pointing one at Bazel RBE, Buck2, or a rem
 
 ### Sandboxed execution (`[executor]`)
 
-By default gates run directly in the local worktree (`[executor] kind = "local"`). Setting `kind = "firecracker_vsock"` restores a Firecracker microVM snapshot, sends the candidate patch diff and `MQ_VERIFY_TARGETS_FILE` over `AF_VSOCK` without exposing `.git` or host secrets inside the guest, and proxies RBE traffic through a host-side `vsock` proxy where `speculative_ac_policy = "block"` rejects unlanded `ActionCache.UpdateActionResult` writes. Build the guest init daemon with `cargo build --release --bin mq-guest-agent` on Linux and run [`scripts/test-firecracker-kvm.sh`](scripts/test-firecracker-kvm.sh) on a `/dev/kvm` host to verify live snapshot restore, isolation, and RBE proxy enforcement.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/firecracker-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/firecracker-light.svg">
+  <img alt="Single Linux KVM merge-queue host architecture: agents submit PRs into host /repo/.git refs/mq/queue/*; git-mq drain holds SSH and cache keys on the host, restores fresh ~0.58 s copy-on-write Firecracker MicroVMs over host-local vsock with no eth0, no creds, RO cache, and SIGKILL, optionally dispatches compile and test work to a remote build cluster through a read-only vsock cache proxy (0 B PR cache writes), bisects failures into <= 2 KB cards, pushes passing commits to origin/main, and warms snapshots and remote cache post-merge" src="docs/firecracker-light.svg" width="1060">
+</picture>
+
+By default gates run directly in the local worktree (`[executor] kind = "local"`). Setting `kind = "firecracker_vsock"` keeps `/repo/.git`, `refs/mq/*`, SSH/cache keys, base snapshots, and `git push` on one Linux KVM merge-queue host while running every batch and bisect split in a fresh copy-on-write Firecracker microVM (`no eth0`, `no creds`, `SIGKILL`).
+
+Guest builds receive candidate changes and `MQ_VERIFY_TARGETS_FILE` over host-local `AF_VSOCK` without exposing `.git` history or host secrets, can offload compile and test actions to an optional remote build cluster, and read shared remote caches through a host-side `vsock` proxy where `speculative_ac_policy = "block"` rejects unlanded `ActionCache.UpdateActionResult` writes (`0 B` PR cache writes); only trusted post-merge runs warm caches and snapshots. Build the guest init daemon with `cargo build --release --bin mq-guest-agent` on Linux and run [`scripts/test-firecracker-kvm.sh`](scripts/test-firecracker-kvm.sh) on a `/dev/kvm` host to verify live snapshot restore, isolation, and RBE proxy enforcement.
 
 - **Pre-push guard:** `git mq hook install` blocks direct pushes to `main` across worktrees while allowing `drain`, feature branches, and `refs/mq/*`. Set `GIT_MQ_ALLOW_DIRECT_PUSH=1` when idle (`GIT_MQ_FORCE_DIRECT_PUSH=1` during an active drain) to override.
 - **Remote sync (experimental):** `queue_sync = "local"` (default) keeps `refs/mq/*` local. Setting `queue_sync = "remote"` syncs queue, failure, and claim refs over `origin` so multiple hosts can share one runner (~300–800 ms submit latency; cards remain local). See [PR #1](https://github.com/stefanpenner/git-mq/pull/1).

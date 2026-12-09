@@ -1,0 +1,224 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 456" width="1060" height="456" role="img" aria-label="Single Linux KVM Merge-Queue Host architecture: external agents submit PRs into /repo/.git refs/mq/queue/* inside one Merge-Queue Host; git-mq drain running on that same host owns SSH and cache keys, speculatively merges batches, streams git bundle over host-local vsock into ephemeral CoW Firecracker MicroVMs on the host (no eth0, no creds, RO cache, SIGKILL), which can offload compile and test work to an optional remote REAPI/RBE build cluster and read Remote Cache through the host vsock proxy (zero PR cache writes), bisecting failures into &lt;= 2 KB cards while pushing passing commits to origin/main and warming caches post-merge.">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; fill: #6e7781; }
+      .eyebrow-sm { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+      .title { font-size: 13.5px; font-weight: 700; fill: #1f2328; }
+      .body { font-size: 11.5px; fill: #59636e; }
+      .code { font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .small { font-size: 10.5px; fill: #59636e; }
+      .pill-txt { font-size: 10px; font-weight: 700; }
+    </style>
+    <marker id="arr-blue-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0969da"/>
+    </marker>
+    <marker id="arr-green-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1a7f37"/>
+    </marker>
+    <marker id="arr-muted-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e7781"/>
+    </marker>
+    <marker id="arr-red-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#cf222e"/>
+    </marker>
+  </defs>
+
+  <rect width="1060" height="456" rx="14" fill="#ffffff"/>
+
+  <!-- Zone headers -->
+  <text x="108" y="24" text-anchor="middle" class="sans eyebrow">Agents / PRs</text>
+  <text x="524" y="24" text-anchor="middle" class="sans eyebrow">Single Merge-Queue Host (Linux · KVM)</text>
+  <text x="949" y="24" text-anchor="middle" class="sans eyebrow">Remote Services</text>
+
+  <!-- ==================== LEFT ZONE: OUTSIDE HOST ==================== -->
+  <!-- Agents · PRs (x=20..196, y=158..410, w=176, h=252) -->
+  <rect x="20" y="158" width="176" height="252" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="34" y="180" class="sans eyebrow-sm" style="fill:#6e7781;">Agents · Worktrees</text>
+
+  <rect x="32" y="194" width="152" height="30" rx="6" fill="#ffffff" stroke="#d8dee4"/>
+  <g transform="translate(41,201) scale(0.85)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#1a7f37" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#1a7f37" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#1a7f37" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#1a7f37" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="61" y="213" class="mono code">PR #1</text>
+  <text x="158" y="213" text-anchor="end" class="mono small">auth</text>
+  <circle cx="172" cy="209" r="3.8" fill="#1a7f37"/>
+
+  <rect x="32" y="232" width="152" height="30" rx="6" fill="#ffffff" stroke="#cf222e" stroke-width="0.9"/>
+  <g transform="translate(41,239) scale(0.85)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#cf222e" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#cf222e" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#cf222e" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#cf222e" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="61" y="251" class="mono code">PR #2</text>
+  <text x="158" y="251" text-anchor="end" class="mono small" style="fill:#cf222e;">fail</text>
+  <circle cx="172" cy="247" r="3.8" fill="#cf222e"/>
+
+  <rect x="32" y="270" width="152" height="30" rx="6" fill="#ffffff" stroke="#d8dee4"/>
+  <g transform="translate(41,277) scale(0.85)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#1a7f37" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#1a7f37" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#1a7f37" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#1a7f37" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="61" y="289" class="mono code">PR #3</text>
+  <text x="158" y="289" text-anchor="end" class="mono small">cli</text>
+  <circle cx="172" cy="285" r="3.8" fill="#1a7f37"/>
+
+  <rect x="32" y="316" width="152" height="78" rx="8" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="108" y="339" text-anchor="middle" class="mono code">git mq submit</text>
+  <line x1="46" y1="354" x2="170" y2="354" stroke="#d8dee4" stroke-width="1"/>
+  <text x="108" y="376" text-anchor="middle" class="mono small" style="fill:#cf222e;">fix → --replaces</text>
+
+  <!-- ==================== CENTER ZONE: ONE SINGLE MERGE-QUEUE HOST ==================== -->
+  <!-- Machine frame (x=264..784, y=38..432, w=520, h=394) -->
+  <rect x="264" y="38" width="520" height="394" rx="14" fill="#f0f4f8" stroke="#d0d7de" stroke-width="1.8"/>
+
+  <!-- Host header bar -->
+  <g transform="translate(282,47) scale(1.0)"><rect x="2.2" y="2.4" width="11.6" height="4.8" rx="1.2" fill="none" stroke="#1f2328" stroke-width="1.4"/><rect x="2.2" y="8.8" width="11.6" height="4.8" rx="1.2" fill="none" stroke="#1f2328" stroke-width="1.4"/><circle cx="4.8" cy="4.8" r="0.8" fill="#1f2328"/><circle cx="4.8" cy="11.2" r="0.8" fill="#1f2328"/></g>
+  <text x="304" y="59" class="sans" style="font-size:12.5px;font-weight:700;letter-spacing:0.04em;fill:#1f2328;">MERGE-QUEUE HOST</text>
+  <text x="458" y="59" class="mono small" style="fill:#6e7781;">Linux · KVM</text>
+
+  <rect x="592" y="45" width="174" height="20" rx="6" fill="#eaeef2" stroke="#d0d7de" stroke-width="0.9"/>
+  <g transform="translate(599,48.5) scale(0.78)"><circle cx="5.2" cy="8" r="2.6" fill="none" stroke="#59636e" stroke-width="1.5"/><path d="M7.8 8h6.2M11.5 8v2.4M13.5 8v1.8" fill="none" stroke="#59636e" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="687" y="58.5" text-anchor="middle" class="mono pill-txt" style="fill:#59636e;">SSH &amp; cache keys · host</text>
+
+  <!-- Top inside host: Stacked Firecracker MicroVMs (x=282..766, y=86..204, w=484, h=118) -->
+  <rect x="290" y="78" width="484" height="118" rx="12" fill="#ddf4ff" stroke="#0969da" stroke-width="1" opacity="0.42"/>
+  <rect x="286" y="82" width="484" height="118" rx="12" fill="#ddf4ff" stroke="#0969da" stroke-width="1.1" opacity="0.70"/>
+  <rect x="282" y="86" width="484" height="118" rx="12" fill="#ddf4ff" stroke="#0969da" stroke-width="1.6"/>
+
+  <g transform="translate(298,95) scale(0.96)"><rect x="2" y="2.8" width="12" height="10.4" rx="1.8" fill="none" stroke="#0969da" stroke-width="1.5"/><path d="M4.8 6.2L7.2 8 4.8 9.8M8.5 10h2.8" fill="none" stroke="#0969da" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="320" y="106" class="sans title">Firecracker MicroVMs</text>
+  <rect x="668" y="94" width="84" height="19" rx="6" fill="#ffffff" stroke="#0969da" stroke-width="0.9"/>
+  <text x="710" y="107" text-anchor="middle" class="mono pill-txt" style="fill:#0969da;">~0.58 s CoW</text>
+
+  <!-- Side-by-side VM cards (y=117..165, h=48) -->
+  <rect x="296" y="117" width="224" height="48" rx="8" fill="#ffffff" stroke="#0969da" stroke-width="1.1"/>
+  <text x="310" y="136" class="mono code" style="fill:#0969da;">VM · batch [1,2,3]</text>
+  <text x="310" y="153" class="mono small">build &amp; test · shallow .git</text>
+
+  <rect x="528" y="117" width="224" height="48" rx="8" fill="#ffffff" stroke="#0969da" stroke-width="1.1" stroke-dasharray="4 3"/>
+  <text x="542" y="136" class="mono code" style="fill:#0969da;">VM · bisect [1] [2,3]</text>
+  <text x="542" y="153" class="mono small">fresh CoW · 0 state leak</text>
+
+  <!-- Isolation boundary pills (y=174..195) -->
+  <rect x="296" y="174" width="108" height="21" rx="6" fill="#ffebe9" stroke="#cf222e" stroke-width="0.9"/>
+  <g transform="translate(306,177.5) scale(0.8)"><circle cx="8" cy="8" r="5.5" fill="none" stroke="#cf222e" stroke-width="1.5"/><path d="M4.2 4.2l7.6 7.6" fill="none" stroke="#cf222e" stroke-width="1.6" stroke-linecap="round"/></g>
+  <text x="326" y="188" class="mono pill-txt" style="fill:#cf222e;">no eth0</text>
+
+  <rect x="412" y="174" width="108" height="21" rx="6" fill="#ffebe9" stroke="#cf222e" stroke-width="0.9"/>
+  <g transform="translate(422,177.5) scale(0.8)"><circle cx="8" cy="8" r="5.5" fill="none" stroke="#cf222e" stroke-width="1.5"/><path d="M4.2 4.2l7.6 7.6" fill="none" stroke="#cf222e" stroke-width="1.6" stroke-linecap="round"/></g>
+  <text x="442" y="188" class="mono pill-txt" style="fill:#cf222e;">no creds</text>
+
+  <rect x="528" y="174" width="108" height="21" rx="6" fill="#fff8c5" stroke="#9a6700" stroke-width="0.9"/>
+  <g transform="translate(538,177.5) scale(0.8)"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6" fill="none" stroke="#9a6700" stroke-width="1.5"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="#9a6700" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="558" y="188" class="mono pill-txt" style="fill:#9a6700;">RO cache</text>
+
+  <rect x="644" y="174" width="108" height="21" rx="6" fill="#ffebe9" stroke="#cf222e" stroke-width="0.9"/>
+  <g transform="translate(654,177.5) scale(0.8)"><path d="M9 1.8L3.8 9h4.1l-.9 5.2L12.2 7H8.1Z" fill="none" stroke="#cf222e" stroke-width="1.4" stroke-linejoin="round"/></g>
+  <text x="674" y="188" class="mono pill-txt" style="fill:#cf222e;">SIGKILL</text>
+
+  <!-- Host-internal vsock channel (y=204..250) -->
+  <line x1="370" y1="248" x2="370" y2="209" stroke="#0969da" stroke-width="1.8" marker-end="url(#arr-blue-light)"/>
+  <rect x="380" y="218" width="164" height="20" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1"/>
+  <text x="462" y="231.5" text-anchor="middle" class="mono pill-txt" style="fill:#0969da;">vsock · bundle + targets</text>
+
+  <line x1="566" y1="206" x2="566" y2="245" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#arr-green-light)"/>
+  <rect x="576" y="218" width="144" height="20" rx="6" fill="#eaeef2" stroke="#d0d7de" stroke-width="0.9"/>
+  <text x="648" y="231.5" text-anchor="middle" class="mono pill-txt" style="fill:#1f2328;">pass / fail → bisect</text>
+
+  <!-- Bottom inside host (y=250..414, h=164) -->
+  <!-- Left sub-card: /repo/.git (x=282..482, w=200) -->
+  <rect x="282" y="250" width="200" height="164" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <g transform="translate(294,259) scale(0.95)"><circle cx="5" cy="4" r="1.7" fill="none" stroke="#1f2328" stroke-width="1.5"/><circle cx="5" cy="12" r="1.7" fill="none" stroke="#1f2328" stroke-width="1.5"/><circle cx="11.5" cy="5.5" r="1.7" fill="none" stroke="#1f2328" stroke-width="1.5"/><path d="M5 5.8v4.4M11.5 7.3C11.5 9.8 5 9.2 5 10.3" fill="none" stroke="#1f2328" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="314" y="271" class="mono" style="font-size:13px;font-weight:700;fill:#1f2328;">/repo/.git</text>
+
+  <rect x="294" y="284" width="176" height="38" rx="7" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="304" y="300" class="mono code">refs/mq/queue/*</text>
+  <text x="304" y="315" class="mono small">batch + [impact]</text>
+
+  <rect x="294" y="330" width="176" height="38" rx="7" fill="#ffebe9" stroke="#cf222e" stroke-width="0.9"/>
+  <text x="304" y="346" class="mono code" style="fill:#cf222e;">refs/mq/failed/*</text>
+  <text x="304" y="361" class="mono small">PR #2 · &lt;= 2 KB card</text>
+
+  <rect x="294" y="376" width="176" height="26" rx="6" fill="#dafbe1" stroke="#1a7f37" stroke-width="0.9"/>
+  <text x="382" y="393" text-anchor="middle" class="mono pill-txt" style="fill:#1a7f37;">rootfs · cache · main.mem</text>
+
+  <!-- Right sub-card: git-mq drain (x=504..766, w=262) -->
+  <rect x="504" y="250" width="262" height="164" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <g transform="translate(516,259) scale(0.95)"><rect x="2" y="2.8" width="12" height="10.4" rx="1.8" fill="none" stroke="#1f2328" stroke-width="1.5"/><path d="M4.8 6.2L7.2 8 4.8 9.8M8.5 10h2.8" fill="none" stroke="#1f2328" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <text x="537" y="271" class="mono" style="font-size:13px;font-weight:700;fill:#1f2328;">git-mq drain</text>
+  <text x="754" y="271" text-anchor="end" class="mono small" style="fill:#6e7781;">coordinator</text>
+
+  <rect x="516" y="284" width="238" height="38" rx="7" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="528" y="300" class="sans body" style="font-weight:700;fill:#1f2328;">1. Speculate &amp; Bundle</text>
+  <text x="528" y="315" class="mono small">merge batch · git bundle</text>
+
+  <rect x="516" y="330" width="238" height="38" rx="7" fill="#ffffff" stroke="#d8dee4"/>
+  <text x="528" y="346" class="sans body" style="font-weight:700;fill:#1f2328;">2. Bisect &amp; Decide</text>
+  <text x="528" y="361" class="mono small">fresh VMs · keep #1, #3</text>
+
+  <rect x="516" y="376" width="238" height="26" rx="6" fill="#dafbe1" stroke="#1a7f37" stroke-width="0.9"/>
+  <text x="528" y="393" class="sans pill-txt" style="fill:#1a7f37;">3. Post-merge Warm</text>
+  <text x="744" y="393" text-anchor="end" class="mono pill-txt" style="fill:#1a7f37;">✓ refresh</text>
+
+  <!-- Host-internal links between /repo/.git and git-mq drain -->
+  <line x1="483" y1="303" x2="500" y2="303" stroke="#0969da" stroke-width="1.6" marker-end="url(#arr-blue-light)"/>
+  <line x1="503" y1="349" x2="486" y2="349" stroke="#cf222e" stroke-width="1.6" marker-end="url(#arr-red-light)"/>
+  <line x1="503" y1="389" x2="486" y2="389" stroke="#1a7f37" stroke-width="1.6" marker-end="url(#arr-green-light)"/>
+
+  <!-- ==================== EXTERNAL ARROWS LEFT (x=196..282) ==================== -->
+  <line x1="198" y1="303" x2="278" y2="303" stroke="#0969da" stroke-width="1.8" marker-end="url(#arr-blue-light)"/>
+  <text x="230" y="293" text-anchor="middle" class="mono small" style="font-weight:700;fill:#0969da;">submit</text>
+
+  <line x1="280" y1="349" x2="201" y2="349" stroke="#cf222e" stroke-width="1.8" marker-end="url(#arr-red-light)"/>
+  <text x="230" y="339" text-anchor="middle" class="mono small" style="font-weight:700;fill:#cf222e;">✗ PR #2</text>
+  <text x="230" y="364" text-anchor="middle" class="mono small">&lt;= 2 KB</text>
+
+  <!-- ==================== RIGHT ZONE: REMOTE SERVICES (x=858..1040, w=182, cx=949) ==================== -->
+  <!-- Remote Build & Cache container (y=54..234, h=180) -->
+  <rect x="858" y="54" width="182" height="180" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="870" y="72" class="sans eyebrow-sm" style="font-size:9.5px;letter-spacing:0.05em;fill:#6e7781;">Remote Build &amp; Cache</text>
+
+  <!-- Optional Build & Test Cluster sub-card (y=82..148) -->
+  <rect x="868" y="82" width="162" height="66" rx="8" fill="#ffffff" stroke="#0969da" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="878" y="100" class="sans" style="font-size:12.5px;font-weight:700;fill:#1f2328;">Build Cluster</text>
+  <text x="1020" y="100" text-anchor="end" class="mono" style="font-size:9.5px;fill:#6e7781;">optional</text>
+  <text x="878" y="116" class="mono" style="font-size:10px;fill:#59636e;">remote compile &amp; test</text>
+
+  <rect x="878" y="124" width="44" height="17" rx="4" fill="#ddf4ff" stroke="#0969da" stroke-width="0.8"/>
+  <text x="900" y="136" text-anchor="middle" class="mono" style="font-size:9.5px;font-weight:700;fill:#0969da;">w1</text>
+  <rect x="927" y="124" width="44" height="17" rx="4" fill="#ddf4ff" stroke="#0969da" stroke-width="0.8"/>
+  <text x="949" y="136" text-anchor="middle" class="mono" style="font-size:9.5px;font-weight:700;fill:#0969da;">w2</text>
+  <rect x="976" y="124" width="44" height="17" rx="4" fill="#ddf4ff" stroke="#0969da" stroke-width="0.8"/>
+  <text x="998" y="136" text-anchor="middle" class="mono" style="font-size:9.5px;font-weight:700;fill:#0969da;">w3</text>
+
+  <!-- Remote Cache sub-card (y=156..224) -->
+  <rect x="868" y="156" width="162" height="68" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="878" y="174" class="sans" style="font-size:12.5px;font-weight:700;fill:#1f2328;">Remote Cache</text>
+  <text x="878" y="190" class="mono" style="font-size:10px;fill:#59636e;">CAS · AC · HTTP</text>
+  <rect x="878" y="197" width="98" height="20" rx="5" fill="#fff8c5" stroke="#9a6700" stroke-width="0.9"/>
+  <g transform="translate(885,200.5) scale(0.76)"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6" fill="none" stroke="#9a6700" stroke-width="1.5"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" fill="none" stroke="#9a6700" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="935" y="210.5" text-anchor="middle" class="mono pill-txt" style="fill:#9a6700;">RO for PRs</text>
+
+  <!-- origin/main green card (x=858..1040, y=268..414, w=182, h=146) -->
+  <rect x="858" y="268" width="182" height="146" rx="12" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+  <circle cx="882" cy="291" r="10.5" fill="#1a7f37"/>
+  <path d="M877.5 291.5 L880.8 294.8 L887.2 287.8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="899" y="295" class="mono" style="font-size:13px;font-weight:700;fill:#1a7f37;">origin/main</text>
+
+  <rect x="870" y="312" width="158" height="48" rx="8" fill="#ffffff" stroke="#1a7f37" stroke-width="1"/>
+  <text x="881" y="331" class="mono code" style="fill:#1a7f37;">✓ PR #1, #3 landed</text>
+  <g transform="translate(881,339) scale(0.78)"><circle cx="5.2" cy="8" r="2.6" fill="none" stroke="#59636e" stroke-width="1.5"/><path d="M7.8 8h6.2M11.5 8v2.4M13.5 8v1.8" fill="none" stroke="#59636e" stroke-width="1.5" stroke-linecap="round"/></g>
+  <text x="898" y="349" class="mono small">git push main</text>
+
+  <rect x="870" y="370" width="158" height="28" rx="7" fill="#ffffff" stroke="#d0d7de" stroke-width="0.9"/>
+  <text x="949" y="388" text-anchor="middle" class="mono pill-txt" style="fill:#59636e;">worktrees synced</text>
+
+  <!-- ==================== EXTERNAL ARROWS RIGHT (x=766..858) ==================== -->
+  <!-- MicroVM -> Remote Build & Cache (vsock proxy: remote exec + RO cache) -->
+  <line x1="768" y1="126" x2="854" y2="126" stroke="#0969da" stroke-width="1.8" marker-end="url(#arr-blue-light)"/>
+  <text x="821" y="116" text-anchor="middle" class="mono" style="font-size:10px;font-weight:700;fill:#0969da;">vsock proxy</text>
+  <text x="821" y="140" text-anchor="middle" class="mono" style="font-size:10px;fill:#59636e;">exec · RO</text>
+
+  <!-- Host drain -> Remote Cache (post-merge warm) -->
+  <path d="M 768 290 L 802 290 Q 814 290 814 278 L 814 206 Q 814 194 826 194 L 854 194" fill="none" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#arr-green-light)"/>
+  <rect x="787" y="228" width="54" height="20" rx="6" fill="#dafbe1" stroke="#1a7f37" stroke-width="1"/>
+  <text x="814" y="241.5" text-anchor="middle" class="mono pill-txt" style="fill:#1a7f37;">✓ warm</text>
+
+  <!-- Host drain -> origin/main (push) -->
+  <line x1="768" y1="348" x2="854" y2="348" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#arr-green-light)"/>
+  <text x="821" y="338" text-anchor="middle" class="mono small" style="font-weight:700;fill:#1a7f37;">✓ push</text>
+  <text x="821" y="363" text-anchor="middle" class="mono small" style="fill:#1a7f37;">#1, #3</text>
+</svg>
