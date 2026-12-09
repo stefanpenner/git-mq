@@ -20,8 +20,14 @@ use crate::engine::daemon::{
 use crate::engine::drain::{drain_once, DrainOptions};
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
-use crate::engine::wt::{self, DagReport};
+use crate::engine::wt::{self, DagNode, DagReport};
 use crate::tui::inspect::{copy_to_clipboard, OverlayMode};
+
+#[derive(Clone)]
+pub enum SelectableRow {
+    Item(QueueItem),
+    Stack(DagNode),
+}
 
 pub struct AppState {
     pub queue: QueueState,
@@ -31,57 +37,146 @@ pub struct AppState {
     pub search_mode: bool,
     pub search_query: String,
     pub status_msg: String,
-    pub inspected_id: Option<String>,
+    pub inspected_key: Option<String>,
+    pub title_cache: Option<String>,
+    pub body_cache: String,
     pub diff_cache: String,
     pub failure_cache: String,
     pub log_cache: String,
 }
 
 impl AppState {
-    pub fn selectable_items(&self) -> Vec<&QueueItem> {
+    pub fn ordered_stack_nodes(&self) -> Vec<(DagNode, String, bool, usize)> {
         let query = self.search_query.trim().to_lowercase();
-        let matches_query = |i: &&QueueItem| {
+        let mut out = Vec::new();
+        let roots: Vec<&DagNode> = self
+            .dag
+            .nodes
+            .iter()
+            .filter(|n| n.from.is_empty() || !self.dag.nodes.iter().any(|p| p.name == n.from[0]))
+            .collect();
+        for root in roots {
+            collect_stack_tree(&self.dag.nodes, root, "", true, 0, &mut out);
+        }
+        if query.is_empty() {
+            return out;
+        }
+        out.into_iter()
+            .filter(|(n, _, _, _)| {
+                n.name.to_lowercase().contains(&query)
+                    || n.branch.to_lowercase().contains(&query)
+                    || n.path.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn selectable_rows(&self) -> Vec<SelectableRow> {
+        let query = self.search_query.trim().to_lowercase();
+        let matches_item = |i: &&QueueItem| {
             query.is_empty()
                 || i.id.to_lowercase().contains(&query)
                 || i.branch.to_lowercase().contains(&query)
+                || i.title
+                    .as_deref()
+                    .is_some_and(|t| t.to_lowercase().contains(&query))
                 || i.failure_summary
                     .as_deref()
                     .is_some_and(|s| s.to_lowercase().contains(&query))
         };
 
-        let mut out: Vec<&QueueItem> = self
+        let mut out: Vec<SelectableRow> = self
             .queue
             .items
             .iter()
             .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
-            .filter(matches_query)
+            .filter(matches_item)
+            .cloned()
+            .map(SelectableRow::Item)
             .collect();
         out.extend(
             self.queue
                 .items
                 .iter()
                 .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
-                .filter(matches_query),
+                .filter(matches_item)
+                .cloned()
+                .map(SelectableRow::Item),
         );
         out.extend(
             self.queue
                 .items
                 .iter()
                 .filter(|i| matches!(i.state, ItemState::Landed))
-                .filter(matches_query)
+                .filter(matches_item)
                 .rev()
-                .take(15),
+                .take(15)
+                .cloned()
+                .map(SelectableRow::Item),
+        );
+        out.extend(
+            self.ordered_stack_nodes()
+                .into_iter()
+                .map(|(n, _, _, _)| SelectableRow::Stack(n)),
         );
         out
     }
 
-    pub fn current_item(&self) -> Option<QueueItem> {
-        let list = self.selectable_items();
+    pub fn current_row(&self) -> Option<SelectableRow> {
+        let list = self.selectable_rows();
         if list.is_empty() {
             return None;
         }
         let idx = self.selected.min(list.len() - 1);
         Some(list[idx].clone())
+    }
+
+    pub fn current_item(&self) -> Option<QueueItem> {
+        match self.current_row() {
+            Some(SelectableRow::Item(it)) => Some(it),
+            _ => None,
+        }
+    }
+
+    pub fn linked_folder(&self, item: &QueueItem) -> Option<&str> {
+        self.dag
+            .nodes
+            .iter()
+            .find(|n| {
+                item.lease_id.as_deref() == Some(n.name.as_str()) || n.branch == item.branch
+            })
+            .map(|n| n.path.as_str())
+    }
+}
+
+fn collect_stack_tree(
+    nodes: &[DagNode],
+    node: &DagNode,
+    indent: &str,
+    is_last: bool,
+    depth: usize,
+    out: &mut Vec<(DagNode, String, bool, usize)>,
+) {
+    out.push((node.clone(), indent.to_string(), is_last, depth));
+    let children: Vec<&DagNode> = nodes
+        .iter()
+        .filter(|c| c.from.first().is_some_and(|p| p == &node.name))
+        .collect();
+    let child_indent = if depth == 0 {
+        String::new()
+    } else if is_last {
+        format!("{indent}   ")
+    } else {
+        format!("{indent}│  ")
+    };
+    for (idx, child) in children.iter().enumerate() {
+        collect_stack_tree(
+            nodes,
+            child,
+            &child_indent,
+            idx + 1 == children.len(),
+            depth + 1,
+            out,
+        );
     }
 }
 
@@ -101,14 +196,21 @@ pub fn run_tui(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
 }
 
 fn sync_inspector_cache(app: &mut AppState, repo: &GitRepo, paths: &MqPaths) {
-    let curr = app.current_item();
-    let curr_id = curr.as_ref().map(|i| i.id.clone());
-    if curr_id == app.inspected_id {
+    let curr = app.current_row();
+    let key = match &curr {
+        Some(SelectableRow::Item(it)) => Some(format!("item:{}", it.id)),
+        Some(SelectableRow::Stack(n)) => Some(format!("stack:{}", n.name)),
+        None => None,
+    };
+    if key == app.inspected_key {
         return;
     }
-    app.inspected_id = curr_id;
+    app.inspected_key = key;
     match curr {
-        Some(it) => {
+        Some(SelectableRow::Item(it)) => {
+            let (title, body) = repo.commit_title_and_body(&it.sha);
+            app.title_cache = title.or_else(|| it.title.clone());
+            app.body_cache = body;
             app.failure_cache = if matches!(it.state, ItemState::Quarantined(_)) {
                 inspect::read_failure_card(paths, Some(&it))
             } else {
@@ -118,7 +220,18 @@ fn sync_inspector_cache(app: &mut AppState, repo: &GitRepo, paths: &MqPaths) {
                 .show_diff_summary(&it.sha)
                 .unwrap_or_else(|e| format!("unable to load diff: {e}"));
         }
+        Some(SelectableRow::Stack(node)) => {
+            let (title, body) = repo.commit_title_and_body(&node.branch);
+            app.title_cache = title;
+            app.body_cache = body;
+            app.failure_cache.clear();
+            app.diff_cache = repo
+                .show_diff_summary(&node.branch)
+                .unwrap_or_else(|e| format!("unable to load branch diff: {e}"));
+        }
         None => {
+            app.title_cache = None;
+            app.body_cache.clear();
             app.failure_cache.clear();
             app.diff_cache.clear();
         }
@@ -140,7 +253,9 @@ fn run_loop(
         search_mode: false,
         search_query: String::new(),
         status_msg: String::new(),
-        inspected_id: None,
+        inspected_key: None,
+        title_cache: None,
+        body_cache: String::new(),
         diff_cache: String::new(),
         failure_cache: String::new(),
         log_cache: String::new(),
@@ -155,7 +270,7 @@ fn run_loop(
             if app.overlay == OverlayMode::LiveLog {
                 app.log_cache = inspect::read_tail_log(&paths.current_log, 40);
             }
-            let max_len = app.selectable_items().len();
+            let max_len = app.selectable_rows().len();
             if max_len > 0 && app.selected >= max_len {
                 app.selected = max_len - 1;
             }
@@ -212,7 +327,7 @@ fn run_loop(
                         app.selected = app.selected.saturating_sub(1);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        let len = app.selectable_items().len();
+                        let len = app.selectable_rows().len();
                         if len > 0 {
                             app.selected = (app.selected + 1).min(len - 1);
                         }
@@ -230,12 +345,6 @@ fn run_loop(
                     }
                     KeyCode::Enter => {
                         app.overlay = toggle(app.overlay, OverlayMode::DiffPreview);
-                        app.diff_cache = match app.current_item() {
-                            Some(it) => repo
-                                .show_diff_summary(&it.sha)
-                                .unwrap_or_else(|e| format!("unable to load diff: {e}")),
-                            None => "No item selected.".into(),
-                        };
                     }
                     KeyCode::Char('p') => {
                         let next = !paths.is_paused();
@@ -294,8 +403,15 @@ fn run_loop(
                             last_refresh = Instant::now() - Duration::from_secs(1);
                         }
                     }
-                    KeyCode::Char('y') => {
-                        if let Some(it) = app.current_item() {
+                    KeyCode::Char('y') => match app.current_row() {
+                        Some(SelectableRow::Stack(node)) => {
+                            app.status_msg = if copy_to_clipboard(&node.path) {
+                                format!("Copied folder: {}", node.path)
+                            } else {
+                                format!("Folder: {}", node.path)
+                            };
+                        }
+                        Some(SelectableRow::Item(it)) => {
                             let cmd = it.repro_cmd.unwrap_or_else(|| {
                                 format!("git checkout {}", &it.sha[..8.min(it.sha.len())])
                             });
@@ -304,6 +420,23 @@ fn run_loop(
                             } else {
                                 format!("Repro: {cmd}")
                             };
+                        }
+                        None => {}
+                    },
+                    KeyCode::Char('Y') => {
+                        let folder = match app.current_row() {
+                            Some(SelectableRow::Stack(node)) => Some(node.path),
+                            Some(SelectableRow::Item(it)) => app.linked_folder(&it).map(str::to_string),
+                            None => None,
+                        };
+                        if let Some(path) = folder {
+                            app.status_msg = if copy_to_clipboard(&path) {
+                                format!("Copied folder: {path}")
+                            } else {
+                                format!("Folder: {path}")
+                            };
+                        } else {
+                            app.status_msg = "No linked worktree folder for this item".into();
                         }
                     }
                     _ => {}

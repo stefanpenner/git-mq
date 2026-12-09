@@ -4,11 +4,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::core::state::{BisectNode, ItemState, Priority, QueueItem};
+use crate::core::state::{BisectNode, ItemState, Priority, QuarantineReason, QueueItem};
 use crate::engine::daemon::now_unix;
 use crate::engine::wt::{DagNode, LeaseState};
 use crate::tui::inspect::OverlayMode;
-use crate::tui::AppState;
+use crate::tui::{AppState, SelectableRow};
 
 // Tokyo Night inspired palette (matching otel-explorer).
 const BLUE: Color = Color::Rgb(122, 162, 247);
@@ -55,8 +55,7 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let short_sha = &app.queue.target_sha[..8.min(app.queue.target_sha.len())];
     let (daemon_label, daemon_color) = if app.queue.paused {
         ("⏸ PAUSED", YELLOW)
-    } else if let Some(pid) = app.queue.daemon_pid {
-        let _ = pid;
+    } else if app.queue.daemon_pid.is_some() {
         ("● RUNNING", GREEN)
     } else {
         ("○ IDLE", GRAY)
@@ -158,51 +157,68 @@ fn render_split_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
 }
 
 fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let selectable = app.selectable_items();
-    let selected_id = app.current_item().map(|i| i.id);
+    let selectable = app.selectable_rows();
+    let current = app.current_row();
+    let selected_item_id = match &current {
+        Some(SelectableRow::Item(i)) => Some(i.id.as_str()),
+        _ => None,
+    };
+    let selected_stack_name = match &current {
+        Some(SelectableRow::Stack(n)) => Some(n.name.as_str()),
+        _ => None,
+    };
 
-    let mut rows: Vec<ListItem<'_>> = Vec::new();
     let queued: Vec<&QueueItem> = selectable
         .iter()
-        .copied()
-        .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
+        .filter_map(|r| match r {
+            SelectableRow::Item(i) if matches!(i.state, ItemState::Queued | ItemState::Testing) => Some(i),
+            _ => None,
+        })
         .collect();
     let quarantined: Vec<&QueueItem> = selectable
         .iter()
-        .copied()
-        .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
+        .filter_map(|r| match r {
+            SelectableRow::Item(i) if matches!(i.state, ItemState::Quarantined(_)) => Some(i),
+            _ => None,
+        })
         .collect();
     let landed: Vec<&QueueItem> = selectable
         .iter()
-        .copied()
-        .filter(|i| matches!(i.state, ItemState::Landed))
+        .filter_map(|r| match r {
+            SelectableRow::Item(i) if matches!(i.state, ItemState::Landed) => Some(i),
+            _ => None,
+        })
         .collect();
+    let stacks = app.ordered_stack_nodes();
+
+    let mut rows: Vec<ListItem<'_>> = Vec::new();
 
     push_section(&mut rows, "QUEUED / ACTIVE", queued.len(), BLUE);
     for item in queued {
-        rows.push(render_item_row(item, selected_id.as_deref()));
+        rows.push(render_item_row(item, selected_item_id));
     }
 
     push_section(&mut rows, "QUARANTINED", quarantined.len(), RED);
     for item in quarantined {
-        rows.push(render_item_row(item, selected_id.as_deref()));
+        rows.push(render_item_row(item, selected_item_id));
     }
 
     push_section(&mut rows, "RECENT LANDED", landed.len(), GREEN);
     for item in landed {
-        rows.push(render_item_row(item, selected_id.as_deref()));
+        rows.push(render_item_row(item, selected_item_id));
     }
 
-    if !app.dag.nodes.is_empty() {
-        push_section(&mut rows, "STACKS / WORKTREES", app.dag.nodes.len(), PURPLE);
-        append_stack_rows(&mut rows, &app.dag.nodes);
-    }
-
-    if rows.len() == 3 {
-        rows.push(ListItem::new(Line::from(Span::styled(
-            "  No items match.",
-            Style::default().fg(GRAY),
-        ))));
+    if !stacks.is_empty() {
+        push_section(&mut rows, "STACKS / WORKTREES", stacks.len(), PURPLE);
+        for (node, indent, is_last, depth) in &stacks {
+            rows.push(render_stack_row(
+                node,
+                indent,
+                *is_last,
+                *depth,
+                selected_stack_name == Some(node.name.as_str()),
+            ));
+        }
     }
 
     f.render_widget(List::new(rows), area);
@@ -229,20 +245,22 @@ fn render_item_row<'a>(item: &QueueItem, selected_id: Option<&str>) -> ListItem<
     let prio = match item.priority {
         Priority::Urgent => Span::styled("▲▲ ", Style::default().fg(RED).add_modifier(Modifier::BOLD)),
         Priority::High => Span::styled("▲  ", Style::default().fg(YELLOW)),
-        Priority::Normal => Span::raw("   "),
+        Priority::Normal => Span::raw(""),
         Priority::Low => Span::styled("▽  ", Style::default().fg(GRAY)),
     };
+
+    let pr_title = item.title.as_deref().unwrap_or(&item.slug);
     let meta = match item.state {
-        ItemState::Quarantined(r) => format!("  [{r}]"),
+        ItemState::Quarantined(r) => format!("  #{} · [{r}]", item.slug),
         ItemState::Landed => item
             .verify_secs
-            .map(|s| format!("  {s:.1}s"))
-            .unwrap_or_default(),
-        _ if !item.after.is_empty() => format!("  after:{}", item.after.join(",")),
-        _ => String::new(),
+            .map(|s| format!("  #{} · {s:.1}s", item.slug))
+            .unwrap_or_else(|| format!("  #{}", item.slug)),
+        _ if !item.after.is_empty() => format!("  #{} · after:{}", item.slug, item.after.join(",")),
+        _ => format!("  #{} · @{}", item.slug, item.branch),
     };
 
-    let id_style = if is_selected {
+    let title_style = if is_selected {
         Style::default().fg(WHITE).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(OFF_WHITE)
@@ -252,7 +270,7 @@ fn render_item_row<'a>(item: &QueueItem, selected_id: Option<&str>) -> ListItem<
         Span::styled(prefix, Style::default().fg(PURPLE)),
         Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
         prio,
-        Span::styled(item.id.clone(), id_style),
+        Span::styled(pr_title.to_string(), title_style),
         Span::styled(meta, Style::default().fg(GRAY)),
     ]);
     let mut row = ListItem::new(line);
@@ -262,24 +280,13 @@ fn render_item_row<'a>(item: &QueueItem, selected_id: Option<&str>) -> ListItem<
     row
 }
 
-fn append_stack_rows<'a>(rows: &mut Vec<ListItem<'a>>, nodes: &[DagNode]) {
-    let roots: Vec<&DagNode> = nodes
-        .iter()
-        .filter(|n| n.from.is_empty() || !nodes.iter().any(|p| p.name == n.from[0]))
-        .collect();
-    for root in roots {
-        append_stack_node(rows, nodes, root, "", true, 0);
-    }
-}
-
-fn append_stack_node<'a>(
-    rows: &mut Vec<ListItem<'a>>,
-    nodes: &[DagNode],
+fn render_stack_row<'a>(
     node: &DagNode,
     indent: &str,
     is_last: bool,
     depth: usize,
-) {
+    is_selected: bool,
+) -> ListItem<'a> {
     let branch_glyph = if depth == 0 {
         ""
     } else if is_last {
@@ -299,89 +306,108 @@ fn append_stack_node<'a>(
             LeaseState::Reaped => ("·", GRAY),
         }
     };
-    let mut tag = format!("  {}", node.state.as_str());
+    let folder = compact_path(&node.path);
+    let mut tag = format!("  {}  {folder}", node.state.as_str());
     if node.expired && !node.landed {
         tag.push_str(" · expired");
     }
-    if node.from.len() > 1 {
-        tag.push_str(&format!("  (from:{})", node.from.join(",")));
-    }
 
-    rows.push(ListItem::new(Line::from(vec![
+    let name_style = if is_selected {
+        Style::default().fg(WHITE).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(OFF_WHITE)
+    };
+    let mut row = ListItem::new(Line::from(vec![
         Span::raw("  "),
         Span::styled(format!("{indent}{branch_glyph}"), Style::default().fg(BORDER)),
         Span::styled(format!("{state_glyph} "), Style::default().fg(state_col)),
-        Span::styled(node.name.clone(), Style::default().fg(WHITE)),
+        Span::styled(node.name.clone(), name_style),
         Span::styled(tag, Style::default().fg(GRAY)),
-    ])));
-
-    let children: Vec<&DagNode> = nodes
-        .iter()
-        .filter(|c| c.from.first().is_some_and(|p| p == &node.name))
-        .collect();
-    let child_indent = if depth == 0 {
-        String::new()
-    } else if is_last {
-        format!("{indent}   ")
-    } else {
-        format!("{indent}│  ")
-    };
-    for (idx, child) in children.iter().enumerate() {
-        append_stack_node(
-            rows,
-            nodes,
-            child,
-            &child_indent,
-            idx + 1 == children.len(),
-            depth + 1,
-        );
+    ]));
+    if is_selected {
+        row = row.style(Style::default().bg(SELECTION_BG));
     }
+    row
+}
+
+fn compact_path(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if let Some(rest) = path.strip_prefix(&home) {
+            return format!("~{rest}");
+        }
+    }
+    path.to_string()
 }
 
 fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let Some(item) = app.current_item() else {
-        let empty = Paragraph::new(Line::from(Span::styled(
-            " Select an item to inspect.",
-            Style::default().fg(GRAY),
-        )));
-        f.render_widget(empty, area);
-        return;
-    };
+    match app.current_row() {
+        Some(SelectableRow::Item(item)) => render_item_inspector(f, area, app, &item),
+        Some(SelectableRow::Stack(node)) => render_stack_inspector(f, area, app, &node),
+        None => {
+            let empty = Paragraph::new(Line::from(Span::styled(
+                " Select a PR or stack to inspect.",
+                Style::default().fg(GRAY),
+            )));
+            f.render_widget(empty, area);
+        }
+    }
+}
 
+fn render_item_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, item: &QueueItem) {
     let (state_label, state_color) = match item.state {
         ItemState::Testing => ("TESTING", BLUE),
-        ItemState::Queued => ("QUEUED", YELLOW),
+        ItemState::Queued => ("OPEN", BLUE),
         ItemState::Quarantined(r) => (
             match r {
-                crate::core::state::QuarantineReason::RebaseConflict => "CONFLICT",
-                crate::core::state::QuarantineReason::GateFailed => "GATE FAILED",
+                QuarantineReason::RebaseConflict => "CONFLICT",
+                QuarantineReason::GateFailed => "GATE FAILED",
                 _ => "QUARANTINED",
             },
             RED,
         ),
-        ItemState::Landed => ("LANDED", GREEN),
+        ItemState::Landed => ("MERGED", GREEN),
     };
     let short_sha = &item.sha[..8.min(item.sha.len())];
+    let pr_title = app
+        .title_cache
+        .as_deref()
+        .or(item.title.as_deref())
+        .unwrap_or(&item.id);
+
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                format!(" {} ", state_label),
+                format!(" {state_label} "),
                 Style::default()
                     .fg(SURFACE_0)
                     .bg(state_color)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(item.id.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+            Span::styled(pr_title.to_string(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
-            Span::styled(" branch: ", Style::default().fg(GRAY)),
+            Span::styled(format!(" #{} ", item.id), Style::default().fg(GRAY)),
             Span::styled(item.branch.clone(), Style::default().fg(PURPLE)),
-            Span::styled("  sha: ", Style::default().fg(GRAY)),
-            Span::styled(short_sha.to_string(), Style::default().fg(BLUE)),
+            Span::styled(" → ", Style::default().fg(GRAY)),
+            Span::styled(app.queue.target_branch.clone(), Style::default().fg(GREEN)),
+            Span::styled(format!("  {short_sha}"), Style::default().fg(BLUE)),
         ]),
     ];
 
+    if let Some(ref who) = item.submitted_by {
+        lines.push(Line::from(vec![
+            Span::styled(" author: ", Style::default().fg(GRAY)),
+            Span::styled(who.clone(), Style::default().fg(OFF_WHITE)),
+        ]));
+    }
+    if let Some(folder) = app.linked_folder(item) {
+        lines.push(Line::from(vec![
+            Span::styled(" folder: ", Style::default().fg(GRAY)),
+            Span::styled(compact_path(folder), Style::default().fg(BLUE)),
+            Span::styled("  [Y] yank", Style::default().fg(GRAY)),
+        ]));
+    }
     if !item.after.is_empty() {
         lines.push(Line::from(vec![
             Span::styled(" after:  ", Style::default().fg(GRAY)),
@@ -394,12 +420,15 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Span::styled(format!("{secs:.2}s"), Style::default().fg(GREEN)),
         ]));
     }
+    if !app.body_cache.is_empty() {
+        lines.push(Line::from(""));
+        for l in app.body_cache.lines().take(4) {
+            lines.push(Line::from(Span::styled(format!(" {l}"), Style::default().fg(OFF_WHITE))));
+        }
+    }
     if let Some(ref summary) = item.failure_summary {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(" {summary}"),
-            Style::default().fg(RED),
-        )));
+        lines.push(Line::from(Span::styled(format!(" {summary}"), Style::default().fg(RED))));
     }
     if matches!(item.state, ItemState::Quarantined(_)) {
         lines.push(Line::from(vec![
@@ -422,17 +451,84 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         format!(" {detail_title}"),
         Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
     )));
-    let body = if is_failure {
-        &app.failure_cache
-    } else {
-        &app.diff_cache
-    };
+    let body = if is_failure { &app.failure_cache } else { &app.diff_cache };
     for l in body.lines().take(24) {
         lines.push(if is_failure {
             highlight_json_line(l, " ")
         } else {
             highlight_diff_line(l, " ")
         });
+    }
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_stack_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, node: &DagNode) {
+    let (label, col) = if node.landed {
+        ("LANDED", GREEN)
+    } else if node.archived {
+        ("ARCHIVED", PURPLE)
+    } else {
+        match node.state {
+            LeaseState::Active => ("ACTIVE", BLUE),
+            LeaseState::Submitted => ("SUBMITTED", OFF_WHITE),
+            LeaseState::Claimable => ("CLAIMABLE", RED),
+            LeaseState::Reaped => ("REAPED", GRAY),
+        }
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {label} "),
+                Style::default().fg(SURFACE_0).bg(col).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(node.name.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled(" folder: ", Style::default().fg(GRAY)),
+            Span::styled(compact_path(&node.path), Style::default().fg(BLUE)),
+            Span::styled("  [y] yank", Style::default().fg(GRAY)),
+        ]),
+        Line::from(vec![
+            Span::styled(" branch: ", Style::default().fg(GRAY)),
+            Span::styled(node.branch.clone(), Style::default().fg(PURPLE)),
+        ]),
+    ];
+
+    if !node.from.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(" from:   ", Style::default().fg(GRAY)),
+            Span::styled(node.from.join(", "), Style::default().fg(OFF_WHITE)),
+        ]));
+    }
+    if !node.dependents.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(" children:", Style::default().fg(GRAY)),
+            Span::styled(format!(" {}", node.dependents.join(", ")), Style::default().fg(OFF_WHITE)),
+        ]));
+    }
+    if let Some(ref title) = app.title_cache {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" {title}"),
+            Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
+        )));
+    }
+    if !app.body_cache.is_empty() {
+        for l in app.body_cache.lines().take(4) {
+            lines.push(Line::from(Span::styled(format!(" {l}"), Style::default().fg(OFF_WHITE))));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " Head Diff (Enter fullscreen)",
+        Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+    )));
+    for l in app.diff_cache.lines().take(20) {
+        lines.push(highlight_diff_line(l, " "));
     }
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
@@ -554,7 +650,7 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState) {
                 Style::default().fg(SURFACE_0).bg(BLUE).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " j/k nav · / filter · d drain · p pause · r retry · P prio · x cancel · y copy · b bisect · l log · q quit",
+                " j/k nav · / filter · y copy · Y yank folder · d drain · r retry · x cancel · b bisect · l log · q quit",
                 Style::default().fg(GRAY),
             ),
             Span::styled(filter_badge, Style::default().fg(YELLOW)),
@@ -605,7 +701,10 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         OverlayMode::LiveLog => content.lines().map(highlight_log_line).collect(),
         OverlayMode::FailureJson => content.lines().map(|l| highlight_json_line(l, "")).collect(),
         OverlayMode::DiffPreview => content.lines().map(|l| highlight_diff_line(l, "")).collect(),
-        _ => content.lines().map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(WHITE)))).collect(),
+        _ => content
+            .lines()
+            .map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(WHITE))))
+            .collect(),
     };
 
     let block = Block::default()
@@ -681,9 +780,10 @@ mod tests {
             failure_summary: None,
             repro_cmd: None,
             base_sha: None,
-            lease_id: None,
-            submitted_by: None,
+            lease_id: Some("api".into()),
+            submitted_by: Some("agent-1".into()),
             session: None,
+            title: Some("feat(api): add rate limiting".into()),
         });
         queue.items.push(QueueItem {
             id: "bad-2".into(),
@@ -704,6 +804,7 @@ mod tests {
             lease_id: None,
             submitted_by: None,
             session: None,
+            title: Some("fix(auth): broken token check".into()),
         });
         AppState {
             queue,
@@ -755,7 +856,9 @@ mod tests {
             search_mode: false,
             search_query: String::new(),
             status_msg: "Ready".into(),
-            inspected_id: Some("api-1".into()),
+            inspected_key: Some("item:api-1".into()),
+            title_cache: Some("feat(api): add rate limiting".into()),
+            body_cache: "Adds per-IP token bucket.".into(),
             diff_cache: "+ added line\n- removed line".into(),
             failure_cache: String::new(),
             log_cache: String::new(),
@@ -772,6 +875,18 @@ mod tests {
     }
 
     #[test]
+    fn search_query_filters_items_and_stacks_and_resolves_folder() {
+        let mut app = sample_app();
+        // 2 queue items + 2 stack nodes
+        assert_eq!(app.selectable_rows().len(), 4);
+        assert_eq!(app.linked_folder(&app.queue.items[0]), Some("/tmp/api"));
+
+        app.search_query = "rate limiting".into();
+        let filtered = app.selectable_rows();
+        assert_eq!(filtered.len(), 1);
+    }
+
+    #[test]
     fn syntax_highlighters_style_diff_json_and_logs() {
         let diff = highlight_diff_line(" src/main.rs | 4 ++--", "");
         assert!(diff.spans.len() >= 4);
@@ -780,15 +895,5 @@ mod tests {
         assert_eq!(json.spans[3].style.fg, Some(GREEN));
         let log = highlight_log_line("ERROR: test failed");
         assert_eq!(log.spans[0].style.fg, Some(RED));
-    }
-
-    #[test]
-    fn search_query_filters_selectable_items() {
-        let mut app = sample_app();
-        assert_eq!(app.selectable_items().len(), 2);
-        app.search_query = "cargo".into();
-        let filtered = app.selectable_items();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].id, "bad-2");
     }
 }

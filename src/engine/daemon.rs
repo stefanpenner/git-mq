@@ -614,6 +614,7 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         session: effective_session,
         base_sha: leased_meta.as_ref().map(|m| m.base_sha.clone()),
         lease_id: leased_meta.as_ref().map(|m| m.lease_name.clone()),
+        title: repo.commit_title_and_body(&sha).0,
     };
 
     // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.

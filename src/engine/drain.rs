@@ -611,6 +611,7 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
                 session: None,
                 base_sha: None,
                 lease_id: None,
+                title: None,
             });
         }
     }

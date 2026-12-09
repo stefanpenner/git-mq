@@ -269,6 +269,7 @@ mod tests {
             session: None,
             base_sha: None,
             lease_id: None,
+            title: None,
         }
     }
 
