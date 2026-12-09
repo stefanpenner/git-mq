@@ -41,6 +41,11 @@ pub enum MetricsEvent {
         repo: String,
         action: String,
     },
+    Fix {
+        ts: u64,
+        repo: String,
+        status: String,
+    },
     Rollup {
         ts: u64,
         repo: String,
@@ -52,6 +57,12 @@ pub enum MetricsEvent {
         conflicts: u64,
         bisects: u64,
         claims: u64,
+        #[serde(default)]
+        fixes_dispatched: u64,
+        #[serde(default)]
+        fixes_completed: u64,
+        #[serde(default)]
+        fixes_failed: u64,
         wt_created: u64,
         wt_stacked: u64,
         wt_pruned: u64,
@@ -71,6 +82,12 @@ pub struct MetricsRollup {
     pub conflicts: u64,
     pub bisects: u64,
     pub claims: u64,
+    #[serde(default)]
+    pub fixes_dispatched: u64,
+    #[serde(default)]
+    pub fixes_completed: u64,
+    #[serde(default)]
+    pub fixes_failed: u64,
     pub wt_created: u64,
     pub wt_stacked: u64,
     pub wt_pruned: u64,
@@ -217,6 +234,9 @@ pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, n
             conflicts: r.conflicts,
             bisects: r.bisects,
             claims: r.claims,
+            fixes_dispatched: r.fixes_dispatched,
+            fixes_completed: r.fixes_completed,
+            fixes_failed: r.fixes_failed,
             wt_created: r.wt_created,
             wt_stacked: r.wt_stacked,
             wt_pruned: r.wt_pruned,
@@ -242,6 +262,7 @@ fn event_ts(ev: &MetricsEvent) -> u64 {
         | MetricsEvent::Batch { ts, .. }
         | MetricsEvent::Claim { ts, .. }
         | MetricsEvent::Worktree { ts, .. }
+        | MetricsEvent::Fix { ts, .. }
         | MetricsEvent::Rollup { ts, .. } => *ts,
     }
 }
@@ -252,6 +273,7 @@ fn event_repo(ev: &MetricsEvent) -> &str {
         | MetricsEvent::Batch { repo, .. }
         | MetricsEvent::Claim { repo, .. }
         | MetricsEvent::Worktree { repo, .. }
+        | MetricsEvent::Fix { repo, .. }
         | MetricsEvent::Rollup { repo, .. } => repo,
     }
 }
@@ -285,6 +307,18 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             "reap_expired" => r.wt_reaped += 1,
             _ => {}
         },
+        MetricsEvent::Fix { status, .. } => match status.as_str() {
+            "spawned" => r.fixes_dispatched += 1,
+            "completed" => {
+                r.fixes_dispatched += 1;
+                r.fixes_completed += 1;
+            }
+            "failed" | "max_attempts_reached" => {
+                r.fixes_dispatched += 1;
+                r.fixes_failed += 1;
+            }
+            _ => {}
+        },
         MetricsEvent::Rollup {
             submits,
             stacked_submits,
@@ -294,6 +328,9 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             conflicts,
             bisects,
             claims,
+            fixes_dispatched,
+            fixes_completed,
+            fixes_failed,
             wt_created,
             wt_stacked,
             wt_pruned,
@@ -309,6 +346,9 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             r.conflicts += conflicts;
             r.bisects += bisects;
             r.claims += claims;
+            r.fixes_dispatched += fixes_dispatched;
+            r.fixes_completed += fixes_completed;
+            r.fixes_failed += fixes_failed;
             r.wt_created += wt_created;
             r.wt_stacked += wt_stacked;
             r.wt_pruned += wt_pruned;
@@ -363,6 +403,7 @@ mod tests {
                 verify_secs: 9.0,
             },
             MetricsEvent::Claim { ts: 130, repo: "beta".into() },
+            MetricsEvent::Fix { ts: 135, repo: "beta".into(), status: "completed".into() },
             MetricsEvent::Worktree { ts: 140, repo: "alpha".into(), action: "stacked_new".into() },
             MetricsEvent::Worktree { ts: 150, repo: "alpha".into(), action: "prune".into() },
         ];
@@ -381,6 +422,9 @@ mod tests {
         assert_eq!(r.conflicts, 1);
         assert_eq!(r.bisects, 1);
         assert_eq!(r.claims, 1);
+        assert_eq!(r.fixes_dispatched, 1);
+        assert_eq!(r.fixes_completed, 1);
+        assert_eq!(r.fixes_failed, 0);
         assert_eq!(r.wt_created, 1);
         assert_eq!(r.wt_stacked, 1);
         assert_eq!(r.wt_pruned, 1);

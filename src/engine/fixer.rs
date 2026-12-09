@@ -13,6 +13,7 @@ use crate::engine::config::load_trusted_target_config;
 use crate::engine::daemon::claim_failure;
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
+use crate::engine::metrics::{self, MetricsEvent};
 use crate::engine::wt::{wt_new, WtNewOptions};
 
 #[derive(Debug, Clone, Default)]
@@ -100,6 +101,14 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
     let attempts_path = paths.root.join("fix-attempts.json");
     let attempt = next_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts);
     let Some(attempt) = attempt else {
+        metrics::record(
+            &metrics::repo_metrics_path(&paths.root),
+            &MetricsEvent::Fix {
+                ts: metrics::now_unix(),
+                repo: repo.repo_name(),
+                status: "max_attempts_reached".into(),
+            },
+        );
         return Ok(FixReport {
             status: "max_attempts_reached".into(),
             item_id: Some(item_id),
@@ -131,7 +140,7 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         });
     }
 
-    spawn_fixer(
+    let rep = spawn_fixer(
         &cfg.fixer.command,
         &worktree,
         &fixers_dir,
@@ -140,7 +149,16 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         &prompt,
         attempt,
         opts.background,
-    )
+    )?;
+    metrics::record(
+        &metrics::repo_metrics_path(&paths.root),
+        &MetricsEvent::Fix {
+            ts: metrics::now_unix(),
+            repo: repo.repo_name(),
+            status: rep.status.clone(),
+        },
+    );
+    Ok(rep)
 }
 
 fn resolve_fixer_worktree(

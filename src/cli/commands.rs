@@ -389,7 +389,7 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
         let avg_batch = if rollup.batches > 0 { resolved as f64 / rollup.batches as f64 } else { 0.0 };
         emit(&rollup, json, || {
             format!(
-                "Global ({} repos)\nTraffic     submits={} (stacked={})  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr\nLatency     verify: min={:.1}s p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (quarantined={} conflict={} [{:.1}%])  bisects={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
+                "Global ({} repos)\nTraffic     submits={} (stacked={})  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr\nLatency     verify: min={:.1}s p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (quarantined={} conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
                 rollup.repos_count,
                 rollup.submits,
                 rollup.stacked_submits,
@@ -407,6 +407,9 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
                 rollup.conflicts,
                 conflict_rate,
                 rollup.bisects,
+                rollup.fixes_completed,
+                rollup.fixes_dispatched,
+                rollup.fixes_failed,
                 rollup.wt_created,
                 rollup.wt_stacked,
                 rollup.wt_pruned,
@@ -447,6 +450,9 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
                     "conflict_count": stats.conflict_count,
                     "conflict_rate": stats.conflict_rate,
                     "bisects": history.bisects,
+                    "fixes_dispatched": history.fixes_dispatched,
+                    "fixes_completed": history.fixes_completed,
+                    "fixes_failed": history.fixes_failed,
                 },
                 "saturation": {
                     "queue_depth": stats.queue_depth,
@@ -461,7 +467,7 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
     }
     emit(&payload, json, || {
         format!(
-            "Traffic     submitted={}  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr  active={:.1}/hr  overall={:.1}/hr\nLatency     verify: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s | wait: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (gate={} [{:.1}%]  conflict={} [{:.1}%])  bisects={}\nSaturation  queue_depth={} (queued={} testing={})  batch_size={}  consecutive_failures={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
+            "Traffic     submitted={}  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr  active={:.1}/hr  overall={:.1}/hr\nLatency     verify: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s | wait: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (gate={} [{:.1}%]  conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nSaturation  queue_depth={} (queued={} testing={})  batch_size={}  consecutive_failures={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
             stats.total_submitted,
             stats.landed,
             stats.batches_total,
@@ -483,6 +489,9 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
             stats.conflict_count,
             stats.conflict_rate * 100.0,
             history.bisects,
+            history.fixes_completed,
+            history.fixes_dispatched,
+            history.fixes_failed,
             stats.queue_depth,
             stats.queued,
             stats.testing,
