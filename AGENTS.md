@@ -3,11 +3,12 @@
 1. **Keep the primary root checkout strictly coordination-only.**
    - Only run inspection and queue-coordination commands (`git mq status`, `git mq wt ...`, `git mq doctor`, `git mq claim`) from the root checkout.
    - `git mq hook install` installs both `pre-commit` (blocks automated agent commits on root `main`) and `pre-push` (blocks direct pushes bypassing `git-mq`).
-2. **Work inside leased `git-mq` worktrees.**
+2. **Work inside leased pooled `git-mq` worktrees (never raw `git worktree add`).**
    - Inspect in-flight work first (`git mq status`, `git mq wt dag`, `git mq failures`), then start in a linked worktree:
      ```sh
      git mq wt new <slug> --owner <agent>
      ```
+   - `.mq.toml` enables `pool_size = 4` with `clean_ignored = false`, so `git mq wt new <slug>` creates a task-named symlink `.worktrees/<slug> -> wt-slot-*` and keeps gitignored Cargo build caches warm across tasks.
 3. **Run both gate checks before submitting.**
    ```sh
    cargo clippy --all-targets -- -D warnings && cargo clippy --no-default-features --all-targets -- -D warnings

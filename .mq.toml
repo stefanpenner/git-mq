@@ -9,6 +9,7 @@ poll_secs = 10
 
 [worktrees]
 dir = ".worktrees"
+pool_size = 4
 default_ttl_secs = 1800
 
 [[gates]]
