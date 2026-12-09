@@ -19,7 +19,8 @@ use crate::engine::daemon::{
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
 use crate::engine::impact::{analyze_batch, are_independent, BarrierClass, ImpactMode, ItemImpact};
 use crate::engine::lock::{DrainLock, MqPaths};
-use crate::engine::runner::{run_gates_with_context, GateRunContext};
+use crate::engine::executor::{build_executor, TrustTier};
+use crate::engine::runner::{run_gates_with_executor, GateRunContext};
 use crate::engine::wt;
 
 /// Options for `git mq drain`.
@@ -484,7 +485,11 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 let changed = repo.changed_paths(&wt_path, &base_sha, &candidate_sha).unwrap_or_default();
                 let (verify_mode, scoped_targets_vec, full_targets_vec) =
                     resolve_sub_gate_scope(sub, trusted_cfg.impact.as_ref(), &batch_impact_map);
-                let dag = match run_gates_with_context(
+                let executor = match build_executor(&trusted_cfg.executor) {
+                    Ok(ex) => ex,
+                    Err(e) => return fail_simple(QuarantineReason::Unknown, "executor", e.to_string(), &base_sha),
+                };
+                let dag = match run_gates_with_executor(
                     &trusted_cfg.gates,
                     &wt_path,
                     &paths.logs_dir,
@@ -495,7 +500,11 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                         verify_mode,
                         scoped_targets: scoped_targets_vec.as_deref(),
                         full_targets: full_targets_vec.as_deref(),
+                        base_sha: Some(&base_sha),
+                        candidate_sha: Some(&candidate_sha),
+                        trust_tier: TrustTier::Speculative,
                     },
+                    executor.as_ref(),
                 ) {
                     Ok(d) => {
                         total_gate_secs += d.total_secs;

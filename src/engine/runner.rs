@@ -4,10 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::engine::config::{GateConfig, GateScope, SummaryFormat};
+use crate::engine::executor::{
+    ExecAttestation, GateExecRequest, GateExecutor, LocalShellExecutor, TrustTier,
+};
 
 /// Result of running a single gate.
 #[derive(Debug, Clone)]
@@ -24,9 +26,10 @@ pub struct GateOutcome {
     pub tail: String,
     pub failed_targets: Vec<String>,
     pub passed_targets: Vec<String>,
+    pub attestation: Option<ExecAttestation>,
 }
 
-/// Shared execution context passed to `run_gates_with_context`.
+/// Shared execution context passed to `run_gates_with_context` / `run_gates_with_executor`.
 #[derive(Debug, Clone, Default)]
 pub struct GateRunContext<'a> {
     pub batch_number: u64,
@@ -37,6 +40,9 @@ pub struct GateRunContext<'a> {
     pub scoped_targets: Option<&'a [String]>,
     /// Universe target patterns when `verify_mode == "full"`.
     pub full_targets: Option<&'a [String]>,
+    pub base_sha: Option<&'a str>,
+    pub candidate_sha: Option<&'a str>,
+    pub trust_tier: TrustTier,
 }
 
 /// Overall outcome of running the configured gate DAG.
@@ -69,17 +75,32 @@ pub fn run_gates(
             verify_mode: "full",
             scoped_targets: None,
             full_targets: None,
+            base_sha: None,
+            candidate_sha: None,
+            trust_tier: TrustTier::Speculative,
         },
     )
 }
 
-/// Execute all configured `[[gates]]` with optional `[impact]` scoping metadata.
+/// Execute all configured `[[gates]]` with optional `[impact]` scoping metadata using `LocalShellExecutor`.
 pub fn run_gates_with_context(
     gates: &[GateConfig],
     worktree: &Path,
     logs_dir: &Path,
     current_log: &Path,
     ctx: &GateRunContext<'_>,
+) -> Result<DagOutcome> {
+    run_gates_with_executor(gates, worktree, logs_dir, current_log, ctx, &LocalShellExecutor)
+}
+
+/// Execute all configured `[[gates]]` via the provided pluggable `GateExecutor`.
+pub fn run_gates_with_executor(
+    gates: &[GateConfig],
+    worktree: &Path,
+    logs_dir: &Path,
+    current_log: &Path,
+    ctx: &GateRunContext<'_>,
+    executor: &dyn GateExecutor,
 ) -> Result<DagOutcome> {
     let start = Instant::now();
     if gates.is_empty() {
@@ -108,7 +129,7 @@ pub fn run_gates_with_context(
             for gate_name in &wave {
                 let gate = *by_name.get(gate_name.as_str()).expect("validated gate");
                 handles.push(s.spawn(move || {
-                    run_single_gate(gate, worktree, logs_dir, current_log, ctx)
+                    run_single_gate(gate, worktree, logs_dir, current_log, ctx, executor)
                 }));
             }
             handles
@@ -200,6 +221,7 @@ fn run_single_gate(
     logs_dir: &Path,
     current_log: &Path,
     ctx: &GateRunContext<'_>,
+    executor: &dyn GateExecutor,
 ) -> Result<GateOutcome> {
     let batch_number = ctx.batch_number;
     let safe_name: String = gate
@@ -226,6 +248,7 @@ fn run_single_gate(
             tail: String::new(),
             failed_targets: Vec::new(),
             passed_targets: Vec::new(),
+            attestation: None,
         });
     }
 
@@ -235,6 +258,11 @@ fn run_single_gate(
         ctx.verify_mode
     };
     let mut targets_file: Option<PathBuf> = None;
+    let verify_targets: &[String] = if verify_mode == "scoped" {
+        ctx.scoped_targets.unwrap_or(&[])
+    } else {
+        ctx.full_targets.unwrap_or(&[])
+    };
     if gate.scope == GateScope::Impact {
         if verify_mode == "scoped" {
             let list = ctx.scoped_targets.unwrap_or(&[]);
@@ -258,6 +286,7 @@ fn run_single_gate(
                     tail: String::new(),
                     failed_targets: Vec::new(),
                     passed_targets: Vec::new(),
+                    attestation: None,
                 });
             }
             let path = logs_dir.join(format!("batch-{batch_number}-{safe_name}-targets.txt"));
@@ -282,36 +311,49 @@ fn run_single_gate(
     let mut last_code: Option<i32> = None;
     let mut timed_out = false;
     let mut attempts = 0u32;
+    let mut last_attestation: Option<ExecAttestation> = None;
 
     for attempt in 1..=max_attempts {
         attempts = attempt;
         let _ = fs::remove_file(&summary_path);
         let header = format!(
-            "[git-mq] gate '{}' attempt {attempt}/{max_attempts} (mode={verify_mode}): {}\n",
-            gate.name, gate.run
+            "[git-mq] gate '{}' attempt {attempt}/{max_attempts} (executor={}, mode={verify_mode}): {}\n",
+            gate.name,
+            executor.name(),
+            gate.run
         );
         append_log(&log_path, &header);
         append_log(current_log, &header);
 
-        let (code, is_timeout, output_bytes) = exec_shell_isolated(
-            &gate.run,
+        let exec_out = executor.execute(&GateExecRequest {
+            gate_name: &gate.name,
+            cmd: &gate.run,
             worktree,
-            gate.timeout_secs.max(1),
+            base_sha: ctx.base_sha,
+            candidate_sha: ctx.candidate_sha,
+            timeout_secs: gate.timeout_secs.max(1),
             summary_env_key,
-            &summary_path,
-            gate.workers,
+            summary_path: &summary_path,
+            workers: gate.workers,
             batch_number,
             verify_mode,
-            targets_file.as_deref(),
-        )?;
-        let out_str = String::from_utf8_lossy(&output_bytes);
+            targets_file: targets_file.as_deref(),
+            verify_targets,
+            changed_paths: ctx.changed_paths,
+            trust_tier: ctx.trust_tier,
+        })?;
+        if let Some(ref bytes) = exec_out.summary_bytes {
+            let _ = fs::write(&summary_path, bytes);
+        }
+        let out_str = String::from_utf8_lossy(&exec_out.output);
         append_log(&log_path, &out_str);
         append_log(current_log, &out_str);
 
-        last_code = code;
-        timed_out = is_timeout;
+        last_code = exec_out.exit_code;
+        timed_out = exec_out.timed_out;
+        last_attestation = exec_out.attestation;
 
-        if !is_timeout && code == Some(0) {
+        if !timed_out && last_code == Some(0) {
             let harvested = harvest_summary(&summary_path, gate.summary_format);
             return Ok(GateOutcome {
                 name: gate.name.clone(),
@@ -326,12 +368,13 @@ fn run_single_gate(
                 tail: String::new(),
                 failed_targets: Vec::new(),
                 passed_targets: harvested.passed_targets,
+                attestation: last_attestation,
             });
         }
 
-        let is_transient = !is_timeout
+        let is_transient = !timed_out
             && attempt < max_attempts
-            && (code.is_some_and(|c| gate.retry_exit_codes.contains(&c))
+            && (last_code.is_some_and(|c| gate.retry_exit_codes.contains(&c))
                 || matches_retry_pattern(&gate.retry_patterns, &out_str));
 
         if is_transient {
@@ -339,7 +382,7 @@ fn run_single_gate(
             let backoff_ms = (200u64 << (attempt - 1).min(5)).min(5000);
             let note = format!(
                 "[git-mq] gate '{}' hit transient failure (exit {:?}); retrying in {}ms\n",
-                gate.name, code, backoff_ms
+                gate.name, last_code, backoff_ms
             );
             append_log(&log_path, &note);
             append_log(current_log, &note);
@@ -376,6 +419,7 @@ fn run_single_gate(
         tail: full_log,
         failed_targets: harvested.failed_targets,
         passed_targets: harvested.passed_targets,
+        attestation: last_attestation,
     })
 }
 
@@ -530,101 +574,6 @@ fn append_log(path: &Path, text: &str) {
     }
 }
 
-/// Run a shell command in its own process group so timeout kills the entire child tree cleanly.
-#[allow(clippy::too_many_arguments)]
-fn exec_shell_isolated(
-    cmd: &str,
-    worktree: &Path,
-    timeout_secs: u64,
-    summary_env_key: &str,
-    summary_path: &Path,
-    workers: usize,
-    batch_number: u64,
-    verify_mode: &str,
-    targets_file: Option<&Path>,
-) -> Result<(Option<i32>, bool, Vec<u8>)> {
-    let capture_path = summary_path.with_extension("out");
-    let out_file = File::create(&capture_path)?;
-    let err_file = out_file.try_clone()?;
-
-    let mut command = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    };
-
-    command
-        .current_dir(worktree)
-        .env(summary_env_key, summary_path)
-        .env("MQ_WORKERS", workers.to_string())
-        .env("MQ_BATCH_ID", batch_number.to_string())
-        .env("MQ_VERIFY_MODE", verify_mode)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out_file))
-        .stderr(Stdio::from(err_file));
-
-    if let Some(path) = targets_file {
-        command.env("MQ_VERIFY_TARGETS_FILE", path);
-    } else {
-        command.env_remove("MQ_VERIFY_TARGETS_FILE");
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            command.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = command.spawn().with_context(|| format!("failed to spawn gate: {cmd}"))?;
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut timed_out = false;
-    let mut exit_code = None;
-
-    loop {
-        if let Some(status) = child.try_wait()? {
-            exit_code = status.code();
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            kill_process_group(&mut child);
-            let _ = child.wait();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-
-    let bytes = fs::read(&capture_path).unwrap_or_default();
-    let _ = fs::remove_file(&capture_path);
-    Ok((exit_code, timed_out, bytes))
-}
-
-#[cfg(unix)]
-fn kill_process_group(child: &mut std::process::Child) {
-    let pgid = child.id() as libc::pid_t;
-    unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
-    }
-    std::thread::sleep(Duration::from_millis(150));
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(child: &mut std::process::Child) {
-    let _ = child.kill();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,6 +670,9 @@ mod tests {
                 verify_mode: "scoped",
                 scoped_targets: Some(&targets),
                 full_targets: None,
+                base_sha: None,
+                candidate_sha: None,
+                trust_tier: TrustTier::Speculative,
             },
         )
         .unwrap();

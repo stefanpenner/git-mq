@@ -21,6 +21,85 @@ pub struct MqConfig {
     pub hooks: HooksConfig,
     #[serde(default)]
     pub fixer: FixerConfig,
+    #[serde(default)]
+    pub executor: ExecutorConfig,
+}
+
+/// Gate execution backend (`[executor]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutorKind {
+    #[default]
+    Local,
+    FirecrackerVsock,
+}
+
+/// Action Cache write policy enforced by `mq-vsock-proxy` on guest RBE traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcWritePolicy {
+    /// Block `ActionCache.UpdateActionResult` from speculative guest VMs.
+    #[default]
+    Block,
+    /// Tag writes with an isolated speculative instance name.
+    RewriteInstance,
+    /// Allow writes upstream (recommended only for `TrustedMain`).
+    Allow,
+}
+
+/// Gate executor backend configuration (`[executor]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutorConfig {
+    pub kind: ExecutorKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecracker: Option<FirecrackerConfig>,
+}
+
+/// Firecracker microVM + UDS-bridged `AF_VSOCK` execution settings (`[executor.firecracker]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirecrackerConfig {
+    pub firecracker_bin: String,
+    pub jailer_bin: Option<String>,
+    pub snapshot_path: String,
+    pub mem_file_path: String,
+    pub rootfs_base_path: Option<String>,
+    pub cow_clone_cmd: Option<String>,
+    pub runtime_dir: String,
+    /// Existing Firecracker vsock UDS endpoint (when connecting to a pre-warmed VM/pool).
+    pub vsock_uds_path: Option<String>,
+    pub control_port: u32,
+    pub rbe_proxy_port: u32,
+    pub rbe_upstream_addr: Option<String>,
+    pub speculative_ac_policy: AcWritePolicy,
+    pub speculative_instance_name: String,
+    pub reseed_entropy: bool,
+    pub guest_workspace: String,
+    pub connect_timeout_secs: u64,
+}
+
+impl Default for FirecrackerConfig {
+    fn default() -> Self {
+        Self {
+            firecracker_bin: "firecracker".into(),
+            jailer_bin: None,
+            snapshot_path: String::new(),
+            mem_file_path: String::new(),
+            rootfs_base_path: None,
+            cow_clone_cmd: None,
+            runtime_dir: "/tmp/git-mq-fc".into(),
+            vsock_uds_path: None,
+            control_port: 5200,
+            rbe_proxy_port: 5201,
+            rbe_upstream_addr: None,
+            speculative_ac_policy: AcWritePolicy::Block,
+            speculative_instance_name: "mq-speculative".into(),
+            reseed_entropy: true,
+            guest_workspace: "/workspace".into(),
+            connect_timeout_secs: 15,
+        }
+    }
 }
 
 /// Batch ordering policy when `[impact]` is enabled.
@@ -637,5 +716,37 @@ max_defer_secs = 60
         assert_eq!(imp.schedule, ImpactScheduleMode::Fifo);
         assert_eq!(imp.fast_lane_max_targets, 8);
         assert_eq!(imp.max_defer_secs, 60);
+    }
+
+    #[test]
+    fn parses_executor_config_defaults_and_firecracker_overrides() {
+        let minimal: MqConfig = toml::from_str("[queue]\n").expect("valid minimal");
+        assert_eq!(minimal.executor.kind, ExecutorKind::Local);
+        assert!(minimal.executor.firecracker.is_none());
+
+        let fc_cfg: MqConfig = toml::from_str(
+            r#"
+[executor]
+kind = "firecracker_vsock"
+
+[executor.firecracker]
+snapshot_path = "/var/lib/mq/main.snap"
+mem_file_path = "/var/lib/mq/main.mem"
+rbe_upstream_addr = "127.0.0.1:8980"
+speculative_ac_policy = "block"
+control_port = 5200
+rbe_proxy_port = 5201
+"#,
+        )
+        .expect("valid firecracker toml");
+        assert_eq!(fc_cfg.executor.kind, ExecutorKind::FirecrackerVsock);
+        let fc = fc_cfg.executor.firecracker.expect("firecracker config");
+        assert_eq!(fc.firecracker_bin, "firecracker");
+        assert_eq!(fc.snapshot_path, "/var/lib/mq/main.snap");
+        assert_eq!(fc.mem_file_path, "/var/lib/mq/main.mem");
+        assert_eq!(fc.rbe_upstream_addr.as_deref(), Some("127.0.0.1:8980"));
+        assert_eq!(fc.speculative_ac_policy, AcWritePolicy::Block);
+        assert!(fc.reseed_entropy);
+        assert_eq!(fc.guest_workspace, "/workspace");
     }
 }

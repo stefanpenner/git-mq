@@ -166,6 +166,10 @@ The built-in `bazel` driver reads Bazel tags (`mq-barrier`, `mq-always-verify`, 
 
 Gates run as plain shell commands, so pointing one at Bazel RBE, Buck2, or a remote test cluster tests whole batches in parallel with a warm local analysis cache.
 
+### Sandboxed execution (`[executor]`)
+
+By default gates run directly in the local worktree (`[executor] kind = "local"`). Setting `kind = "firecracker_vsock"` restores a Firecracker microVM snapshot, sends the candidate patch diff and `MQ_VERIFY_TARGETS_FILE` over `AF_VSOCK` without exposing `.git` or host secrets inside the guest, and proxies RBE traffic through a host-side `vsock` proxy where `speculative_ac_policy = "block"` rejects unlanded `ActionCache.UpdateActionResult` writes.
+
 - **Pre-push guard:** `git mq hook install` blocks direct pushes to `main` across worktrees while allowing `drain`, feature branches, and `refs/mq/*`. Set `GIT_MQ_ALLOW_DIRECT_PUSH=1` when idle (`GIT_MQ_FORCE_DIRECT_PUSH=1` during an active drain) to override.
 - **Remote sync (experimental):** `queue_sync = "local"` (default) keeps `refs/mq/*` local. Setting `queue_sync = "remote"` syncs queue, failure, and claim refs over `origin` so multiple hosts can share one runner (~300–800 ms submit latency; cards remain local). See [PR #1](https://github.com/stefanpenner/git-mq/pull/1).
 - **Storage layout:** queue refs (`refs/mq/{queue,failed,claimed}/*`), worktree cut-points (`refs/mq/base/*`), and archives (`refs/mq/archived/*`) live in Git refs; local state and logs live under `.git/mq/`.
