@@ -121,7 +121,7 @@ Gates are plain shell commands, so pointing one at Bazel RBE, Buck2, or a remote
 ## Formal verification
 
 - **Lean 4** (`formal/lean/MergeQueue.lean`, zero `sorry`): bisect, conservation, and truncation proofs.
-- **TLA+** (`formal/tla/`): model-checked specs for `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, and `WorktreeLease`.
+- **TLA+** (`formal/tla/`): model-checked specs for `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, `WorktreeLease`, `FixerDispatch`, and `CancelReplacePrune`.
 
 Run `./formal/verify.sh` to check both.
 

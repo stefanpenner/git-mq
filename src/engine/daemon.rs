@@ -321,6 +321,7 @@ where
     let _state_lock = StateLock::acquire_blocking(paths)?;
     let mut state = load_state(paths, repo, target_branch, target_sha, default_batch_size);
     let result = mutate(&mut state)?;
+    state.prune_cancelled_items(|id| crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some());
     state.repo_name = repo.repo_name();
     state.paused = paths.is_paused();
     state.updated_at = now_unix();
@@ -333,6 +334,7 @@ pub fn set_queue_paused(repo: &GitRepo, paths: &MqPaths, paused: bool) -> Result
     let _state_lock = StateLock::acquire_blocking(paths)?;
     paths.set_paused(paused)?;
     let mut state = load_state(paths, repo, "", "", 4);
+    state.prune_cancelled_items(|id| crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some());
     state.paused = paused;
     state.repo_name = repo.repo_name();
     state.updated_at = now_unix();
@@ -579,13 +581,6 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
             .as_ref()
             .and_then(|m| m.replaces_failure_id.clone())
     });
-    if let Some(ref old_id) = effective_replaces {
-        let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
-        let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
-        let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
-        let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
-        let _ = fs::remove_file(paths.failure_path(old_id));
-    }
 
     let effective_owner = opts
         .owner
@@ -619,11 +614,50 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     };
 
     // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.
-    update_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size, |state| {
+    let new_ref_name = item.ref_name.clone();
+    if let Err(err) = update_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size, |state| {
         if let Some(ref old_id) = effective_replaces {
-            if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
-                old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
-                old_item.failure_summary = Some(format!("replaced by {id}"));
+            if let Some(old_item) = state.items.iter().find(|i| i.id == *old_id) {
+                if matches!(old_item.state, ItemState::Testing) {
+                    bail!(
+                        "item '{old_id}' is currently testing in an active batch; wait for completion before replacing"
+                    );
+                }
+            }
+            if *old_id != id {
+                let old_queue_ref = format!("{}{old_id}", cfg.queue.normalized_ref_prefix());
+                let _ = repo.delete_ref(queue_remote.as_deref(), &old_queue_ref);
+            }
+            let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
+            let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
+            let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
+            let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
+            let _ = fs::remove_file(paths.failure_path(old_id));
+
+            // Retarget any queued items depending on `old_id` to follow the replacement `id`.
+            for queued_item in state
+                .items
+                .iter_mut()
+                .filter(|i| matches!(i.state, ItemState::Queued) && i.id != *old_id && i.id != id)
+            {
+                if queued_item.after.iter().any(|d| d == old_id) {
+                    let mut rewritten = Vec::with_capacity(queued_item.after.len());
+                    for dep in &queued_item.after {
+                        let next_dep = if dep == old_id { &id } else { dep };
+                        if !rewritten.iter().any(|existing: &String| existing == next_dep) {
+                            rewritten.push(next_dep.clone());
+                        }
+                    }
+                    queued_item.after = rewritten;
+                }
+            }
+
+            if *old_id != id {
+                if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
+                    old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
+                    old_item.finished_at = Some(ts);
+                    old_item.failure_summary = Some(format!("replaced by {id}"));
+                }
             }
         }
         if let Some(existing) = state.items.iter_mut().find(|i| i.id == id) {
@@ -635,7 +669,12 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
             crate::engine::fixer::write_watcher_pid(&paths.root, &id, pid);
         }
         Ok(())
-    })?;
+    }) {
+        if effective_replaces.as_deref() != Some(id.as_str()) {
+            let _ = repo.delete_ref(queue_remote.as_deref(), &new_ref_name);
+        }
+        return Err(err);
+    }
     let post_submit = (|| -> Result<()> {
         if let Some(ref meta) = leased_meta {
             wt::mark_lease_submitted(repo, paths, &meta.lease_name, &id, &sha)?;

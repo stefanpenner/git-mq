@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 
 /// Priority level for queue scheduling. Higher priority items drain first.
@@ -88,6 +89,11 @@ pub enum ItemState {
 impl ItemState {
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Landed | Self::Quarantined(_))
+    }
+
+    /// True for actionable quarantine failures (excludes intentionally cancelled/replaced items).
+    pub fn is_active_failure(&self) -> bool {
+        matches!(self, Self::Quarantined(r) if *r != QuarantineReason::Cancelled)
     }
 
     pub fn label(&self) -> &'static str {
@@ -272,6 +278,9 @@ impl QueueState {
         let mut max_ts = 0u64;
 
         for item in &self.items {
+            if matches!(item.state, ItemState::Quarantined(QuarantineReason::Cancelled)) {
+                continue;
+            }
             min_ts = min_ts.min(item.submitted_at);
             max_ts = max_ts.max(item.submitted_at);
             activity_ts.push(item.submitted_at);
@@ -379,7 +388,7 @@ impl QueueState {
         let failed = self
             .items
             .iter()
-            .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
+            .filter(|i| i.state.is_active_failure())
             .count();
         if queued > 0 {
             return format!(
@@ -392,6 +401,25 @@ impl QueueState {
             );
         }
         "Queue is empty and healthy. Run `git mq submit --name <slug>` to enqueue work.".into()
+    }
+
+    /// Remove intentionally cancelled/replaced items once no live watcher or active dependent references them.
+    pub fn prune_cancelled_items(&mut self, mut is_watcher_alive: impl FnMut(&str) -> bool) -> usize {
+        let live_deps: HashSet<String> = self
+            .items
+            .iter()
+            .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
+            .flat_map(|i| i.after.iter().cloned())
+            .collect();
+        let before = self.items.len();
+        self.items.retain(|i| {
+            let is_cancelled = matches!(i.state, ItemState::Quarantined(QuarantineReason::Cancelled));
+            if !is_cancelled {
+                return true;
+            }
+            live_deps.contains(&i.id) || is_watcher_alive(&i.id)
+        });
+        before.saturating_sub(self.items.len())
     }
 }
 
@@ -493,5 +521,87 @@ mod tests {
         let mut ts = [36010, 10, 0, 36000, 100];
         assert_eq!(peak_window_count(&mut ts, 3600), 3);
         assert_eq!(active_span_secs(&mut ts, 1800), 1910.0);
+    }
+
+    fn mk_item(id: &str, state: ItemState, after: Vec<&str>) -> QueueItem {
+        QueueItem {
+            id: id.into(),
+            slug: id.into(),
+            sha: format!("{id}-sha"),
+            branch: id.into(),
+            ref_name: format!("refs/mq/queue/{id}"),
+            priority: Priority::Normal,
+            after: after.into_iter().map(ToOwned::to_owned).collect(),
+            submitted_at: 100,
+            state,
+            landed_sha: None,
+            finished_at: Some(110),
+            verify_secs: Some(1.0),
+            failure_summary: None,
+            repro_cmd: None,
+            submitted_by: None,
+            session: None,
+            base_sha: None,
+            lease_id: None,
+            title: None,
+        }
+    }
+
+    #[test]
+    fn cancelled_items_excluded_from_stats_and_next_action() {
+        let state = QueueState {
+            repo_name: "demo".into(),
+            target_branch: "main".into(),
+            target_sha: "abc".into(),
+            paused: false,
+            daemon_pid: None,
+            batch_counter: 1,
+            consecutive_failures: 0,
+            effective_batch_size: 4,
+            updated_at: 110,
+            active_batch: None,
+            last_bisect_tree: None,
+            items: vec![
+                mk_item("ok-1", ItemState::Landed, vec![]),
+                mk_item("c-1", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),
+                mk_item("c-2", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),
+            ],
+        };
+        let stats = state.compute_stats();
+        assert_eq!(stats.landed, 1);
+        assert_eq!(stats.quarantined, 0);
+        assert_eq!(stats.gate_failure_count, 0);
+        assert_eq!(stats.failure_rate, 0.0);
+        assert!(
+            !state.next_action().contains("quarantined"),
+            "next_action={}",
+            state.next_action()
+        );
+    }
+
+    #[test]
+    fn prune_cancelled_respects_watchers_and_live_dependents() {
+        let mut state = QueueState {
+            items: vec![
+                mk_item("c_free", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),
+                mk_item("c_watched", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),
+                mk_item("c_dep", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),
+                mk_item("child", ItemState::Queued, vec!["c_dep"]),
+            ],
+            ..Default::default()
+        };
+
+        let pruned1 = state.prune_cancelled_items(|id| id == "c_watched");
+        assert_eq!(pruned1, 1);
+        let ids1: Vec<&str> = state.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids1, vec!["c_watched", "c_dep", "child"]);
+
+        // Once watcher exits and child resolves to DepFailed, both remaining cancelled items prune.
+        state.items.iter_mut().find(|i| i.id == "child").unwrap().state =
+            ItemState::Quarantined(QuarantineReason::DepFailed);
+        let pruned2 = state.prune_cancelled_items(|_| false);
+        assert_eq!(pruned2, 2);
+        let ids2: Vec<&str> = state.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids2, vec!["child"]);
     }
 }

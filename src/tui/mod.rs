@@ -97,7 +97,7 @@ impl AppState {
             self.queue
                 .items
                 .iter()
-                .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
+                .filter(|i| i.state.is_active_failure())
                 .filter(matches_item)
                 .cloned()
                 .map(SelectableRow::Item),
@@ -211,7 +211,7 @@ fn sync_inspector_cache(app: &mut AppState, repo: &GitRepo, paths: &MqPaths) {
             let (title, body) = repo.commit_title_and_body(&it.sha);
             app.title_cache = title.or_else(|| it.title.clone());
             app.body_cache = body;
-            app.failure_cache = if matches!(it.state, ItemState::Quarantined(_)) {
+            app.failure_cache = if it.state.is_active_failure() {
                 inspect::read_failure_card(paths, Some(&it))
             } else {
                 String::new()

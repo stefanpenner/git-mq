@@ -178,7 +178,7 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let quarantined: Vec<&QueueItem> = selectable
         .iter()
         .filter_map(|r| match r {
-            SelectableRow::Item(i) if matches!(i.state, ItemState::Quarantined(_)) => Some(i),
+            SelectableRow::Item(i) if i.state.is_active_failure() => Some(i),
             _ => None,
         })
         .collect();
@@ -430,7 +430,7 @@ fn render_item_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, item: &Q
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(format!(" {summary}"), Style::default().fg(RED))));
     }
-    if matches!(item.state, ItemState::Quarantined(_)) {
+    if item.state.is_active_failure() {
         lines.push(Line::from(vec![
             Span::styled(" actions: ", Style::default().fg(GRAY)),
             Span::styled("[r] retry  ", Style::default().fg(GREEN)),
@@ -895,5 +895,41 @@ mod tests {
         assert_eq!(json.spans[3].style.fg, Some(GREEN));
         let log = highlight_log_line("ERROR: test failed");
         assert_eq!(log.spans[0].style.fg, Some(RED));
+    }
+
+    #[test]
+    fn tui_hides_cancelled_items_from_quarantined_section() {
+        let mut app = sample_app();
+        app.queue.items.push(QueueItem {
+            id: "cancelled-3".into(),
+            slug: "cancelled".into(),
+            branch: "feat/cancelled".into(),
+            sha: "000011112222".into(),
+            ref_name: "refs/mq/queue/cancelled-3".into(),
+            priority: Priority::Normal,
+            after: vec![],
+            submitted_at: 105,
+            finished_at: Some(106),
+            verify_secs: None,
+            landed_sha: None,
+            state: ItemState::Quarantined(QuarantineReason::Cancelled),
+            failure_summary: Some("cancelled by user".into()),
+            repro_cmd: None,
+            base_sha: None,
+            lease_id: None,
+            submitted_by: None,
+            session: None,
+            title: Some("chore: superseded".into()),
+        });
+        let rows = app.selectable_rows();
+        let item_ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                crate::tui::SelectableRow::Item(it) => Some(it.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(item_ids.contains(&"bad-2"));
+        assert!(!item_ids.contains(&"cancelled-3"));
     }
 }

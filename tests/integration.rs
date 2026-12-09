@@ -2496,3 +2496,130 @@ on_fail = 'git mq fix --item "$MQ_ITEM_ID"'
         .contains(&format!("git mq watch {to_id}")));
     assert!(!f.work.join(".git/mq/watchers").join(format!("{to_id}.pid")).exists());
 }
+
+#[test]
+fn t35_cancel_and_replace_prune_state_retarget_deps_and_clean_refs() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    // 1. Cancelling an unwatched queued item prunes it from state.json, excludes it from stats,
+    //    and leaves no stale queue ref or quarantined count.
+    f.commit_branch("feat-c1", &[("c1.txt", "1\n")]);
+    let c1 = f.submit("feat-c1", "c1", &[]);
+    let canc1 = f.mq_json(&["cancel", &c1]);
+    assert_eq!(canc1["id"], c1);
+
+    let st1 = f.mq_json(&["status"]);
+    assert!(
+        !st1["items"].as_array().unwrap().iter().any(|i| i["id"] == c1),
+        "cancelled unwatched item must be pruned from status.items: {st1}"
+    );
+    assert_eq!(st1["counts"]["quarantined"], 0);
+    assert!(!st1["next_action"].as_str().unwrap().contains("quarantined"));
+    let stats1 = f.mq_json(&["stats"]);
+    assert_eq!(stats1["quarantined"], 0);
+    let qrefs1 = git(&f.work, &["for-each-ref", "--format=%(refname)", "refs/mq/queue/"]);
+    assert!(!qrefs1.contains(&c1), "queue ref for cancelled item must be deleted: {qrefs1}");
+
+    // 2. Submitting `--replaces <old>` for a queued item deletes its queue ref, prunes old from
+    //    state.json, retargets queued children's `after` to new, and lands both together!
+    f.commit_branch("feat-old", &[("old.txt", "v1\n")]);
+    let old_id = f.submit("feat-old", "old", &[]);
+    f.commit_branch("feat-child", &[("child.txt", "child\n")]);
+    let child_id = f.submit("feat-child", "child", &["--after", &old_id]);
+
+    f.commit_branch("feat-new", &[("old.txt", "v2\n")]);
+    let new_id = f.submit("feat-new", "new", &["--replaces", &old_id]);
+
+    let qrefs2 = git(&f.work, &["for-each-ref", "--format=%(refname)", "refs/mq/queue/"]);
+    assert!(!qrefs2.contains(&old_id), "old queue ref must be deleted on --replaces: {qrefs2}");
+    let st2 = f.mq_json(&["status"]);
+    assert!(
+        !st2["items"].as_array().unwrap().iter().any(|i| i["id"] == old_id),
+        "replaced item must be pruned from status.items: {st2}"
+    );
+    let child_entry = st2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == child_id)
+        .expect("child present");
+    let child_after: Vec<&str> = child_entry["after"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(child_after, vec![new_id.as_str()]);
+
+    let dr2 = f.mq_json(&["drain", "--once"]);
+    let landed2: Vec<&str> = dr2["landed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(landed2.contains(&new_id.as_str()) && landed2.contains(&child_id.as_str()), "dr2={dr2}");
+    assert!(dr2["quarantined"].as_array().unwrap().is_empty());
+    assert_eq!(f.mq_json(&["stats"])["quarantined"], 0);
+
+    // 3. Cancelling a parent while a queued dependent exists must retain parent until the dependent
+    //    is quarantined with `dep_failed` (never admit child prematurely!), then prune parent.
+    f.commit_branch("feat-p", &[("p.txt", "p\n")]);
+    let p_id = f.submit("feat-p", "p", &[]);
+    f.commit_branch("feat-blocked", &[("blocked.txt", "b\n")]);
+    let blocked_id = f.submit("feat-blocked", "blocked", &["--after", &p_id]);
+
+    let _ = f.mq_json(&["cancel", &p_id]);
+    let st3_before = f.mq_json(&["status"]);
+    assert!(
+        st3_before["items"].as_array().unwrap().iter().any(|i| i["id"] == p_id),
+        "parent must stay while queued child depends on it: {st3_before}"
+    );
+
+    let dr3 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr3["quarantined"].as_array().unwrap(), &vec![Value::String(blocked_id.clone())]);
+    assert!(
+        !dr3["landed"].as_array().unwrap().iter().any(|v| v == &blocked_id),
+        "blocked child must NEVER land after parent cancel: {dr3}"
+    );
+    let st3_after = f.mq_json(&["status"]);
+    assert!(
+        !st3_after["items"].as_array().unwrap().iter().any(|i| i["id"] == p_id),
+        "parent must be pruned once blocked child is quarantined: {st3_after}"
+    );
+
+    // 4. Cancelling an item with an active watcher pid keeps it until watcher exits.
+    f.commit_branch("feat-w", &[("w.txt", "w\n")]);
+    let w_id = f.submit("feat-w", "w", &[]);
+    let watchers_dir = f.work.join(".git/mq/watchers");
+    fs::create_dir_all(&watchers_dir).unwrap();
+    let pid_file = watchers_dir.join(format!("{w_id}.pid"));
+    fs::write(&pid_file, std::process::id().to_string()).unwrap();
+
+    let _ = f.mq_json(&["cancel", &w_id]);
+    let st4_watched = f.mq_json(&["status"]);
+    assert!(
+        st4_watched["items"].as_array().unwrap().iter().any(|i| i["id"] == w_id),
+        "watched cancelled item must remain until watcher exits: {st4_watched}"
+    );
+
+    fs::remove_file(&pid_file).unwrap();
+    let _ = f.mq_json(&["pause"]);
+    let _ = f.mq_json(&["resume"]);
+    let st4_after = f.mq_json(&["status"]);
+    assert!(
+        !st4_after["items"].as_array().unwrap().iter().any(|i| i["id"] == w_id),
+        "cancelled item must prune once watcher exits: {st4_after}"
+    );
+}
