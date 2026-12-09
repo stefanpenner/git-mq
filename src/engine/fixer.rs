@@ -253,6 +253,11 @@ fn spawn_fixer(
         .stdin(Stdio::piped());
 
     if background {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let _ = fs::create_dir_all(fixers_dir);
         let log_file = fixers_dir.join(format!("{item_id}.log"));
         let log = fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
