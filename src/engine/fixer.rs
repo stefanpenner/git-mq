@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 
 use crate::core::failure::FailureReport;
 use crate::engine::config::load_trusted_target_config;
-use crate::engine::daemon::claim_failure;
+use crate::engine::daemon::{claim_failure, load_failures};
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
 use crate::engine::metrics::{self, MetricsEvent};
@@ -70,6 +70,38 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         });
     }
 
+    if opts.dry_run {
+        let failures = load_failures(paths)?;
+        let card = match opts.item_id.as_deref() {
+            Some(id) => failures.into_iter().find(|f| f.item_id == id),
+            None => failures.into_iter().next(),
+        };
+        let Some(card) = card else {
+            return Ok(FixReport {
+                status: "empty".into(),
+                item_id: opts.item_id.clone(),
+                attempt: 0,
+                worktree: None,
+                pid: None,
+                prompt: None,
+                next_action: "No matching failure card available.".into(),
+            });
+        };
+        let attempts_path = paths.root.join("fix-attempts.json");
+        let attempt = peek_attempt(&attempts_path, &card.item_id, cfg.fixer.max_attempts).unwrap_or(cfg.fixer.max_attempts);
+        let failure_json = card.to_bounded_json();
+        let prompt = build_fixer_prompt(&card.item_id, &target_branch, Path::new("<isolated-worktree>"), &failure_json);
+        return Ok(FixReport {
+            status: "dry_run".into(),
+            item_id: Some(card.item_id),
+            attempt,
+            worktree: card.worktree_path,
+            pid: None,
+            prompt: Some(prompt),
+            next_action: "Dry run only; no claim or agent spawned.".into(),
+        });
+    }
+
     let claim = claim_failure(
         repo,
         paths,
@@ -99,9 +131,7 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         .unwrap_or_default();
 
     let attempts_path = paths.root.join("fix-attempts.json");
-    let attempt = if opts.dry_run {
-        peek_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts)
-    } else {
+    let attempt = {
         metrics::record(
             &metrics::repo_metrics_path(&paths.root),
             &MetricsEvent::Claim {
@@ -138,18 +168,6 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         .map(FailureReport::to_bounded_json)
         .unwrap_or_else(|| "{}".into());
     let prompt = build_fixer_prompt(&item_id, &target_branch, &worktree, &failure_json);
-
-    if opts.dry_run {
-        return Ok(FixReport {
-            status: "dry_run".into(),
-            item_id: Some(item_id),
-            attempt,
-            worktree: Some(worktree.display().to_string()),
-            pid: None,
-            prompt: Some(prompt),
-            next_action: "Dry run only; no agent spawned.".into(),
-        });
-    }
 
     let rep = spawn_fixer(
         &cfg.fixer.command,
