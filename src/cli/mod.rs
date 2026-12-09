@@ -81,6 +81,14 @@ pub enum Command {
         force: bool,
         #[arg(long)]
         local_only: bool,
+        #[arg(long, hide = true)]
+        internal_run: bool,
+        #[arg(long, hide = true)]
+        worktree: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        prompt_file: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        command: Option<String>,
     },
     /// Re-enqueue a quarantined item.
     Retry {

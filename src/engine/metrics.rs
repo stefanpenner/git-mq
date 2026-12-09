@@ -313,8 +313,14 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
                 r.fixes_dispatched += 1;
                 r.fixes_completed += 1;
             }
+            "detached_completed" => {
+                r.fixes_completed += 1;
+            }
             "failed" | "max_attempts_reached" => {
                 r.fixes_dispatched += 1;
+                r.fixes_failed += 1;
+            }
+            "detached_failed" => {
                 r.fixes_failed += 1;
             }
             _ => {}

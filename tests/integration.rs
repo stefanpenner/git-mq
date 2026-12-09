@@ -2725,3 +2725,161 @@ run = "exit 0"
         "cancelled item must prune once watcher exits: {st4_after}"
     );
 }
+
+#[test]
+fn t37_background_fixer_records_completion_and_failure_metrics() {
+    // 1. Background fixer exiting 0 records completed + cleans .pid file.
+    let f_ok = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+
+[[gates]]
+name = "fail_once"
+run = "test -f ok.txt"
+
+[fixer]
+command = "exit 0"
+"#,
+    );
+    f_ok.commit_branch("bad-ok", &[("other.txt", "x\n")]);
+    let ok_id = f_ok.submit("bad-ok", "bad-ok", &[]);
+    let dr_ok = f_ok.mq_json(&["drain", "--once"]);
+    assert_eq!(dr_ok["quarantined"].as_array().unwrap(), &vec![Value::String(ok_id.clone())]);
+
+    let fix_ok = f_ok.mq_json(&["fix", "--item", &ok_id, "--background"]);
+    assert_eq!(fix_ok["status"], "spawned");
+    let pid_file = f_ok.work.join(format!(".git/mq/fixers/{ok_id}.pid"));
+    for _ in 0..80 {
+        if !pid_file.exists() {
+            let st = f_ok.mq_json(&["stats"]);
+            if st["history"]["fixes_completed"].as_u64().unwrap_or(0) >= 1 {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let st_ok = f_ok.mq_json(&["stats"]);
+    assert_eq!(st_ok["history"]["fixes_dispatched"], 1, "stats={st_ok}");
+    assert_eq!(st_ok["history"]["fixes_completed"], 1, "stats={st_ok}");
+    assert_eq!(st_ok["history"]["fixes_failed"], 0, "stats={st_ok}");
+    assert!(!pid_file.exists(), "detached fixer must clean up pid file");
+
+    // 2. Background fixer exiting non-zero records failed + cleans .pid file.
+    let f_bad = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+
+[[gates]]
+name = "fail_gate"
+run = "exit 1"
+
+[fixer]
+command = "exit 2"
+"#,
+    );
+    f_bad.commit_branch("bad-fail", &[("other.txt", "y\n")]);
+    let fail_id = f_bad.submit("bad-fail", "bad-fail", &[]);
+    let _ = f_bad.mq_json(&["drain", "--once"]);
+
+    let fix_bad = f_bad.mq_json(&["fix", "--item", &fail_id, "--background"]);
+    assert_eq!(fix_bad["status"], "spawned");
+    let bad_pid = f_bad.work.join(format!(".git/mq/fixers/{fail_id}.pid"));
+    for _ in 0..80 {
+        if !bad_pid.exists() {
+            let st = f_bad.mq_json(&["stats"]);
+            if st["history"]["fixes_failed"].as_u64().unwrap_or(0) >= 1 {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let st_bad = f_bad.mq_json(&["stats"]);
+    assert_eq!(st_bad["history"]["fixes_dispatched"], 1, "stats={st_bad}");
+    assert_eq!(st_bad["history"]["fixes_failed"], 1, "stats={st_bad}");
+    assert!(!bad_pid.exists(), "failed detached fixer must clean up pid file");
+}
+
+#[test]
+fn t38_submit_reports_inflight_file_overlap_and_worktree_repro_and_lifetime_stats() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+
+[[gates]]
+name = "need_pass"
+run = "test ! -f fail.flag"
+"#,
+    );
+
+    // 1. In-flight file overlap warning across two queued items touching `shared.txt`.
+    let wt_a = f.mq_json(&["wt", "new", "feat-a", "--owner", "a"]);
+    let wt_a_path = PathBuf::from(wt_a["lease"]["path"].as_str().unwrap());
+    fs::write(wt_a_path.join("shared.txt"), "from a\n").unwrap();
+    git(&wt_a_path, &["add", "shared.txt"]);
+    git(&wt_a_path, &["commit", "-m", "edit shared in a"]);
+    let sub_a = serde_json::from_str::<Value>(&mq_in(&wt_a_path, &["--json", "submit"]).1).unwrap();
+    let id_a = sub_a["id"].as_str().unwrap().to_string();
+
+    let wt_b = f.mq_json(&["wt", "new", "feat-b", "--owner", "b"]);
+    let wt_b_path = PathBuf::from(wt_b["lease"]["path"].as_str().unwrap());
+    fs::write(wt_b_path.join("shared.txt"), "from b\n").unwrap();
+    git(&wt_b_path, &["add", "shared.txt"]);
+    git(&wt_b_path, &["commit", "-m", "edit shared in b"]);
+    let sub_b = serde_json::from_str::<Value>(&mq_in(&wt_b_path, &["--json", "submit"]).1).unwrap();
+    let overlaps = sub_b["overlaps"].as_array().expect("overlaps field present");
+    assert_eq!(overlaps.len(), 1, "sub_b={sub_b}");
+    assert_eq!(overlaps[0]["item_id"], id_a);
+    assert_eq!(overlaps[0]["files"], serde_json::json!(["shared.txt"]));
+
+    let _ = f.mq_json(&["cancel", sub_b["id"].as_str().unwrap()]);
+    let _ = f.mq_json(&["cancel", &id_a]);
+
+    // 2. Quarantined worktree emits worktree-aware retry_command (no `git checkout -B`)
+    //    and lifetime gate_failure_count survives `--replaces` prune.
+    let wt_fix = f.mq_json(&["wt", "new", "fixable", "--owner", "agent"]);
+    let wt_fix_path = PathBuf::from(wt_fix["lease"]["path"].as_str().unwrap());
+    fs::write(wt_fix_path.join("fail.flag"), "1\n").unwrap();
+    git(&wt_fix_path, &["add", "fail.flag"]);
+    git(&wt_fix_path, &["commit", "-m", "fails gate"]);
+    let bad_sub = serde_json::from_str::<Value>(&mq_in(&wt_fix_path, &["--json", "submit"]).1).unwrap();
+    let bad_id = bad_sub["id"].as_str().unwrap().to_string();
+
+    let dr1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr1["quarantined"].as_array().unwrap(), &vec![Value::String(bad_id.clone())]);
+
+    let fail_json: Value = serde_json::from_str(
+        &fs::read_to_string(f.work.join(format!(".git/mq/failures/{bad_id}.json"))).unwrap(),
+    )
+    .unwrap();
+    let retry_cmd = fail_json["retry_command"].as_str().unwrap();
+    assert!(!retry_cmd.contains("git checkout -B"), "retry_command={retry_cmd}");
+    assert!(
+        retry_cmd.contains(&wt_fix_path.display().to_string()),
+        "retry_command should target leased worktree: {retry_cmd}"
+    );
+
+    // Claim quarantined lease, fix in worktree, and replace.
+    let _ = f.mq_json(&["claim", &bad_id, "--owner", "agent"]);
+    fs::remove_file(wt_fix_path.join("fail.flag")).unwrap();
+    fs::write(wt_fix_path.join("clean.txt"), "ok\n").unwrap();
+    git(&wt_fix_path, &["add", "-A"]);
+    git(&wt_fix_path, &["commit", "-m", "fixed"]);
+    let (s2_rc, s2_out, s2_err) = mq_in(&wt_fix_path, &["--json", "submit", "--replaces", &bad_id]);
+    assert_eq!(s2_rc, 0, "resubmit failed: stdout={s2_out} stderr={s2_err}");
+    let dr2 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr2["landed"].as_array().unwrap().len(), 1, "dr2={dr2}");
+
+    let st = f.mq_json(&["stats"]);
+    assert_eq!(st["quarantined"], 0, "active quarantined cleared: {st}");
+    assert_eq!(st["gate_failure_count"], 1, "lifetime gate_failure_count preserved: {st}");
+    assert!(
+        st["failure_rate"].as_f64().unwrap() > 0.4,
+        "lifetime failure_rate must reflect replaced failure: {st}"
+    );
+}

@@ -8,12 +8,12 @@ use crate::core::failure::CARD_KIND_ABANDONED_WORKTREE;
 use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_target_config, render_default_config};
 use crate::engine::daemon::{
-    cancel_item, claim_failure, has_active_claim, latest_target_sha, load_failures, load_state,
-    maybe_spawn_auto_drain, now_unix, retry_item, run_daemon_loop, set_queue_paused, submit_item,
-    sync_worktree, PreflightConflictError, SubmitOptions,
+    cancel_item, claim_failure, detect_inflight_overlaps, has_active_claim, latest_target_sha,
+    load_failures, load_state, maybe_spawn_auto_drain, now_unix, retry_item, run_daemon_loop,
+    set_queue_paused, submit_item, sync_worktree, PreflightConflictError, SubmitOptions,
 };
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
-use crate::engine::fixer::{run_fix, FixOptions, WatchGuard};
+use crate::engine::fixer::{run_detached_fixer, run_fix, FixOptions, WatchGuard};
 use crate::engine::git::GitRepo;
 use crate::engine::hook::{
     evaluate_pre_commit, install_pre_commit_hook, install_pre_push_hook, pre_commit_hook_path,
@@ -45,7 +45,20 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             dry_run,
             force,
             local_only,
-        } => cmd_fix(&repo, &paths, item, background, dry_run, force, local_only, json),
+            internal_run,
+            worktree,
+            prompt_file,
+            command,
+        } => {
+            if internal_run {
+                let item_id = item.ok_or_else(|| anyhow!("missing --item for --internal-run"))?;
+                let wt_dir = worktree.unwrap_or_else(|| repo.root().to_path_buf());
+                let pfile = prompt_file.ok_or_else(|| anyhow!("missing --prompt-file"))?;
+                let cmd_str = command.ok_or_else(|| anyhow!("missing --command"))?;
+                return run_detached_fixer(&repo, &paths, &item_id, &wt_dir, &pfile, &cmd_str);
+            }
+            cmd_fix(&repo, &paths, item, background, dry_run, force, local_only, json)
+        }
         Command::Failures { latest, id, all } => {
             cmd_failures(&repo, &paths, latest, id.as_deref(), all, json)
         }
@@ -188,9 +201,17 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
 
     let watch_guard = args.wait.then(|| WatchGuard::adopt(&paths.root, &item.id));
 
-    let auto_drain_cfg = load_trusted_target_config(repo, local_only)
-        .map(|(cfg, _, _, _)| cfg.queue.auto_drain)
-        .unwrap_or(false);
+    let (auto_drain_cfg, target_branch_for_overlap, batch_sz_for_overlap) =
+        load_trusted_target_config(repo, local_only)
+            .map(|(cfg, _, _, tb)| (cfg.queue.auto_drain, tb, cfg.queue.batch_size))
+            .unwrap_or((false, String::new(), 4));
+    let overlaps = detect_inflight_overlaps(
+        repo,
+        paths,
+        &target_branch_for_overlap,
+        batch_sz_for_overlap,
+        &item,
+    );
     let auto_drain_spawned = if auto_drain_cfg || force_drain {
         maybe_spawn_auto_drain(repo, paths, local_only).unwrap_or(false)
     } else {
@@ -208,6 +229,15 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
 
     if let Some(guard) = watch_guard {
         if !json {
+            for w in &overlaps {
+                eprintln!(
+                    "warn: overlaps {} item {} ({}); consider `--after {}`",
+                    w.state,
+                    w.item_id,
+                    w.files.join(", "),
+                    w.item_id
+                );
+            }
             eprintln!(
                 "submitted {} ({}) -> {} (waiting...)",
                 item.id,
@@ -239,6 +269,9 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
     if auto_drain_spawned {
         payload["auto_drain_spawned"] = serde_json::json!(true);
     }
+    if !overlaps.is_empty() {
+        payload["overlaps"] = serde_json::json!(overlaps);
+    }
     if let Some(ref base) = item.base_sha {
         payload["base_sha"] = serde_json::json!(base);
     }
@@ -246,7 +279,24 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         payload["lease_id"] = serde_json::json!(lid);
     }
     emit(&payload, json, || {
-        format!("submitted {} ({}) -> {}\nnext: git mq watch {}", item.id, &item.sha[..8.min(item.sha.len())], item.ref_name, item.id)
+        let mut msg = String::new();
+        for w in &overlaps {
+            msg.push_str(&format!(
+                "warn: overlaps {} item {} ({}); consider `--after {}`\n",
+                w.state,
+                w.item_id,
+                w.files.join(", "),
+                w.item_id
+            ));
+        }
+        msg.push_str(&format!(
+            "submitted {} ({}) -> {}\nnext: git mq watch {}",
+            item.id,
+            &item.sha[..8.min(item.sha.len())],
+            item.ref_name,
+            item.id
+        ));
+        msg
     })?;
     Ok(0)
 }

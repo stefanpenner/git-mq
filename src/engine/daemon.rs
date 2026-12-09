@@ -53,6 +53,71 @@ pub struct PreflightConflictError {
     pub next_action: String,
 }
 
+/// Advisory warning when a submitted commit edits files also touched by an in-flight item.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OverlapWarning {
+    pub item_id: String,
+    pub state: String,
+    pub files: Vec<String>,
+}
+
+/// Check if `item` edits any files touched by other active `Queued` or `Testing` items.
+pub fn detect_inflight_overlaps(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    target_branch: &str,
+    batch_size: usize,
+    item: &QueueItem,
+) -> Vec<OverlapWarning> {
+    use std::collections::BTreeSet;
+
+    let state = load_state(paths, repo, target_branch, "", batch_size);
+    let my_base = item
+        .base_sha
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!state.target_sha.is_empty()).then_some(state.target_sha.as_str()));
+    let my_files: BTreeSet<String> = repo
+        .changed_files_between(my_base, &item.sha)
+        .into_iter()
+        .collect();
+    if my_files.is_empty() {
+        return Vec::new();
+    }
+
+    let mut warnings = Vec::new();
+    for other in &state.items {
+        if other.id == item.id || item.after.contains(&other.id) {
+            continue;
+        }
+        let state_label = match other.state {
+            ItemState::Queued => "queued",
+            ItemState::Testing => "testing",
+            _ => continue,
+        };
+        let other_base = other
+            .base_sha
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!state.target_sha.is_empty()).then_some(state.target_sha.as_str()));
+        let shared: Vec<String> = repo
+            .changed_files_between(other_base, &other.sha)
+            .into_iter()
+            .filter(|f| my_files.contains(f))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !shared.is_empty() {
+            warnings.push(OverlapWarning {
+                item_id: other.id.clone(),
+                state: state_label.into(),
+                files: shared,
+            });
+        }
+    }
+    warnings
+}
+
 /// Active or expired lease stored as a commit under `refs/mq/claimed/<id>`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClaimLease {
@@ -294,6 +359,9 @@ pub fn load_state(
         updated_at: now_unix(),
         active_batch: None,
         last_bisect_tree: None,
+        lifetime_quarantined: 0,
+        lifetime_conflicts: 0,
+        lifetime_gate_failures: 0,
         items: Vec::new(),
     }
 }
@@ -985,20 +1053,6 @@ pub fn quarantine_item(
     let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
     let short_sha = &item.sha[..8.min(item.sha.len())];
     let short_base = &detail.base_sha[..8.min(detail.base_sha.len())];
-    let retry_command = format!(
-        "git checkout -B {} {} && git rebase {} && git mq submit --name {}",
-        item.slug, short_sha, short_base, item.slug
-    );
-    let next_action = match detail.reason {
-        QuarantineReason::RebaseConflict => {
-            format!("Resolve rebase conflict on {short_base} and re-submit with `git mq submit`.")
-        }
-        QuarantineReason::DepFailed => {
-            "Fix the failed upstream dependency first, then run `git mq retry`.".into()
-        }
-        _ => format!("Fix failing gate '{}' and run `git mq submit`.", detail.gate),
-    };
-
     let lease_info = item
         .lease_id
         .as_deref()
@@ -1008,6 +1062,26 @@ pub fn quarantine_item(
         wt::live_dependents(&all, &l.name)
     } else {
         Vec::new()
+    };
+    let retry_command = if let Some(ref l) = lease_info {
+        format!(
+            "cd {} && git mq sync && git mq submit --replaces {} --wait",
+            l.path, item.id
+        )
+    } else {
+        format!(
+            "git mq wt new fix-{} --owner agent # cherry-pick {} onto {}, then: git mq submit --replaces {} --wait",
+            item.slug, short_sha, short_base, item.id
+        )
+    };
+    let next_action = match detail.reason {
+        QuarantineReason::RebaseConflict => {
+            format!("Resolve rebase conflict on {short_base} and re-submit with `git mq submit`.")
+        }
+        QuarantineReason::DepFailed => {
+            "Fix the failed upstream dependency first, then run `git mq retry`.".into()
+        }
+        _ => format!("Fix failing gate '{}' and run `git mq submit`.", detail.gate),
     };
 
     let report = FailureReport {
@@ -1054,6 +1128,13 @@ pub fn quarantine_item(
     item.finished_at = Some(ts);
     item.failure_summary = Some(detail.summary.clone());
     item.repro_cmd = Some(retry_command);
+
+    state.lifetime_quarantined += 1;
+    if detail.reason == QuarantineReason::RebaseConflict {
+        state.lifetime_conflicts += 1;
+    } else if matches!(detail.reason, QuarantineReason::GateFailed | QuarantineReason::Timeout) {
+        state.lifetime_gate_failures += 1;
+    }
 
     append_event(
         paths,

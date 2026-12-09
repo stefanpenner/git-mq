@@ -93,16 +93,18 @@ impl FailureReport {
             report.kind = default_card_kind();
         }
 
-        // First cap long free-text fields generously, then tighten deterministically until <= 2048 bytes.
+        // First cap long free-text fields generously, keeping next_action untruncated unless
+        // even a stripped card exceeds MAX_FAILURE_JSON_BYTES.
         // Tuple: (summary_lim, tail_lim, action_lim, diff_stat_lim, max_commits, commit_line_lim)
         let budgets: &[(usize, usize, usize, usize, usize, usize)] = &[
-            (280, 900, 180, 320, 8, 80),
-            (200, 600, 140, 220, 6, 72),
-            (160, 350, 120, 160, 5, 64),
-            (120, 180, 100, 120, 4, 56),
-            (96, 80, 80, 80, 3, 48),
-            (64, 0, 64, 48, 2, 40),
-            (32, 0, 32, 0, 0, 0),
+            (280, 900, usize::MAX, 320, 8, 80),
+            (200, 600, usize::MAX, 220, 6, 72),
+            (160, 350, usize::MAX, 160, 5, 64),
+            (120, 180, usize::MAX, 120, 4, 56),
+            (96, 80, usize::MAX, 80, 3, 48),
+            (64, 0, usize::MAX, 48, 2, 40),
+            (48, 0, usize::MAX, 0, 0, 0),
+            (32, 0, 96, 0, 0, 0),
         ];
 
         for &(sum_lim, tail_lim, act_lim, diff_lim, max_commits, commit_lim) in budgets {
@@ -219,5 +221,43 @@ mod tests {
         assert_eq!(parsed.item_id, "item-001");
         assert_eq!(parsed.session.as_deref(), Some(long_session.as_str()));
         assert_eq!(parsed.origin_session.as_deref(), Some(long_session.as_str()));
+    }
+
+    #[test]
+    fn next_action_stays_untruncated_when_tail_can_absorb_budget() {
+        let long_action = "Run `git mq claim wt-port-codex-compiler --owner <agent>`, resume in /Users/example/src/repo/.worktrees/port-codex-compiler, and run `git mq submit --wait` (or `git mq wt rm port-codex-compiler --archive`).";
+        assert!(long_action.len() > 180);
+        let card = FailureReport {
+            schema_version: 1,
+            kind: CARD_KIND_ABANDONED_WORKTREE.into(),
+            item_id: "wt-port-codex-compiler".into(),
+            slug: "port-codex-compiler".into(),
+            sha: "0123456789abcdef".into(),
+            base_sha: "fedcba9876543210".into(),
+            reason: QuarantineReason::Abandoned,
+            gate: "worktree".into(),
+            exit_code: None,
+            summary: "lease expired with unlanded work".into(),
+            tail: "log line\n".repeat(400),
+            retry_command: "cd /repo/.worktrees/port-codex-compiler && git mq submit".into(),
+            next_action: long_action.into(),
+            log_path: "/repo/.git/mq/logs/wt.log".into(),
+            failed_ref: "refs/mq/failed/wt-port-codex-compiler".into(),
+            submitted_by: None,
+            session: None,
+            origin_session: None,
+            worktree_path: Some("/repo/.worktrees/port-codex-compiler".into()),
+            branch: Some("wt/port-codex-compiler".into()),
+            lease_id: Some("port-codex-compiler".into()),
+            deps: Vec::new(),
+            dependents: Vec::new(),
+            commits: Vec::new(),
+            diff_stat: None,
+            timestamp: 1_700_000_000,
+        };
+        let json = card.to_bounded_json();
+        assert!(json.len() <= MAX_FAILURE_JSON_BYTES);
+        let parsed: FailureReport = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(parsed.next_action, long_action);
     }
 }

@@ -260,6 +260,12 @@ pub struct QueueState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bisect_tree: Option<BisectNode>,
     #[serde(default)]
+    pub lifetime_quarantined: u64,
+    #[serde(default)]
+    pub lifetime_conflicts: u64,
+    #[serde(default)]
+    pub lifetime_gate_failures: u64,
+    #[serde(default)]
     pub items: Vec<QueueItem>,
 }
 
@@ -309,11 +315,14 @@ impl QueueState {
             }
         }
 
-        let resolved = landed + quarantined;
         let gate_failure_count = quarantined.saturating_sub(conflicts);
-        let failure_rate = ratio(quarantined, resolved);
-        let conflict_rate = ratio(conflicts, resolved);
-        let gate_failure_rate = ratio(gate_failure_count, resolved);
+        let total_quarantined = quarantined.max(self.lifetime_quarantined);
+        let total_conflicts = conflicts.max(self.lifetime_conflicts);
+        let total_gate_failures = gate_failure_count.max(self.lifetime_gate_failures);
+        let resolved = landed + total_quarantined;
+        let failure_rate = ratio(total_quarantined, resolved);
+        let conflict_rate = ratio(total_conflicts, resolved);
+        let gate_failure_rate = ratio(total_gate_failures, resolved);
 
         let span_secs = if max_ts > min_ts {
             (max_ts - min_ts).max(60) as f64
@@ -343,16 +352,16 @@ impl QueueState {
         };
 
         StatsSummary {
-            total_submitted: self.items.len() as u64,
+            total_submitted: (self.items.len() as u64).max(resolved + queued + testing),
             landed,
             quarantined,
-            conflict_count: conflicts,
+            conflict_count: total_conflicts,
             avg_queue_wait_secs: wait_latency.avg_secs,
             avg_verify_secs: verify_latency.avg_secs,
             failure_rate,
             conflict_rate,
             landed_per_hr,
-            gate_failure_count,
+            gate_failure_count: total_gate_failures,
             gate_failure_rate,
             batches_total: self.batch_counter,
             avg_batch_size,
@@ -561,6 +570,9 @@ mod tests {
             updated_at: 110,
             active_batch: None,
             last_bisect_tree: None,
+            lifetime_quarantined: 0,
+            lifetime_conflicts: 0,
+            lifetime_gate_failures: 0,
             items: vec![
                 mk_item("ok-1", ItemState::Landed, vec![]),
                 mk_item("c-1", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),
@@ -603,5 +615,28 @@ mod tests {
         assert_eq!(pruned2, 2);
         let ids2: Vec<&str> = state.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids2, vec!["child"]);
+    }
+
+    #[test]
+    fn lifetime_failure_counters_survive_prune() {
+        let mut state = QueueState {
+            batch_counter: 2,
+            lifetime_quarantined: 2,
+            lifetime_conflicts: 1,
+            lifetime_gate_failures: 1,
+            items: vec![
+                mk_item("ok-1", ItemState::Landed, vec![]),
+                mk_item("c-1", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),
+            ],
+            ..Default::default()
+        };
+        let pruned = state.prune_cancelled_items(|_| false);
+        assert_eq!(pruned, 1);
+        let stats = state.compute_stats();
+        assert_eq!(stats.quarantined, 0);
+        assert_eq!(stats.landed, 1);
+        assert_eq!(stats.conflict_count, 1);
+        assert_eq!(stats.gate_failure_count, 1);
+        assert!((stats.failure_rate - (2.0 / 3.0)).abs() < 1e-9);
     }
 }

@@ -983,6 +983,23 @@ impl GitRepo {
         run_git(&self.root, &["show", "--stat", "--patch", "-n", "1", sha])
     }
 
+    /// Return changed file paths between `base_sha` and `head_sha` (or within `head_sha` alone).
+    pub fn changed_files_between(&self, base_sha: Option<&str>, head_sha: &str) -> Vec<String> {
+        let out = match base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(base) => run_git(&self.root, &["diff", "--name-only", &format!("{base}..{head_sha}")])
+                .or_else(|_| run_git(&self.root, &["diff-tree", "--no-commit-id", "--name-only", "-r", head_sha])),
+            None => run_git(&self.root, &["diff-tree", "--no-commit-id", "--name-only", "-r", head_sha]),
+        };
+        out.map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     pub fn commit_title_and_body(&self, rev: &str) -> (Option<String>, String) {
         let Ok(raw) = run_git(&self.root, &["log", "-1", "--format=%s%x00%b", rev]) else {
             return (None, String::new());

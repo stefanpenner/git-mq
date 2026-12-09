@@ -91,6 +91,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
     let mut total_quarantined: Vec<String> = Vec::new();
     let mut total_calls: usize = 0;
     let mut pending_approval = false;
+    let mut coalesced = false;
+    let mut max_logs = boot_cfg.queue.max_logs;
 
     for _attempt in 0..4 {
         let mut base_sha = match remote.as_deref() {
@@ -110,6 +112,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             opts.config_override.as_deref(),
             opts.verify_cmd.as_deref(),
         )?;
+        max_logs = cfg.queue.max_logs;
         let queue_remote = effective_queue_remote(repo, &cfg, opts.local_only);
         if cfg.queue.sync_queue_refs() && !boot_cfg.queue.sync_queue_refs() {
             if let Some(rem) = queue_remote.as_deref() {
@@ -124,6 +127,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         // reconcile external queue refs, select the next batch, and mark ONLY selected items Testing.
         enum Phase1 {
             Paused(u64, String),
+            Coalesce(u64),
             Empty,
             Batch { batch_number: u64, batch_items: Vec<QueueItem> },
         }
@@ -179,6 +183,17 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             if plan.batch.is_empty() {
                 state.active_batch = None;
                 return Ok(Phase1::Empty);
+            }
+
+            if !opts.once && !coalesced && cfg.queue.coalesce_secs > 0 && plan.batch.len() == 1 {
+                if let Some(it) = state.items.iter().find(|i| i.id == plan.batch[0]) {
+                    let age = now_unix().saturating_sub(it.submitted_at);
+                    if age < cfg.queue.coalesce_secs {
+                        let wait_secs = (cfg.queue.coalesce_secs - age).min(cfg.queue.coalesce_secs);
+                        state.active_batch = None;
+                        return Ok(Phase1::Coalesce(wait_secs));
+                    }
+                }
             }
 
             state.batch_counter += 1;
@@ -238,6 +253,11 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     pending_approval: false,
                     next_action,
                 });
+            }
+            Phase1::Coalesce(wait_secs) => {
+                coalesced = true;
+                std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+                continue;
             }
             Phase1::Empty => break,
             Phase1::Batch {
@@ -452,6 +472,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         break;
     }
 
+    let _ = prune_old_logs(&paths.logs_dir, max_logs);
     let final_state = load_state(paths, repo, &target_branch, "", boot_cfg.queue.batch_size);
     Ok(DrainReport {
         target_branch,
@@ -616,4 +637,55 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
         }
     }
     Ok(())
+}
+
+/// Remove oldest regular files in `logs_dir` whenever file count exceeds `max_logs` (`0` disables pruning).
+pub fn prune_old_logs(logs_dir: &std::path::Path, max_logs: usize) -> usize {
+    if max_logs == 0 {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(logs_dir) else {
+        return 0;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, p))
+        })
+        .collect();
+    if files.len() <= max_logs {
+        return 0;
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut removed = 0usize;
+    for (_, path) in files.into_iter().skip(max_logs) {
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prune_old_logs;
+
+    #[test]
+    fn prune_old_logs_caps_file_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            std::fs::write(tmp.path().join(format!("batch-{i}.log")), "ok\n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let removed = prune_old_logs(tmp.path(), 2);
+        assert_eq!(removed, 3);
+        let remaining: usize = std::fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(remaining, 2);
+    }
 }

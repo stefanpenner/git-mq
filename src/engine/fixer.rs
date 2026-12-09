@@ -245,17 +245,12 @@ fn resolve_fixer_worktree(
     Ok(PathBuf::from(rep.lease.path))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_fixer(
+fn build_fixer_command(
     command: &str,
     worktree: &Path,
-    fixers_dir: &Path,
     item_id: &str,
     failure_json: &str,
-    prompt: &str,
-    attempt: u32,
-    background: bool,
-) -> Result<FixReport> {
+) -> Command {
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.args(["/C", command]);
@@ -270,22 +265,92 @@ fn spawn_fixer(
         .env("MQ_FAILURE_JSON", failure_json)
         .env("MQ_WORKTREE_PATH", worktree)
         .stdin(Stdio::piped());
+    cmd
+}
 
+/// Internal wrapper entrypoint executed by `git mq fix --background` to record exit metrics.
+pub fn run_detached_fixer(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    item_id: &str,
+    worktree: &Path,
+    prompt_file: &Path,
+    command: &str,
+) -> Result<i32> {
+    let fixers_dir = paths.root.join("fixers");
+    let pid_file = fixers_dir.join(format!("{item_id}.pid"));
+    let failure_file = fixers_dir.join(format!("{item_id}.failure.json"));
+    let prompt = fs::read_to_string(prompt_file).unwrap_or_default();
+    let failure_json = fs::read_to_string(&failure_file).unwrap_or_else(|_| "{}".into());
+
+    let mut cmd = build_fixer_command(command, worktree, item_id, &failure_json);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn detached fixer `{command}`"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+    let status = child.wait()?;
+    let _ = fs::remove_file(&pid_file);
+    let _ = fs::remove_file(prompt_file);
+    let _ = fs::remove_file(&failure_file);
+
+    metrics::record(
+        &metrics::repo_metrics_path(&paths.root),
+        &MetricsEvent::Fix {
+            ts: metrics::now_unix(),
+            repo: repo.repo_name(),
+            status: if status.success() {
+                "detached_completed".into()
+            } else {
+                "detached_failed".into()
+            },
+        },
+    );
+    Ok(status.code().unwrap_or(1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fixer(
+    command: &str,
+    worktree: &Path,
+    fixers_dir: &Path,
+    item_id: &str,
+    failure_json: &str,
+    prompt: &str,
+    attempt: u32,
+    background: bool,
+) -> Result<FixReport> {
     if background {
+        let _ = fs::create_dir_all(fixers_dir);
+        let prompt_file = fixers_dir.join(format!("{item_id}.prompt"));
+        let failure_file = fixers_dir.join(format!("{item_id}.failure.json"));
+        fs::write(&prompt_file, prompt.as_bytes())?;
+        fs::write(&failure_file, failure_json.as_bytes())?;
+
+        let log_file = fixers_dir.join(format!("{item_id}.log"));
+        let log = fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
+        let log_err = log.try_clone()?;
+
+        let exe = std::env::current_exe().context("resolve git-mq executable for detached fixer")?;
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(worktree)
+            .args(["fix", "--internal-run", "--item", item_id, "--worktree"])
+            .arg(worktree)
+            .arg("--prompt-file")
+            .arg(&prompt_file)
+            .args(["--command", command])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err));
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let _ = fs::create_dir_all(fixers_dir);
-        let log_file = fixers_dir.join(format!("{item_id}.log"));
-        let log = fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
-        let log_err = log.try_clone()?;
-        cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
-        let mut child = cmd.spawn().with_context(|| format!("spawn fixer `{command}`"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes());
-        }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawn detached fixer wrapper for `{command}`"))?;
         let pid = child.id();
         let _ = fs::write(fixers_dir.join(format!("{item_id}.pid")), pid.to_string());
         return Ok(FixReport {
@@ -299,6 +364,7 @@ fn spawn_fixer(
         });
     }
 
+    let mut cmd = build_fixer_command(command, worktree, item_id, failure_json);
     let mut child = cmd.spawn().with_context(|| format!("spawn fixer `{command}`"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes());

@@ -63,6 +63,14 @@ pub struct QueueConfig {
     #[serde(default)]
     pub auto_drain: bool,
     pub poll_secs: u64,
+    #[serde(default)]
+    pub coalesce_secs: u64,
+    #[serde(default = "default_max_logs")]
+    pub max_logs: usize,
+}
+
+fn default_max_logs() -> usize {
+    200
 }
 
 impl Default for QueueConfig {
@@ -82,6 +90,8 @@ impl Default for QueueConfig {
             direct_push: DirectPushPolicy::Block,
             auto_drain: false,
             poll_secs: 10,
+            coalesce_secs: 0,
+            max_logs: default_max_logs(),
         }
     }
 }
@@ -431,6 +441,13 @@ max_retries = 3
         let auto_d: MqConfig =
             toml::from_str("[queue]\nauto_drain = true\n").expect("valid");
         assert!(auto_d.queue.auto_drain);
+        assert_eq!(auto_d.queue.coalesce_secs, 0);
+        assert_eq!(auto_d.queue.max_logs, 200);
+
+        let tuned: MqConfig =
+            toml::from_str("[queue]\ncoalesce_secs = 12\nmax_logs = 50\n").expect("valid");
+        assert_eq!(tuned.queue.coalesce_secs, 12);
+        assert_eq!(tuned.queue.max_logs, 50);
     }
 
     #[test]
