@@ -15,7 +15,14 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
   <img alt="git-mq local workflow: parallel or stacked agent worktrees submit into a local Git refs queue, verified in speculative batches on one warm worktree; passing batches push verified origin/main and clean worktrees, failures auto-bisect into small error cards claimed by agents" src="docs/flow-light.svg" width="1060">
 </picture>
 
-**Built for 20+ parallel agents:** `git-mq` adds only **~43–111 ms/commit** of local queue overhead—landing **~475–950 verified commits/hr** on 1–2 min builds (**~3,600+/hr** at 15 s, **~20,000+/hr** on `< 2 s` cache hits) with 16-branch batches, vs. **4–12 PRs/hr** on 5–15 min serialized cloud CI ([benchmark](scripts/bench.py)).
+**Built for 20+ parallel agents** ([Go benchmark](bench/)): `git-mq` adds **~37–106 ms/commit** of local queue overhead (`batch_size` 4–64), so throughput is bounded only by your gate:
+
+| Gate profile | Typical gate time | `git-mq` (`16`-branch batch) | Serialized 1-by-1 |
+|---|---:|---:|---:|
+| **Warm RBE cache hit** | `2–3 s` | **~20,000+ / hr** | `1,200–1,800 / hr` |
+| **Incremental test** | `15 s` | **~3,650 / hr** | `240 / hr` |
+| **1–2 min build** | `60–120 s` | **~475–950 / hr** | `30–60 / hr` |
+| **Multi-OS + formal matrix** | `4.1 min` (`9.9 min` p99) | **~230 / hr** (`~60/hr` at batch=4) | `~14 / hr` |
 
 ## Try it in 10 seconds
 
