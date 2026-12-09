@@ -37,6 +37,7 @@ From any worktree or branch:
 
 ```sh
 git mq submit                 # ~50 ms conflict check, enqueues HEAD
+git mq watch <id>             # wait passively for land (exit 0) or failure card (exit 1)
 git mq drain --once --push    # tests the batch, bisects failures, pushes green main
 git mq ui                     # live dashboard
 ```
@@ -50,9 +51,10 @@ Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS
 ```text
 1. When planning work, inspect in-flight queue and worktrees (`git mq status`, `git mq wt dag`, `git mq failures`, and touched files in active/queued/quarantined worktrees) to see how your plan or in-flight work should adapt (avoid collisions, sequence/stack with `--from` / `--after`, claim overlapping work, or land conflict-free prerequisites first).
 2. Create or work in a clean worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`) and commit changes.
-3. Run `git mq submit --name <slug> --drain` to enqueue and start a background drain.
-4. Run `git mq sync` to stay rebased on `main`.
-5. Run `git mq claim --next --owner <agent>` to grab an error card, then `git mq submit --replaces <id>` or `git mq discard <id>`.
+3. Run `git mq submit --name <slug> --drain` (or `git mq submit` when `auto_drain = true`) to enqueue and start a background drain.
+4. Watch the returned item with `git mq watch <id>` (directly or via a watcher subagent/agent) until it lands (exit `0`) or quarantines (exit `1`). While watched, `git mq fix` defers to the watcher; if quarantined, inspect the printed `<= 2 KB` failure card, fix it in the worktree, and run `git mq submit --replaces <id>` (or `git mq discard <id>`), then watch again until landed.
+5. Run `git mq sync` to stay rebased on `main`.
+6. Run `git mq claim --next --owner <agent>` to grab an unwatched/orphaned error card, then `git mq submit --replaces <id>` or `git mq discard <id>`.
 ```
 
 For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
@@ -74,7 +76,7 @@ For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
 }
 ```
 
-3. `[hooks] on_fail` can wake the original session, or another agent claims the failure exclusively via `git mq claim --next --owner <agent>` (with TTL takeover if a fixer crashes) and submits a replacement (`--replaces <id>`) or drops it (`git mq discard <id>`).
+3. While the submitter (or its watcher subagent) runs `git mq watch <id>`, `git mq fix` skips duplicate dispatch and `git mq watch` exits `1` with the `<= 2 KB` failure card so the warm submitter can fix & resubmit (`git mq submit --replaces <id>`); otherwise `[hooks] on_fail` (`git mq fix`) or another agent via `git mq claim --next --owner <agent>` (with TTL takeover if a fixer crashes) picks it up and submits a replacement (`--replaces <id>`) or drops it (`git mq discard <id>`).
 
 ## Stacked worktrees (optional)
 

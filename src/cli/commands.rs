@@ -201,7 +201,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         "priority": item.priority,
         "after": item.after,
         "state": item.state,
-        "next_action": format!("Run `git mq watch {}` to wait for land or quarantine.", item.id),
+        "next_action": format!("Watch `{id}` with `git mq watch {id}` (directly or via a watcher subagent/agent); on exit 1 (quarantined), fix the failure card and run `git mq submit --replaces {id}` (or `git mq cancel {id}`).", id = item.id),
     });
     if auto_drain_spawned {
         payload["auto_drain_spawned"] = serde_json::json!(true);
@@ -221,7 +221,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         },
     );
     emit(&payload, json, || {
-        format!("submitted {} ({}) -> {}", item.id, &item.sha[..8.min(item.sha.len())], item.ref_name)
+        format!("submitted {} ({}) -> {}\nnext: git mq watch {}", item.id, &item.sha[..8.min(item.sha.len())], item.ref_name, item.id)
     })?;
     Ok(0)
 }

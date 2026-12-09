@@ -110,7 +110,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "mq_submit",
-            "description": "Pin a commit (default HEAD) and enqueue it in git-mq.",
+            "description": "Pin a commit (default HEAD) and enqueue it in git-mq. Follow up by watching the returned id with `git mq watch <id>` (directly or via a watcher subagent/agent) and addressing any quarantine (`--replaces <id>` or `cancel`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -296,10 +296,25 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
             let auto_drain_cfg = load_trusted_target_config(repo, local_only)
                 .map(|(cfg, _, _, _)| cfg.queue.auto_drain)
                 .unwrap_or(false);
-            if auto_drain_cfg || force_drain {
-                let _ = maybe_spawn_auto_drain(repo, paths, local_only);
+            let auto_drain_spawned = if auto_drain_cfg || force_drain {
+                maybe_spawn_auto_drain(repo, paths, local_only).unwrap_or(false)
+            } else {
+                false
+            };
+            let mut val = serde_json::to_value(&item)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "next_action".into(),
+                    json!(format!(
+                        "Watch `{id}` with `git mq watch {id}` (directly or via a watcher subagent/agent); on exit 1 (quarantined), fix the failure card and run `git mq submit --replaces {id}` (or `git mq cancel {id}`).",
+                        id = item.id
+                    )),
+                );
+                if auto_drain_spawned {
+                    obj.insert("auto_drain_spawned".into(), json!(true));
+                }
             }
-            Ok(serde_json::to_value(item)?)
+            Ok(val)
         }
         "mq_status" => build_status_json(repo, paths),
         "mq_failures" => {

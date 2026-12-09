@@ -2358,3 +2358,32 @@ run = "exit 0"
         "state.json target_sha must never be overwritten with stale local main"
     );
 }
+
+#[test]
+fn t33_submit_next_action_guides_watch_and_replaces() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    f.commit_branch("feat-watch", &[("watch.txt", "1\n")]);
+    let sub = f.mq_json(&["submit", "--branch", "feat-watch", "--name", "feat-watch"]);
+    let id = sub["id"].as_str().expect("submit id");
+    let next = sub["next_action"].as_str().expect("submit next_action");
+    assert!(
+        next.contains(&format!("git mq watch {id}")),
+        "submit next_action must guide `git mq watch <id>`: {next}"
+    );
+    assert!(
+        next.contains(&format!("--replaces {id}")),
+        "submit next_action must guide `--replaces <id>`: {next}"
+    );
+}
