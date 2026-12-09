@@ -49,6 +49,7 @@ def setup_repo(root: Path, batch_size: int, n_agents: int, gate_cmd: str) -> tup
     run(["git", "config", "commit.gpgsign", "false"], cwd=main_repo)
 
     (main_repo / "README.md").write_text("bench\n")
+    (main_repo / "shared_hot.txt").write_text("base\n")
     mq_toml = f"""[queue]
 remote = "origin"
 target_branch = "main"
@@ -84,11 +85,19 @@ path = ""
     return origin, main_repo, agent_wts
 
 
-def bench_batch_size(batch_size: int, n_agents: int, commits_per_agent: int, gate_secs: float, fail_rate: float):
+def bench_batch_size(
+    batch_size: int,
+    n_agents: int,
+    commits_per_agent: int,
+    gate_secs: float,
+    fail_rate: float,
+    conflict_rate: float = 0.0,
+):
     total_commits = n_agents * commits_per_agent
     check_bad = "set -- BAD_*; test ! -e $1"
     gate_cmd = check_bad if gate_secs <= 0 else f"sleep {gate_secs} && {check_bad}"
     fail_every = int(round(1.0 / fail_rate)) if fail_rate > 0 else 0
+    conflict_every = int(round(1.0 / conflict_rate)) if conflict_rate > 0 else 0
 
     with tempfile.TemporaryDirectory(prefix="git-mq-bench-") as tmp:
         root = Path(tmp)
@@ -99,9 +108,14 @@ def bench_batch_size(batch_size: int, n_agents: int, commits_per_agent: int, gat
             for c in range(commits_per_agent):
                 seq = idx * commits_per_agent + c + 1
                 is_bad = fail_every > 0 and (seq % fail_every == 0)
-                prefix = "BAD" if is_bad else "agent"
-                f = wt / f"{prefix}_{idx:02d}_{c:02d}.txt"
-                f.write_text(f"agent {idx} commit {c}\n")
+                is_conflict = conflict_every > 0 and (seq % conflict_every == 0)
+                if is_conflict:
+                    f = wt / "shared_hot.txt"
+                    f.write_text(f"conflict from agent {idx} c{c}\n")
+                else:
+                    prefix = "BAD" if is_bad else "agent"
+                    f = wt / f"{prefix}_{idx:02d}_{c:02d}.txt"
+                    f.write_text(f"agent {idx} commit {c}\n")
                 run(["git", "add", f.name], cwd=wt)
                 run(["git", "commit", "-q", "-m", f"agent-{idx:02d} c{c}"], cwd=wt)
                 run(["git", "mq", "submit", "--name", f"a{idx:02d}-c{c}"], cwd=wt)
@@ -169,6 +183,7 @@ def main():
     p.add_argument("--batch-sizes", type=int, nargs="+", default=[4, 16, 32, 64])
     p.add_argument("--gate-secs", type=float, default=0.0)
     p.add_argument("--fail-rate", type=float, default=0.0)
+    p.add_argument("--conflict-rate", type=float, default=0.0)
     args = p.parse_args()
 
     if args.suite:
@@ -177,11 +192,11 @@ def main():
 
     print(
         f"Benchmarking git-mq: {args.agents} parallel agents x {args.commits_per_agent} commits "
-        f"(gate_secs={args.gate_secs}, fail_rate={args.fail_rate}):",
+        f"(gate_secs={args.gate_secs}, fail_rate={args.fail_rate}, conflict_rate={args.conflict_rate}):",
         flush=True,
     )
     for bs in args.batch_sizes:
-        bench_batch_size(bs, args.agents, args.commits_per_agent, args.gate_secs, args.fail_rate)
+        bench_batch_size(bs, args.agents, args.commits_per_agent, args.gate_secs, args.fail_rate, args.conflict_rate)
 
 
 if __name__ == "__main__":
