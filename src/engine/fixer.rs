@@ -99,7 +99,18 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         .unwrap_or_default();
 
     let attempts_path = paths.root.join("fix-attempts.json");
-    let attempt = next_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts);
+    let attempt = if opts.dry_run {
+        peek_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts)
+    } else {
+        metrics::record(
+            &metrics::repo_metrics_path(&paths.root),
+            &MetricsEvent::Claim {
+                ts: metrics::now_unix(),
+                repo: repo.repo_name(),
+            },
+        );
+        next_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts)
+    };
     let Some(attempt) = attempt else {
         metrics::record(
             &metrics::repo_metrics_path(&paths.root),
@@ -279,6 +290,19 @@ pub fn build_fixer_prompt(item_id: &str, target_branch: &str, worktree: &Path, f
         3. Escalate if blocked: explain what blocks it and exit non-zero (never force-push or bypass gates).\n",
         worktree.display()
     )
+}
+
+fn peek_attempt(path: &Path, item_id: &str, max_attempts: u32) -> Option<u32> {
+    let map: BTreeMap<String, u32> = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let count = map.get(item_id).copied().unwrap_or(0);
+    if max_attempts > 0 && count >= max_attempts {
+        None
+    } else {
+        Some(count + 1)
+    }
 }
 
 fn next_attempt(path: &Path, item_id: &str, max_attempts: u32) -> Option<u32> {
