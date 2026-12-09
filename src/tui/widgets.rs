@@ -6,6 +6,7 @@ use ratatui::Frame;
 
 use crate::core::state::{BisectNode, ItemState, Priority, QueueItem};
 use crate::engine::daemon::now_unix;
+use crate::engine::wt::{DagNode, LeaseState};
 use crate::tui::inspect::OverlayMode;
 use crate::tui::AppState;
 
@@ -192,6 +193,11 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         rows.push(render_item_row(item, selected_id.as_deref()));
     }
 
+    if !app.dag.nodes.is_empty() {
+        push_section(&mut rows, "STACKS / WORKTREES", app.dag.nodes.len(), PURPLE);
+        append_stack_rows(&mut rows, &app.dag.nodes);
+    }
+
     if rows.len() == 3 {
         rows.push(ListItem::new(Line::from(Span::styled(
             "  No items match.",
@@ -241,8 +247,9 @@ fn render_item_row<'a>(item: &QueueItem, selected_id: Option<&str>) -> ListItem<
     } else {
         Style::default().fg(OFF_WHITE)
     };
+    let prefix = if item.after.is_empty() { "  " } else { "  ↳ " };
     let line = Line::from(vec![
-        Span::raw("  "),
+        Span::styled(prefix, Style::default().fg(PURPLE)),
         Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
         prio,
         Span::styled(item.id.clone(), id_style),
@@ -253,6 +260,82 @@ fn render_item_row<'a>(item: &QueueItem, selected_id: Option<&str>) -> ListItem<
         row = row.style(Style::default().bg(SELECTION_BG));
     }
     row
+}
+
+fn append_stack_rows<'a>(rows: &mut Vec<ListItem<'a>>, nodes: &[DagNode]) {
+    let roots: Vec<&DagNode> = nodes
+        .iter()
+        .filter(|n| n.from.is_empty() || !nodes.iter().any(|p| p.name == n.from[0]))
+        .collect();
+    for root in roots {
+        append_stack_node(rows, nodes, root, "", true, 0);
+    }
+}
+
+fn append_stack_node<'a>(
+    rows: &mut Vec<ListItem<'a>>,
+    nodes: &[DagNode],
+    node: &DagNode,
+    indent: &str,
+    is_last: bool,
+    depth: usize,
+) {
+    let branch_glyph = if depth == 0 {
+        ""
+    } else if is_last {
+        "└─ "
+    } else {
+        "├─ "
+    };
+    let (state_glyph, state_col) = if node.landed {
+        ("✓", GREEN)
+    } else if node.archived {
+        ("◆", PURPLE)
+    } else {
+        match node.state {
+            LeaseState::Active => ("●", BLUE),
+            LeaseState::Submitted => ("○", OFF_WHITE),
+            LeaseState::Claimable => ("⚠", RED),
+            LeaseState::Reaped => ("·", GRAY),
+        }
+    };
+    let mut tag = format!("  {}", node.state.as_str());
+    if node.expired && !node.landed {
+        tag.push_str(" · expired");
+    }
+    if node.from.len() > 1 {
+        tag.push_str(&format!("  (from:{})", node.from.join(",")));
+    }
+
+    rows.push(ListItem::new(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(format!("{indent}{branch_glyph}"), Style::default().fg(BORDER)),
+        Span::styled(format!("{state_glyph} "), Style::default().fg(state_col)),
+        Span::styled(node.name.clone(), Style::default().fg(WHITE)),
+        Span::styled(tag, Style::default().fg(GRAY)),
+    ])));
+
+    let children: Vec<&DagNode> = nodes
+        .iter()
+        .filter(|c| c.from.first().is_some_and(|p| p == &node.name))
+        .collect();
+    let child_indent = if depth == 0 {
+        String::new()
+    } else if is_last {
+        format!("{indent}   ")
+    } else {
+        format!("{indent}│  ")
+    };
+    for (idx, child) in children.iter().enumerate() {
+        append_stack_node(
+            rows,
+            nodes,
+            child,
+            &child_indent,
+            idx + 1 == children.len(),
+            depth + 1,
+        );
+    }
 }
 
 fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -318,9 +401,19 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Style::default().fg(RED),
         )));
     }
+    if matches!(item.state, ItemState::Quarantined(_)) {
+        lines.push(Line::from(vec![
+            Span::styled(" actions: ", Style::default().fg(GRAY)),
+            Span::styled("[r] retry  ", Style::default().fg(GREEN)),
+            Span::styled("[x] discard  ", Style::default().fg(RED)),
+            Span::styled("[y] copy repro  ", Style::default().fg(BLUE)),
+            Span::styled("[f] full card", Style::default().fg(YELLOW)),
+        ]));
+    }
 
     lines.push(Line::from(""));
-    let detail_title = if !app.failure_cache.is_empty() {
+    let is_failure = !app.failure_cache.is_empty();
+    let detail_title = if is_failure {
         "Failure Card (f fullscreen · y copy repro)"
     } else {
         "Commit Diff (Enter fullscreen)"
@@ -329,23 +422,103 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         format!(" {detail_title}"),
         Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
     )));
-    let body = if !app.failure_cache.is_empty() {
+    let body = if is_failure {
         &app.failure_cache
     } else {
         &app.diff_cache
     };
     for l in body.lines().take(24) {
-        let color = if l.starts_with('+') {
-            GREEN
-        } else if l.starts_with('-') {
-            RED
+        lines.push(if is_failure {
+            highlight_json_line(l, " ")
         } else {
-            OFF_WHITE
-        };
-        lines.push(Line::from(Span::styled(format!(" {l}"), Style::default().fg(color))));
+            highlight_diff_line(l, " ")
+        });
     }
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn highlight_diff_line(line: &str, prefix: &str) -> Line<'static> {
+    if line.starts_with("commit ") || line.starts_with("diff --git ") || line.starts_with("index ") {
+        return Line::from(Span::styled(
+            format!("{prefix}{line}"),
+            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if line.starts_with("Author:") || line.starts_with("Date:") {
+        return Line::from(Span::styled(format!("{prefix}{line}"), Style::default().fg(GRAY)));
+    }
+    if line.starts_with("@@") {
+        return Line::from(Span::styled(format!("{prefix}{line}"), Style::default().fg(PURPLE)));
+    }
+    if line.starts_with("+++") || line.starts_with("---") {
+        return Line::from(Span::styled(
+            format!("{prefix}{line}"),
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if line.starts_with('+') {
+        return Line::from(Span::styled(format!("{prefix}{line}"), Style::default().fg(GREEN)));
+    }
+    if line.starts_with('-') {
+        return Line::from(Span::styled(format!("{prefix}{line}"), Style::default().fg(RED)));
+    }
+    if let Some((path, stat)) = line.split_once(" | ") {
+        let mut spans = vec![
+            Span::styled(format!("{prefix}{path}"), Style::default().fg(WHITE)),
+            Span::styled(" | ", Style::default().fg(GRAY)),
+        ];
+        for ch in stat.chars() {
+            let col = match ch {
+                '+' => GREEN,
+                '-' => RED,
+                _ => OFF_WHITE,
+            };
+            spans.push(Span::styled(ch.to_string(), Style::default().fg(col)));
+        }
+        return Line::from(spans);
+    }
+    Line::from(Span::styled(format!("{prefix}{line}"), Style::default().fg(OFF_WHITE)))
+}
+
+fn highlight_json_line(line: &str, prefix: &str) -> Line<'static> {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    if let Some(colon_idx) = trimmed.find("\":") {
+        if trimmed.starts_with('"') {
+            let key = &trimmed[..colon_idx + 1];
+            let rest = &trimmed[colon_idx + 1..];
+            let val_trimmed = rest.trim_start_matches(':').trim_start();
+            let val_color = if val_trimmed.starts_with('"') {
+                GREEN
+            } else if val_trimmed.starts_with('{') || val_trimmed.starts_with('[') {
+                GRAY
+            } else {
+                YELLOW
+            };
+            return Line::from(vec![
+                Span::raw(format!("{prefix}{indent}")),
+                Span::styled(key.to_string(), Style::default().fg(BLUE)),
+                Span::styled(": ", Style::default().fg(GRAY)),
+                Span::styled(val_trimmed.to_string(), Style::default().fg(val_color)),
+            ]);
+        }
+    }
+    Line::from(Span::styled(format!("{prefix}{line}"), Style::default().fg(GRAY)))
+}
+
+fn highlight_log_line(line: &str) -> Line<'static> {
+    let lower = line.to_lowercase();
+    let color = if lower.contains("error") || lower.contains("fail") || lower.contains("panic") {
+        RED
+    } else if lower.contains("warn") {
+        YELLOW
+    } else if lower.contains("pass") || lower.contains("landed") || lower.contains(" ok") {
+        GREEN
+    } else {
+        OFF_WHITE
+    };
+    Line::from(Span::styled(line.to_string(), Style::default().fg(color)))
 }
 
 fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -428,12 +601,19 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         OverlayMode::None => return,
     };
 
+    let lines: Vec<Line<'_>> = match app.overlay {
+        OverlayMode::LiveLog => content.lines().map(highlight_log_line).collect(),
+        OverlayMode::FailureJson => content.lines().map(|l| highlight_json_line(l, "")).collect(),
+        OverlayMode::DiffPreview => content.lines().map(|l| highlight_diff_line(l, "")).collect(),
+        _ => content.lines().map(|l| Line::from(Span::styled(l.to_string(), Style::default().fg(WHITE)))).collect(),
+    };
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(BLUE))
         .style(Style::default().bg(SURFACE_0).fg(WHITE))
         .title(Span::styled(title, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)));
-    let widget = Paragraph::new(content).wrap(Wrap { trim: false }).block(block);
+    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block);
     f.render_widget(widget, area);
 }
 
@@ -527,6 +707,49 @@ mod tests {
         });
         AppState {
             queue,
+            dag: crate::engine::wt::DagReport {
+                nodes: vec![
+                    DagNode {
+                        name: "auth".into(),
+                        state: LeaseState::Submitted,
+                        landed: false,
+                        archived: false,
+                        path: "/tmp/auth".into(),
+                        branch: "auth".into(),
+                        from: vec![],
+                        deps: vec![],
+                        dependents: vec!["api".into()],
+                        owner: None,
+                        session: None,
+                        origin_session: None,
+                        expires_at: 0,
+                        expired: false,
+                        submitted_item_id: None,
+                        queue_state: None,
+                        failure_id: None,
+                    },
+                    DagNode {
+                        name: "api".into(),
+                        state: LeaseState::Active,
+                        landed: false,
+                        archived: false,
+                        path: "/tmp/api".into(),
+                        branch: "api".into(),
+                        from: vec!["auth".into()],
+                        deps: vec!["auth".into()],
+                        dependents: vec![],
+                        owner: None,
+                        session: None,
+                        origin_session: None,
+                        expires_at: 0,
+                        expired: false,
+                        submitted_item_id: None,
+                        queue_state: None,
+                        failure_id: None,
+                    },
+                ],
+                ..Default::default()
+            },
             selected: 0,
             overlay: OverlayMode::None,
             search_mode: false,
@@ -546,6 +769,17 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             terminal.draw(|f| render(f, &app)).unwrap();
         }
+    }
+
+    #[test]
+    fn syntax_highlighters_style_diff_json_and_logs() {
+        let diff = highlight_diff_line(" src/main.rs | 4 ++--", "");
+        assert!(diff.spans.len() >= 4);
+        let json = highlight_json_line(r#"  "gate": "verify","#, "");
+        assert_eq!(json.spans[1].style.fg, Some(BLUE));
+        assert_eq!(json.spans[3].style.fg, Some(GREEN));
+        let log = highlight_log_line("ERROR: test failed");
+        assert_eq!(log.spans[0].style.fg, Some(RED));
     }
 
     #[test]

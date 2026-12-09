@@ -155,7 +155,7 @@ pub struct DagEdge {
 }
 
 /// Structured output of `git mq wt dag`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct DagReport {
     pub nodes: Vec<DagNode>,
     pub edges: Vec<DagEdge>,

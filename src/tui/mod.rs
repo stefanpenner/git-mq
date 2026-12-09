@@ -20,10 +20,12 @@ use crate::engine::daemon::{
 use crate::engine::drain::{drain_once, DrainOptions};
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
+use crate::engine::wt::{self, DagReport};
 use crate::tui::inspect::{copy_to_clipboard, OverlayMode};
 
 pub struct AppState {
     pub queue: QueueState,
+    pub dag: DagReport,
     pub selected: usize,
     pub overlay: OverlayMode,
     pub search_mode: bool,
@@ -132,6 +134,7 @@ fn run_loop(
     let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
     let mut app = AppState {
         queue: load_state(paths, repo, &target_branch, "", cfg.queue.batch_size),
+        dag: wt::wt_dag(repo, paths).unwrap_or_default(),
         selected: 0,
         overlay: OverlayMode::None,
         search_mode: false,
@@ -148,6 +151,7 @@ fn run_loop(
     loop {
         if last_refresh.elapsed() >= Duration::from_millis(500) {
             app.queue = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
+            app.dag = wt::wt_dag(repo, paths).unwrap_or_default();
             if app.overlay == OverlayMode::LiveLog {
                 app.log_cache = inspect::read_tail_log(&paths.current_log, 40);
             }
