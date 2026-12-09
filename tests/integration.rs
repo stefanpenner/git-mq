@@ -3107,6 +3107,38 @@ printf '{"id":{"testSummary":{"label":"//app:app_test"}},"testSummary":{"overall
     assert_eq!(dr_coupled["quarantined"].as_array().unwrap(), &vec![Value::String(sub_c2["id"].as_str().unwrap().to_string())]);
     // Both share //app:app_test => suspects=[c1, c2] => normal binary bisect takes 3 verify calls (not 2!).
     assert_eq!(dr_coupled["verify_calls"], 3, "expected binary bisect fallback (3 calls): {dr_coupled}");
+
+    // Verify SRE impact metrics in metrics.jsonl and `git mq stats --json`.
+    let metrics_raw = fs::read_to_string(f.work.join(".git/mq/metrics.jsonl")).unwrap();
+    let batch_events: Vec<Value> = metrics_raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["kind"] == "batch")
+        .collect();
+    assert_eq!(batch_events.len(), 4, "batch_events={batch_events:?}");
+    assert_eq!(batch_events[0]["verify_mode"], "scoped");
+    assert_eq!(batch_events[0]["barrier_class"], "none");
+    assert_eq!(batch_events[0]["verify_calls"], 2);
+    assert_eq!(batch_events[0]["scope_quarantines"], 1);
+    assert!(batch_events[0]["targets_run"].as_u64().unwrap() > 0);
+    assert_eq!(batch_events[1]["verify_mode"], "full");
+    assert_eq!(batch_events[1]["barrier_class"], "structural");
+
+    let stats_val = f.mq_json(&["stats"]);
+    let impact_stats = &stats_val["golden_signals"]["impact"];
+    assert!(impact_stats["scoped_batches"].as_u64().unwrap() >= 2, "stats={stats_val}");
+    assert_eq!(impact_stats["scope_quarantines"], 1, "stats={stats_val}");
+    assert!(
+        impact_stats["barrier_classes"]["structural"].as_u64().unwrap() >= 1,
+        "stats={stats_val}"
+    );
+    assert!(
+        stats_val["golden_signals"]["latency"]["impact_secs"]["count"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "stats={stats_val}"
+    );
 }
 
 #[test]

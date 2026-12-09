@@ -481,6 +481,35 @@ fn cmd_status(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn format_impact_stats_line(r: &metrics::MetricsRollup) -> String {
+    let mode_total = r.scoped_batches + r.full_batches;
+    let scoped_pct = if mode_total > 0 {
+        r.scoped_batches as f64 / mode_total as f64 * 100.0
+    } else {
+        0.0
+    };
+    let eff = if r.batches > 0 {
+        r.total_verify_calls as f64 / r.batches as f64
+    } else {
+        0.0
+    };
+    format!(
+        "Impact      scoped={:.0}% ({}/{}, avg {:.1} tgts)  query_p50={:.1}s  gate_p50={:.1}s  barrier_err={}  calls/batch={:.2} (fast_q={})  retries={}  coalesce={}/{}",
+        scoped_pct,
+        r.scoped_batches,
+        mode_total,
+        r.avg_scoped_targets,
+        r.impact_latency.p50_secs,
+        r.gate_latency.p50_secs,
+        r.barrier_error_or_timeout,
+        eff,
+        r.scope_quarantines,
+        r.gate_retries,
+        r.coalesce_hits,
+        r.coalesce_waits,
+    )
+}
+
 fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Result<i32> {
     if global {
         let rollup = metrics::global_metrics_path()
@@ -492,7 +521,7 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
         let avg_batch = if rollup.batches > 0 { resolved as f64 / rollup.batches as f64 } else { 0.0 };
         emit(&rollup, json, || {
             format!(
-                "Global ({} repos)\nTraffic     submits={} (stacked={})  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr\nLatency     verify: min={:.1}s p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (quarantined={} conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
+                "Global ({} repos)\nTraffic     submits={} (stacked={})  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr\nLatency     verify: min={:.1}s p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (quarantined={} conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}\n{}",
                 rollup.repos_count,
                 rollup.submits,
                 rollup.stacked_submits,
@@ -518,6 +547,7 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
                 rollup.wt_pruned,
                 rollup.wt_archived,
                 rollup.claims,
+                format_impact_stats_line(&rollup),
             )
         })?;
         return Ok(0);
@@ -527,6 +557,22 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
     let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
     let stats = state.compute_stats();
     let history = metrics::summarize_log(&metrics::repo_metrics_path(&paths.root));
+    let mode_total = history.scoped_batches + history.full_batches;
+    let scoped_rate = if mode_total > 0 {
+        history.scoped_batches as f64 / mode_total as f64
+    } else {
+        0.0
+    };
+    let bisect_efficiency = if history.batches > 0 {
+        history.total_verify_calls as f64 / history.batches as f64
+    } else {
+        0.0
+    };
+    let coalesce_hit_rate = if history.coalesce_waits > 0 {
+        history.coalesce_hits as f64 / history.coalesce_waits as f64
+    } else {
+        0.0
+    };
     let mut payload = serde_json::to_value(&stats)?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert(
@@ -544,6 +590,8 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
                 "latency": {
                     "verify_secs": stats.verify_latency,
                     "queue_wait_secs": stats.wait_latency,
+                    "impact_secs": history.impact_latency,
+                    "gate_secs": history.gate_latency,
                 },
                 "errors": {
                     "failure_rate": stats.failure_rate,
@@ -564,13 +612,33 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
                     "effective_batch_size": stats.effective_batch_size,
                     "consecutive_failures": stats.consecutive_failures,
                 },
+                "impact": {
+                    "scoped_batches": history.scoped_batches,
+                    "full_batches": history.full_batches,
+                    "scoped_rate": scoped_rate,
+                    "avg_scoped_targets": history.avg_scoped_targets,
+                    "barrier_classes": {
+                        "structural": history.barrier_structural,
+                        "mq_barrier_tag": history.barrier_mq_tag,
+                        "module_ref": history.barrier_module_ref,
+                        "untracked": history.barrier_untracked,
+                        "error_or_timeout": history.barrier_error_or_timeout,
+                    },
+                    "verify_calls": history.total_verify_calls,
+                    "bisect_efficiency": bisect_efficiency,
+                    "scope_quarantines": history.scope_quarantines,
+                    "gate_retries": history.gate_retries,
+                    "coalesce_waits": history.coalesce_waits,
+                    "coalesce_hits": history.coalesce_hits,
+                    "coalesce_hit_rate": coalesce_hit_rate,
+                },
             }),
         );
         obj.insert("history".into(), serde_json::to_value(&history)?);
     }
     emit(&payload, json, || {
         format!(
-            "Traffic     submitted={}  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr  active={:.1}/hr  overall={:.1}/hr\nLatency     verify: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s | wait: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (gate={} [{:.1}%]  conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nSaturation  queue_depth={} (queued={} testing={})  batch_size={}  consecutive_failures={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
+            "Traffic     submitted={}  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr  active={:.1}/hr  overall={:.1}/hr\nLatency     verify: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s | wait: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (gate={} [{:.1}%]  conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nSaturation  queue_depth={} (queued={} testing={})  batch_size={}  consecutive_failures={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}\n{}",
             stats.total_submitted,
             stats.landed,
             stats.batches_total,
@@ -605,6 +673,7 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
             history.wt_pruned,
             history.wt_archived,
             history.claims,
+            format_impact_stats_line(&history),
         )
     })?;
     Ok(0)

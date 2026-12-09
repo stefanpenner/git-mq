@@ -28,10 +28,38 @@ impl ImpactMode {
     }
 }
 
+/// Low-cardinality cause classification whenever an item falls back to `ImpactMode::Barrier`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BarrierClass {
+    #[default]
+    None,
+    Structural,
+    MqBarrierTag,
+    ModuleRef,
+    Untracked,
+    ErrorOrTimeout,
+}
+
+impl BarrierClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Structural => "structural",
+            Self::MqBarrierTag => "mq_barrier_tag",
+            Self::ModuleRef => "module_ref",
+            Self::Untracked => "untracked",
+            Self::ErrorOrTimeout => "error_or_timeout",
+        }
+    }
+}
+
 /// Full impact result for one candidate change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ItemImpact {
     pub mode: ImpactMode,
+    #[serde(default)]
+    pub barrier_class: BarrierClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Targets coupled through the build DAG (excluding universal sinks such as legal audits).
@@ -44,8 +72,13 @@ pub struct ItemImpact {
 
 impl ItemImpact {
     pub fn barrier(reason: impl Into<String>) -> Self {
+        Self::barrier_with(BarrierClass::Structural, reason)
+    }
+
+    pub fn barrier_with(class: BarrierClass, reason: impl Into<String>) -> Self {
         Self {
             mode: ImpactMode::Barrier,
+            barrier_class: class,
             reason: Some(reason.into()),
             affected: Vec::new(),
             verify: Vec::new(),
@@ -171,12 +204,20 @@ pub fn analyze_batch(
         return match run_external_cmd(cmd, cfg.timeout_secs.max(1), worktree, base_sha, changes) {
             Ok(mut map) => {
                 for (id, _) in changes {
-                    map.entry(id.clone())
-                        .or_insert_with(|| ItemImpact::barrier("missing impact result"));
+                    let entry = map.entry(id.clone()).or_insert_with(|| {
+                        ItemImpact::barrier_with(BarrierClass::ErrorOrTimeout, "missing impact result")
+                    });
+                    if entry.mode == ImpactMode::Barrier && entry.barrier_class == BarrierClass::None {
+                        entry.barrier_class = BarrierClass::Structural;
+                    }
                 }
                 map
             }
-            Err(err) => barrier_all(changes, format!("impact cmd failed: {err}")),
+            Err(err) => barrier_all(
+                changes,
+                BarrierClass::ErrorOrTimeout,
+                format!("impact cmd failed: {err}"),
+            ),
         };
     }
 
@@ -187,18 +228,30 @@ pub fn analyze_batch(
     {
         return match analyze_bazel_batch(cfg, worktree, changes) {
             Ok(map) => map,
-            Err(err) => barrier_all(changes, format!("bazel impact query failed: {err}")),
+            Err(err) => barrier_all(
+                changes,
+                BarrierClass::ErrorOrTimeout,
+                format!("bazel impact query failed: {err}"),
+            ),
         };
     }
 
-    barrier_all(changes, "no [impact] driver or cmd configured")
+    barrier_all(
+        changes,
+        BarrierClass::ErrorOrTimeout,
+        "no [impact] driver or cmd configured",
+    )
 }
 
-fn barrier_all(changes: &[(String, Vec<String>)], reason: impl Into<String>) -> HashMap<String, ItemImpact> {
+fn barrier_all(
+    changes: &[(String, Vec<String>)],
+    class: BarrierClass,
+    reason: impl Into<String>,
+) -> HashMap<String, ItemImpact> {
     let reason = reason.into();
     changes
         .iter()
-        .map(|(id, _)| (id.clone(), ItemImpact::barrier(reason.clone())))
+        .map(|(id, _)| (id.clone(), ItemImpact::barrier_with(class, reason.clone())))
         .collect()
 }
 
@@ -435,6 +488,7 @@ fn analyze_single_bazel_change(
     if paths.is_empty() {
         return Ok(ItemImpact {
             mode: ImpactMode::Scoped,
+            barrier_class: BarrierClass::None,
             reason: None,
             affected: Vec::new(),
             verify: always_verify.iter().cloned().collect(),
@@ -447,8 +501,17 @@ fn analyze_single_bazel_change(
         if rel.is_empty() {
             continue;
         }
-        if barrier_globs.is_match(rel) || module_files.contains(rel) {
-            return Ok(ItemImpact::barrier(format!("barrier file changed: {rel}")));
+        if barrier_globs.is_match(rel) {
+            return Ok(ItemImpact::barrier_with(
+                BarrierClass::Structural,
+                format!("barrier file changed: {rel}"),
+            ));
+        }
+        if module_files.contains(rel) {
+            return Ok(ItemImpact::barrier_with(
+                BarrierClass::ModuleRef,
+                format!("MODULE.bazel referenced file changed: {rel}"),
+            ));
         }
 
         match resolve_file_seed(bazel, worktree, timeout, rel) {
@@ -456,14 +519,16 @@ fn analyze_single_bazel_change(
                 seeds.insert(pkg_or_target);
             }
             Ok(None) => {
-                return Ok(ItemImpact::barrier(format!(
-                    "path outside Bazel targets: {rel}"
-                )));
+                return Ok(ItemImpact::barrier_with(
+                    BarrierClass::Untracked,
+                    format!("path outside Bazel targets: {rel}"),
+                ));
             }
             Err(err) => {
-                return Ok(ItemImpact::barrier(format!(
-                    "seed query failed for {rel}: {err}"
-                )));
+                return Ok(ItemImpact::barrier_with(
+                    BarrierClass::ErrorOrTimeout,
+                    format!("seed query failed for {rel}: {err}"),
+                ));
             }
         }
     }
@@ -471,6 +536,7 @@ fn analyze_single_bazel_change(
     if seeds.is_empty() {
         return Ok(ItemImpact {
             mode: ImpactMode::Scoped,
+            barrier_class: BarrierClass::None,
             reason: None,
             affected: Vec::new(),
             verify: always_verify.iter().cloned().collect(),
@@ -486,9 +552,10 @@ fn analyze_single_bazel_change(
 
     for (kind, label) in rows {
         if barrier_targets.contains(&label) {
-            return Ok(ItemImpact::barrier(format!(
-                "reached mq-barrier target: {label}"
-            )));
+            return Ok(ItemImpact::barrier_with(
+                BarrierClass::MqBarrierTag,
+                format!("reached mq-barrier target: {label}"),
+            ));
         }
 
         if is_file_kind(&kind) {
@@ -517,6 +584,7 @@ fn analyze_single_bazel_change(
 
     Ok(ItemImpact {
         mode: ImpactMode::Scoped,
+        barrier_class: BarrierClass::None,
         reason: None,
         affected: affected.into_iter().collect(),
         verify: verify.into_iter().collect(),
@@ -789,6 +857,7 @@ mod tests {
     fn independence_detects_disjoint_vs_overlapping_vs_barrier() {
         let site = ItemImpact {
             mode: ImpactMode::Scoped,
+            barrier_class: BarrierClass::None,
             reason: None,
             affected: vec!["//site:site_bundle".into(), "//site:smoke_test".into()],
             verify: vec![
@@ -799,6 +868,7 @@ mod tests {
         };
         let win32 = ItemImpact {
             mode: ImpactMode::Scoped,
+            barrier_class: BarrierClass::None,
             reason: None,
             affected: vec!["//crates/win32-host:win32_host_test".into()],
             verify: vec![
@@ -825,6 +895,7 @@ mod tests {
         // Shared affected target => coupled.
         let common = ItemImpact {
             mode: ImpactMode::Scoped,
+            barrier_class: BarrierClass::None,
             reason: None,
             affected: vec![
                 "//crates/starlift-common:starlift_common".into(),
@@ -882,6 +953,7 @@ patches = ["//rbe:khronos_api_hermetic_paths.patch"]
         };
         let res = analyze_batch(&fail_cfg, tmp.path(), "deadbeef", &changes);
         assert_eq!(res["a"].mode, ImpactMode::Barrier);
+        assert_eq!(res["a"].barrier_class, BarrierClass::ErrorOrTimeout);
 
         let timeout_cfg = ImpactConfig {
             cmd: Some("sleep 3".into()),
@@ -890,6 +962,7 @@ patches = ["//rbe:khronos_api_hermetic_paths.patch"]
         };
         let res2 = analyze_batch(&timeout_cfg, tmp.path(), "deadbeef", &changes);
         assert_eq!(res2["a"].mode, ImpactMode::Barrier);
+        assert_eq!(res2["a"].barrier_class, BarrierClass::ErrorOrTimeout);
     }
 
     #[cfg(unix)]
@@ -907,6 +980,7 @@ patches = ["//rbe:khronos_api_hermetic_paths.patch"]
         fs::write(wt.join("site/index.html"), "<html/>").unwrap();
         fs::write(wt.join("crates/common/BUILD.bazel"), "").unwrap();
         fs::write(wt.join("crates/common/foo.rs"), "").unwrap();
+        fs::write(wt.join("crates/common/tag_trigger.rs"), "").unwrap();
         fs::write(wt.join("rbe/macros.bzl"), "").unwrap();
 
         let shim = wt.join("fake-bazel.sh");
@@ -936,6 +1010,7 @@ case "$expr" in
     ;;
   "site/index.html") echo "//site:index.html" ;;
   "crates/common/foo.rs") echo "//crates/common:foo.rs" ;;
+  "crates/common/tag_trigger.rs") echo "//crates/common:tag_trigger.rs" ;;
   *"//site:index.html"*)
     echo "source file //site:index.html"
     echo "filegroup rule //:repo_audit_files"
@@ -949,6 +1024,9 @@ case "$expr" in
     echo "rust_library rule //crates/common:common"
     echo "rust_test rule //rbe/verify:lockstep_common_test"
     echo "test_suite rule //rbe:verify_matrix"
+    ;;
+  *"//crates/common:tag_trigger.rs"*)
+    echo "filegroup rule //:mq_barrier_inputs"
     ;;
 esac
 "#,
@@ -970,12 +1048,15 @@ esac
             ("c_common".into(), vec!["crates/common/foo.rs".into()]),
             ("c_bzl".into(), vec!["rbe/macros.bzl".into()]),
             ("c_cargo".into(), vec!["Cargo.toml".into()]),
+            ("c_tag".into(), vec!["crates/common/tag_trigger.rs".into()]),
+            ("c_untracked".into(), vec!["random_root_file.txt".into()]),
             ("c_doc_empty".into(), vec![]),
         ];
         let res = analyze_batch(&cfg, wt, "abc", &changes);
 
         let r_site = &res["c_site"];
         assert_eq!(r_site.mode, ImpactMode::Scoped);
+        assert_eq!(r_site.barrier_class, BarrierClass::None);
         // `//site:catalog_live_test` and `//site:manual_helper` are `manual` and NOT in
         // `tests(//rbe:verify_matrix)`, so excluded from `verify`.
         assert_eq!(
@@ -998,8 +1079,15 @@ esac
             .contains(&"//crates/common:common".to_string()));
 
         assert_eq!(res["c_bzl"].mode, ImpactMode::Barrier);
+        assert_eq!(res["c_bzl"].barrier_class, BarrierClass::Structural);
         assert_eq!(res["c_cargo"].mode, ImpactMode::Barrier);
+        assert_eq!(res["c_cargo"].barrier_class, BarrierClass::ModuleRef);
+        assert_eq!(res["c_tag"].mode, ImpactMode::Barrier);
+        assert_eq!(res["c_tag"].barrier_class, BarrierClass::MqBarrierTag);
+        assert_eq!(res["c_untracked"].mode, ImpactMode::Barrier);
+        assert_eq!(res["c_untracked"].barrier_class, BarrierClass::Untracked);
         assert_eq!(res["c_doc_empty"].mode, ImpactMode::Scoped);
+        assert_eq!(res["c_doc_empty"].barrier_class, BarrierClass::None);
         assert_eq!(
             res["c_doc_empty"].verify,
             vec!["//crates/starlift-audit:repo_legal_audit_test"]

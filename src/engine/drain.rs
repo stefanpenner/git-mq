@@ -14,7 +14,7 @@ use crate::engine::daemon::{
     update_state,
 };
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
-use crate::engine::impact::{analyze_batch, are_independent, ImpactMode, ItemImpact};
+use crate::engine::impact::{analyze_batch, are_independent, BarrierClass, ImpactMode, ItemImpact};
 use crate::engine::lock::{DrainLock, MqPaths};
 use crate::engine::runner::{run_gates_with_context, GateRunContext};
 use crate::engine::wt;
@@ -98,6 +98,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
     let mut total_calls: usize = 0;
     let mut pending_approval = false;
     let mut coalesced = false;
+    let mut coalesce_slept_secs = 0.0f64;
     let mut max_logs = boot_cfg.queue.max_logs;
 
     for _attempt in 0..4 {
@@ -274,7 +275,9 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             }
             Phase1::Coalesce(wait_secs) => {
                 coalesced = true;
+                let cw = std::time::Instant::now();
                 std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+                coalesce_slept_secs += cw.elapsed().as_secs_f64();
                 continue;
             }
             Phase1::Empty => break,
@@ -289,7 +292,9 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         let allow_push = cfg.queue.push_policy != "approve" || opts.push;
         let mut quarantined_in_bisect: HashSet<String> = HashSet::new();
 
+        let mut impact_secs = 0.0f64;
         let (item_paths_map, batch_impact_map) = if let Some(ref impact_cfg) = cfg.impact {
+            let imp_start = std::time::Instant::now();
             let _ = repo.prepare_warm_worktree(&wt_path, &base_sha);
             let mut pmap: HashMap<String, Vec<String>> = HashMap::with_capacity(batch_items.len());
             let mut changes: Vec<(String, Vec<String>)> = Vec::with_capacity(batch_items.len());
@@ -299,6 +304,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 changes.push((it.id.clone(), paths_changed));
             }
             let imap = analyze_batch(impact_cfg, &wt_path, &base_sha, &changes);
+            impact_secs = imp_start.elapsed().as_secs_f64();
             let _ = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
                 for (id, imp) in &imap {
                     if let Some(rec) = state.items.iter_mut().find(|i| &i.id == id) {
@@ -311,6 +317,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         } else {
             (HashMap::new(), HashMap::new())
         };
+        let (initial_verify_mode, initial_barrier_class, initial_targets_run) =
+            summarize_batch_impact(&batch_items, cfg.impact.as_ref(), &batch_impact_map);
         let bisect_lease_ctx = wt::build_lease_dep_context(
             paths,
             &load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size).items,
@@ -319,6 +327,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         // Phase 2 (NO StateLock held across slow git/build/test/push I/O!):
         // Concurrent submits, pause/resume, and cancels proceed in milliseconds.
         let batch_started = std::time::Instant::now();
+        let mut total_gate_secs = 0.0f64;
+        let mut total_gate_retries = 0usize;
         let outcome = run_bisect_with_plan(
             &batch_items,
             cfg.queue.bisect_mode(),
@@ -400,7 +410,15 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                         full_targets: full_targets_vec.as_deref(),
                     },
                 ) {
-                    Ok(d) => d,
+                    Ok(d) => {
+                        total_gate_secs += d.total_secs;
+                        total_gate_retries += d
+                            .results
+                            .iter()
+                            .map(|r| r.attempts.saturating_sub(1) as usize)
+                            .sum::<usize>();
+                        d
+                    }
                     Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", e.to_string(), &base_sha),
                 };
 
@@ -537,8 +555,18 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 conflicts,
                 bisects: usize::from(outcome.verify_calls > 1),
                 verify_secs: batch_started.elapsed().as_secs_f64(),
+                verify_mode: initial_verify_mode.to_string(),
+                barrier_class: initial_barrier_class.as_str().to_string(),
+                impact_secs,
+                gate_secs: total_gate_secs,
+                coalesce_secs: coalesce_slept_secs,
+                targets_run: initial_targets_run,
+                verify_calls: outcome.verify_calls,
+                scope_quarantines: outcome.scope_quarantines,
+                gate_retries: total_gate_retries,
             },
         );
+        coalesce_slept_secs = 0.0;
 
         if stale_lease_hit {
             continue;
@@ -611,6 +639,44 @@ fn item_changed_paths(repo: &GitRepo, wt_path: &std::path::Path, target_base_sha
         }
     }
     Vec::new()
+}
+
+fn summarize_batch_impact(
+    batch: &[QueueItem],
+    impact_cfg: Option<&crate::engine::config::ImpactConfig>,
+    batch_impact_map: &HashMap<String, ItemImpact>,
+) -> (&'static str, BarrierClass, usize) {
+    let (mode, scoped_opt, _) = resolve_sub_gate_scope(batch, impact_cfg, batch_impact_map);
+    if impact_cfg.is_none() || mode == "scoped" {
+        return (
+            mode,
+            BarrierClass::None,
+            scoped_opt.as_ref().map_or(0, Vec::len),
+        );
+    }
+    let rank = |c: BarrierClass| -> u8 {
+        match c {
+            BarrierClass::ErrorOrTimeout => 5,
+            BarrierClass::MqBarrierTag => 4,
+            BarrierClass::ModuleRef => 3,
+            BarrierClass::Structural => 2,
+            BarrierClass::Untracked => 1,
+            BarrierClass::None => 0,
+        }
+    };
+    let mut worst = BarrierClass::None;
+    for item in batch {
+        let cls = batch_impact_map
+            .get(&item.id)
+            .map_or(BarrierClass::ErrorOrTimeout, |imp| imp.barrier_class);
+        if rank(cls) > rank(worst) {
+            worst = cls;
+        }
+    }
+    if worst == BarrierClass::None {
+        worst = BarrierClass::Structural;
+    }
+    (mode, worst, 0)
 }
 
 fn resolve_sub_gate_scope(

@@ -44,6 +44,7 @@ pub struct BisectOutcome<T, F> {
     /// Items held back (neither landed nor quarantined) because a dependency failed this round.
     pub deferred: Vec<T>,
     pub verify_calls: usize,
+    pub scope_quarantines: usize,
     pub tree: BisectNode,
 }
 
@@ -105,6 +106,7 @@ where
             remaining: Vec::new(),
             deferred: Vec::new(),
             verify_calls: 0,
+            scope_quarantines: 0,
             tree: BisectNode {
                 items: labels,
                 outcome: "empty".into(),
@@ -120,6 +122,7 @@ where
             remaining: Vec::new(),
             deferred: Vec::new(),
             verify_calls: 1,
+            scope_quarantines: 0,
             tree: BisectNode {
                 items: labels,
                 outcome: "landed".into(),
@@ -132,6 +135,7 @@ where
             remaining: batch.to_vec(),
             deferred: Vec::new(),
             verify_calls: 1,
+            scope_quarantines: 0,
             tree: BisectNode {
                 items: labels,
                 outcome: "aborted".into(),
@@ -146,6 +150,7 @@ where
                     remaining: Vec::new(),
                     deferred: batch.to_vec(),
                     verify_calls: 0,
+                    scope_quarantines: 0,
                     tree: BisectNode {
                         items: labels,
                         outcome: "deferred".into(),
@@ -168,6 +173,7 @@ where
                     remaining,
                     deferred: left_res.deferred,
                     verify_calls: left_res.verify_calls,
+                    scope_quarantines: left_res.scope_quarantines,
                     tree: BisectNode {
                         items: labels,
                         outcome: "split_aborted".into(),
@@ -188,6 +194,7 @@ where
                 remaining: right_res.remaining,
                 deferred,
                 verify_calls: left_res.verify_calls + right_res.verify_calls,
+                scope_quarantines: left_res.scope_quarantines + right_res.scope_quarantines,
                 tree: BisectNode {
                     items: labels,
                     outcome: "deferred_split".into(),
@@ -203,6 +210,7 @@ where
                     remaining: Vec::new(),
                     deferred: Vec::new(),
                     verify_calls: 1,
+                    scope_quarantines: 0,
                     tree: BisectNode {
                         items: labels,
                         outcome: "quarantined".into(),
@@ -218,6 +226,7 @@ where
                     remaining: batch.to_vec(),
                     deferred: Vec::new(),
                     verify_calls: 1,
+                    scope_quarantines: 0,
                     tree: BisectNode {
                         items: labels,
                         outcome: "failed_no_bisect".into(),
@@ -244,6 +253,7 @@ where
                         outcome: "scope_quarantined".into(),
                         children: Vec::new(),
                     };
+                    let q_count = quarantined.len();
                     quarantined.extend(rest_res.quarantined);
                     return BisectOutcome {
                         landed: rest_res.landed,
@@ -251,6 +261,7 @@ where
                         remaining: rest_res.remaining,
                         deferred: rest_res.deferred,
                         verify_calls: 1 + rest_res.verify_calls,
+                        scope_quarantines: q_count + rest_res.scope_quarantines,
                         tree: BisectNode {
                             items: labels,
                             outcome: "scope_partitioned".into(),
@@ -282,6 +293,7 @@ where
                     remaining,
                     deferred: left_res.deferred,
                     verify_calls: 1 + left_res.verify_calls,
+                    scope_quarantines: left_res.scope_quarantines,
                     tree: BisectNode {
                         items: labels,
                         outcome: "split_aborted".into(),
@@ -307,6 +319,7 @@ where
                 remaining: right_res.remaining,
                 deferred,
                 verify_calls: 1 + left_res.verify_calls + right_res.verify_calls,
+                scope_quarantines: left_res.scope_quarantines + right_res.scope_quarantines,
                 tree: BisectNode {
                     items: labels,
                     outcome: "bisected".into(),
@@ -397,6 +410,7 @@ mod tests {
         assert_eq!(res.landed, vec!["site", "audio"]);
         assert_eq!(res.quarantined, vec![("poison", "bad_target")]);
         assert_eq!(res.verify_calls, 2);
+        assert_eq!(res.scope_quarantines, 1);
         assert_eq!(res.tree.outcome, "scope_partitioned");
     }
 
