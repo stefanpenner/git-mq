@@ -53,9 +53,9 @@ Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS
 1. When planning work, inspect in-flight queue and worktrees (`git mq status`, `git mq wt dag`, `git mq failures`, and touched files in active/queued/quarantined worktrees) to see how your plan or in-flight work should adapt (avoid collisions, sequence/stack with `--from` / `--after`, claim overlapping work, or land conflict-free prerequisites first).
 2. Keep the primary root checkout strictly coordination-only (`git mq status`, `git mq wt`, `git mq claim`) — create or work in a clean leased worktree (`git mq wt new <slug> [--from <parent>] [--after <dep>] --owner <agent>`), and run all file edits, builds, tests, and commits there so root never contends on build locks or dirty trees.
 3. Run `git mq submit --wait` (directly or via a watcher subagent/agent; add `--drain` if `auto_drain = false`). For stacked submits, use `git mq submit` then `git mq watch <id>`.
-4. On exit `0`, your commit landed. On exit `1` (quarantined), inspect the returned `<= 2 KB` failure card, fix it while the worktree is warm, and run `git mq submit --replaces <id> --wait` (or `git mq discard <id>`). While waited/watched, `git mq fix` defers to you.
-5. Run `git mq sync` to stay rebased on `main`.
-6. Run `git mq claim --next --owner <agent>` to grab an unwatched/orphaned error card, then `git mq submit --replaces <id> --wait` or `git mq discard <id>`.
+4. On exit `0`, your commit landed. On exit `1`, read the returned `<= 2 KB` card. If it is your failure, you OWN it for `owner_ttl_secs` (default 30 min; working in its worktree or `git mq claim <id>` extends it): fix it while warm and run `git mq submit --replaces <id> --wait`, or `git mq cancel <id>` (cascades to anything stacked on it). If it says `parent ... cancelled/abandoned`, your stack lost its base: restack and submit fresh, or drop it.
+5. Stacked on someone else's failure? Keep waiting: your item stays queued (blocked) and lands automatically once they fix it. If their owner window lapses, your waiter reaps it and you get `parent ... abandoned`.
+6. Run `git mq sync` to stay rebased on `main`.
 ```
 
 For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp` (includes `mq_submit`, `mq_status`, `mq_impact`, `mq_claim`, and `mq_wt_*`).
@@ -77,7 +77,22 @@ For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp` (includes `mq_su
 }
 ```
 
-3. When submitting with `git mq submit --wait` (or `git mq watch <id>`), `git-mq` holds zero-race watcher ownership so `git mq fix` skips duplicate dispatch and exits `1` with the `<= 2 KB` failure card directly to the warm submitter (`git mq submit --replaces <id> --wait`). For unwatched or orphaned items, `[hooks] on_fail` (`git mq fix`) or another agent via `git mq claim --next --owner <agent>` (with TTL takeover if a fixer crashes) picks it up and submits a replacement (`--replaces <id> --wait`) or drops it (`git mq discard <id>`).
+3. The submitter owns the failure (see [Stacks & ownership](#stacks--ownership)): `git mq submit --wait` exits `1` with the card straight to the warm submitter. A configured `[hooks] on_fail` fixer (`git mq fix <id>`) may act as the submitter's delegate while the owner window is open; `git mq claim --next` never takes a failure from a live owner.
+
+## Stacks & ownership
+
+Every outcome has an owner. A failed item is **quarantined and owned by its submitter**, not handed to whoever claims it next. Model-checked in [`formal/tla/StackOwnership.tla`](formal/tla/StackOwnership.tla).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/stacks-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/stacks-light.svg">
+  <img alt="git-mq submitter-accountable stacks: a failed item is quarantined and owned by its submitter, who fixes it with submit --replaces or cancels it; if the owner window lapses a waiter reaps it and its stacked descendants are cancelled. Children stacked --after a quarantined parent stay queued and land automatically once it is fixed." src="docs/stacks-light.svg" width="1060">
+</picture>
+
+- **Fix or cancel:** the owner runs `git mq submit --replaces <id>` to requeue a fix, or `git mq cancel <id>` to withdraw it. Working in the item's worktree or `git mq claim <id>` extends the owner window (`[queue] owner_ttl_secs`, default 1800). Ownership can be extended or handed off by explicit id, never revived after it lapses.
+- **Stacks wait, they don't churn:** items submitted `--after` a quarantined parent stay queued (`git mq status` lists them under `blocked`). No dep-failed, no retry, no restack: `--replaces` rewires them onto the fix and they verify automatically, in the same batch if possible. Bisect defers them while unrelated items keep landing.
+- **No orphans:** if the owner window lapses while someone is blocked on it, that waiter reaps it: the parent becomes `abandoned` and every unlanded descendant is cancelled, so each affected submitter gets an answer. A failure nobody waits on is left alone.
+- **Waiters drive progress:** `submit --wait` / `watch` keep a drain running when something is ready and reap expired owners, so no background daemon is required.
 
 ## Stacked worktrees (optional)
 
@@ -90,7 +105,7 @@ git mq wt rm auth --archive                  # snapshot dirty work to a Git ref,
 ```
 
 - **Parent rewrites don't break children:** `git mq sync` rebases stacked worktrees cleanly via `--onto` even if `auth` amends or runs `git reset`. Multiple `--from` flags work too (e.g. `--from auth --from db`).
-- **Worktrees don't pile up on disk:** clean worktrees are removed automatically when their commit lands (running `[hooks] on_prune` to drop Bazel/Cargo caches). Expired empty leases are deleted automatically; expired dirty ones show up as error cards in `git mq claim --next`.
+- **Worktrees don't pile up on disk:** clean worktrees are removed automatically when their commit lands (running `[hooks] on_prune` to drop Bazel/Cargo caches). Expired empty leases are deleted automatically; expired dirty ones show up as salvage cards in `git mq claim --next` (salvage is a fresh submission, never a revival of a reaped item).
 - Use `git mq worktree renew` for long tasks and `git mq worktree adopt --scan` to clean up pre-existing worktrees.
 
 ### Warm pooled worktrees (`pool_size`)
@@ -112,6 +127,7 @@ batch_size = 4
 adaptive_batch = true
 auto_drain = true       # git mq init default; set false when running a separate `git mq drain` daemon
 coalesce_secs = 10      # optional: wait briefly when idle so burst submits batch together
+owner_ttl_secs = 1800   # how long a submitter owns its quarantined item before blocked waiters may reap it
 direct_push = "block"   # enforced by `git mq hook install` ("block", "block_during_drain", "allow")
 
 [worktrees]
@@ -158,7 +174,7 @@ Gates are plain shell commands, so pointing one at Bazel RBE, Buck2, or a remote
 ## Formal verification
 
 - **Lean 4** (`formal/lean/MergeQueue.lean`, zero `sorry`): bisect, conservation, and truncation proofs.
-- **TLA+** (`formal/tla/`): model-checked specs for `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, `WorktreeLease`, `FixerDispatch`, and `CancelReplacePrune`.
+- **TLA+** (`formal/tla/`): model-checked specs for `StackOwnership` (every terminal state has an owner; stacks hold; waiters reap), `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, `WorktreeLease`, `FixerDispatch`, and `CancelReplacePrune`.
 
 Run `./formal/verify.sh` to check both.
 

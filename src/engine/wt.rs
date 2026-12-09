@@ -373,11 +373,20 @@ pub fn build_lease_dep_context(paths: &MqPaths, items: &[QueueItem]) -> LeaseDep
                 }
             }
             LeaseState::Active => {
-                ctx.pending_leases.insert(lease.name.clone());
+                // An Active lease whose submission is quarantined (owner fixing it) resolves to that
+                // item, so dependents are *blocked* on the owned failure (StackOwnership.tla).
+                match lease.failure_id.as_ref().filter(|fid| items.iter().any(|i| &i.id == *fid)) {
+                    Some(fid) => {
+                        ctx.lease_to_item.insert(lease.name.clone(), fid.clone());
+                    }
+                    None => {
+                        ctx.pending_leases.insert(lease.name.clone());
+                    }
+                }
             }
             LeaseState::Claimable => {
                 // If claimable due to a quarantined MQ submission, map to that quarantined item_id
-                // so already-queued dependents see `DepFailed`. If claimable due to TTL expiry
+                // so already-queued dependents see it as their blocking ancestor. If claimable due to TTL expiry
                 // (never submitted), hold dependents in Queued (`pending_leases`).
                 if let Some(ref item_id) = lease.submitted_item_id {
                     if items.iter().any(|i| &i.id == item_id) {
@@ -750,15 +759,25 @@ pub fn auto_renew_if_active(repo: &GitRepo, paths: &MqPaths, cfg: &MqConfig) -> 
     if found.state != LeaseState::Active {
         return Ok(());
     }
-    let _lock = StateLock::acquire_blocking(paths)?;
-    if let Some(mut lease) = read_lease_unlocked(paths, &found.name) {
-        if lease.state == LeaseState::Active {
-            let now = now_unix();
-            let ttl = cfg.worktrees.default_ttl_secs.max(1);
-            lease.expires_at = lease.expires_at.max(now.saturating_add(ttl));
-            lease.updated_at = now;
-            save_lease_unlocked(paths, &lease)?;
+    let failure_id = {
+        let _lock = StateLock::acquire_blocking(paths)?;
+        let mut fid = None;
+        if let Some(mut lease) = read_lease_unlocked(paths, &found.name) {
+            if lease.state == LeaseState::Active {
+                let now = now_unix();
+                let ttl = cfg.worktrees.default_ttl_secs.max(1);
+                lease.expires_at = lease.expires_at.max(now.saturating_add(ttl));
+                lease.updated_at = now;
+                fid = lease.failure_id.clone();
+                save_lease_unlocked(paths, &lease)?;
+            }
         }
+        fid
+    };
+    // Owner heartbeat: working in the worktree of your own quarantined item extends (never
+    // revives) its owner window.
+    if let Some(fid) = failure_id {
+        let _ = crate::engine::daemon::extend_owner_window(repo, paths, cfg, &fid, None, cfg.queue.owner_ttl_secs);
     }
     Ok(())
 }
@@ -1843,17 +1862,57 @@ pub fn on_item_settled(
             );
         }
     } else {
-        // Quarantined -> move lease to Claimable linked to the failure card.
+        // Quarantined -> the SUBMITTER keeps the worktree to fix it (StackOwnership.tla): lease
+        // returns to Active, owned by the item's owner for the owner window. If that lapses, the
+        // expired-lease sweep turns it Claimable (salvage = a new submission, never a revival).
         let _lock = StateLock::acquire_blocking(paths)?;
         if let Some(mut cur) = read_lease_unlocked(paths, lease_name) {
-            cur.state = LeaseState::Claimable;
-            cur.owner = None;
+            cur.state = LeaseState::Active;
+            cur.owner = item
+                .owner
+                .clone()
+                .or_else(|| item.submitted_by.clone())
+                .or_else(|| cur.owner.clone());
             cur.pid = None;
             cur.failure_id = failure_id.map(str::to_string).or_else(|| Some(item.id.clone()));
+            cur.expires_at = cur.expires_at.max(now.saturating_add(cfg.queue.owner_ttl_secs.max(1)));
             cur.updated_at = now;
             save_lease_unlocked(paths, &cur)?;
         }
     }
+    Ok(())
+}
+
+/// Called after an item is cancelled/reaped (outside `StateLock`): hand its worktree back to the
+/// item's submitter as an Active lease so they can resubmit fresh (their answer was
+/// `cancelled`/`parent_cancelled`). If nobody returns, the normal expired-lease sweep applies.
+pub fn on_item_cancelled(paths: &MqPaths, cfg: &MqConfig, item: &QueueItem) -> Result<()> {
+    let Some(ref lease_name) = item.lease_id else {
+        return Ok(());
+    };
+    let _lock = StateLock::acquire_blocking(paths)?;
+    let Some(mut cur) = read_lease_unlocked(paths, lease_name) else {
+        return Ok(());
+    };
+    let ours = cur.submitted_item_id.as_deref() == Some(item.id.as_str())
+        || cur.failure_id.as_deref() == Some(item.id.as_str());
+    if !ours || !matches!(cur.state, LeaseState::Submitted | LeaseState::Active) {
+        return Ok(());
+    }
+    let now = now_unix();
+    cur.state = LeaseState::Active;
+    cur.owner = item
+        .owner
+        .clone()
+        .or_else(|| item.submitted_by.clone())
+        .or_else(|| cur.owner.clone());
+    cur.pid = None;
+    cur.failure_id = None;
+    cur.submitted_item_id = None;
+    cur.submitted_sha = None;
+    cur.expires_at = now.saturating_add(cfg.worktrees.default_ttl_secs.max(1));
+    cur.updated_at = now;
+    save_lease_unlocked(paths, &cur)?;
     Ok(())
 }
 
@@ -2202,6 +2261,9 @@ fn write_abandoned_card(
         commits,
         diff_stat,
         timestamp: now_unix(),
+        owner: None,
+        owner_expires_at: None,
+        blocked: Vec::new(),
     };
 
     let json = report.to_bounded_json();

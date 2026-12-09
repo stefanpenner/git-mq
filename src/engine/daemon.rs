@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::core::failure::{
     FailureReport, CARD_KIND_ABANDONED_WORKTREE, CARD_KIND_QUARANTINED,
 };
+use crate::core::scheduler::{select_batch_with_leases, unlanded_descendants};
 use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
 use crate::engine::config::{load_trusted_config, load_trusted_target_config, MqConfig};
 use crate::engine::drain::{
@@ -209,8 +210,35 @@ pub fn claim_failure(
     let now = now_unix();
     let ttl = ttl_secs.max(1);
     let mut last_owner: Option<ClaimLease> = None;
+    let mut expired_item: Option<String> = None;
+    let mut owned_item: Option<(String, String)> = None;
+    let target_branch = repo
+        .detect_target_branch(effective_remote(repo, &cfg, local_only).as_deref(), &cfg.queue.target_branch)
+        .unwrap_or_default();
+    let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
 
     for fail in candidates {
+        // Quarantined queue items are OWNED by their submitter (StackOwnership.tla): claims only
+        // renew or (by explicit id) transfer a live owner window; an expired one is never revived.
+        let queue_item = (fail.kind == CARD_KIND_QUARANTINED)
+            .then(|| state.items.iter().find(|i| i.id == fail.item_id))
+            .flatten();
+        if let Some(it) = queue_item {
+            if !it.state.is_active_failure() {
+                continue;
+            }
+            if it.owner_expires_at.is_some() && !it.owner_alive(now) {
+                expired_item = Some(it.id.clone());
+                continue;
+            }
+            if id.is_none() {
+                if let Some(o) = it.owner.as_deref().filter(|o| *o != owner) {
+                    owned_item = Some((it.id.clone(), o.to_string()));
+                    continue;
+                }
+            }
+        }
+
         let ref_name = format!("{claimed_prefix}{}", fail.item_id);
         let existing = repo.read_lease_ref(&ref_name).and_then(|(sha, body)| {
             serde_json::from_str::<ClaimLease>(&body).ok().map(|mut l| {
@@ -220,11 +248,12 @@ pub fn claim_failure(
         });
 
         let expected_old = match existing {
-            Some(ref cur) if cur.expires_at > now => {
+            Some(ref cur) if cur.expires_at > now && cur.owner != owner => {
                 last_owner = Some(cur.clone());
                 continue;
             }
-            Some(ref expired) => Some(expired.lease_sha.as_str()),
+            // Same owner renews; an expired claim on a still-owned item is a renewal/transfer.
+            Some(ref prior) => Some(prior.lease_sha.as_str()),
             None => None,
         };
 
@@ -239,6 +268,19 @@ pub fn claim_failure(
         let commit_sha = repo.create_lease_commit(&payload)?;
         if repo.cas_update_ref(remote.as_deref(), &ref_name, &commit_sha, expected_old)? {
             lease.lease_sha = commit_sha;
+            if queue_item.is_some() {
+                if let Err(e) = extend_owner_window(repo, paths, &cfg, &fail.item_id, Some(owner), ttl) {
+                    let _ = repo.delete_ref(remote.as_deref(), &ref_name);
+                    let msg = e.to_string();
+                    return Ok(ClaimReport {
+                        status: if msg.contains("handed off") { "handoff_limit" } else { "owner_expired" }.into(),
+                        lease: None,
+                        failure: None,
+                        worktree_path: None,
+                        next_action: msg,
+                    });
+                }
+            }
             let is_abandoned_wt = fail.kind == CARD_KIND_ABANDONED_WORKTREE;
             if let Some(ref lease_name) = fail.lease_id {
                 let _ = wt::on_lease_claimed(
@@ -309,6 +351,26 @@ pub fn claim_failure(
             next_action: format!(
                 "Item '{}' is actively claimed by '{}' until unix {}. Pick another task.",
                 cur.item_id, cur.owner, cur.expires_at
+            ),
+        })
+    } else if let Some(exp) = expired_item {
+        Ok(ClaimReport {
+            status: "owner_expired".into(),
+            lease: None,
+            failure: None,
+            worktree_path: None,
+            next_action: format!(
+                "Owner window for '{exp}' expired; ownership is never revived. It is reaped when a blocked waiter or drain sees it. Submit fresh work instead."
+            ),
+        })
+    } else if let Some((oid, o)) = owned_item {
+        Ok(ClaimReport {
+            status: "owned_by_submitter".into(),
+            lease: None,
+            failure: None,
+            worktree_path: None,
+            next_action: format!(
+                "'{oid}' is owned by its submitter '{o}' (accountable until its owner window lapses). Claim it explicitly by id only if they hand it to you."
             ),
         })
     } else {
@@ -680,52 +742,79 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         lease_id: leased_meta.as_ref().map(|m| m.lease_name.clone()),
         title: repo.commit_title_and_body(&sha).0,
         impact: None,
+        owner: None,
+        owner_expires_at: None,
+        owner_transfers: 0,
     };
 
     // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.
     let new_ref_name = item.ref_name.clone();
+    let mut reaped_on_replace: Vec<QueueItem> = Vec::new();
     if let Err(err) = update_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size, |state| {
         if let Some(ref old_id) = effective_replaces {
-            if let Some(old_item) = state.items.iter().find(|i| i.id == *old_id) {
+            let now = now_unix();
+            let old_snapshot = state.items.iter().find(|i| i.id == *old_id).cloned();
+            if let Some(ref old_item) = old_snapshot {
                 if matches!(old_item.state, ItemState::Testing) {
                     bail!(
                         "item '{old_id}' is currently testing in an active batch; wait for completion before replacing"
                     );
                 }
             }
-            if *old_id != id {
-                let old_queue_ref = format!("{}{old_id}", cfg.queue.normalized_ref_prefix());
-                let _ = repo.delete_ref(queue_remote.as_deref(), &old_queue_ref);
-            }
-            let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
-            let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
-            let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
-            let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
-            let _ = fs::remove_file(paths.failure_path(old_id));
+            // No resurrection (StackOwnership.tla): replacing a failure whose owner window already
+            // lapsed is a FRESH submission. The old item is reaped first (its blocked dependents
+            // get `parent_cancelled`) and nothing is rewired onto the new item.
+            let expired = old_snapshot.as_ref().is_some_and(|o| {
+                o.state.is_active_failure() && o.owner_expires_at.is_some() && !o.owner_alive(now)
+            });
+            if expired && *old_id != id {
+                let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+                let mut plan = vec![(
+                    old_id.clone(),
+                    QuarantineReason::Abandoned,
+                    format!("owner window expired; superseded by fresh submission {id}"),
+                )];
+                for d in unlanded_descendants(&state.items, old_id, &lease_ctx) {
+                    plan.push((d, QuarantineReason::Cancelled, format!("parent {old_id} abandoned: owner window expired")));
+                }
+                reaped_on_replace = cancel_in_state(repo, paths, &cfg, queue_remote.as_deref(), state, &plan)?;
+            } else {
+                if *old_id != id {
+                    let old_queue_ref = format!("{}{old_id}", cfg.queue.normalized_ref_prefix());
+                    let _ = repo.delete_ref(queue_remote.as_deref(), &old_queue_ref);
+                }
+                let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
+                let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
+                let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
+                let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
+                let _ = fs::remove_file(paths.failure_path(old_id));
 
-            // Retarget any queued items depending on `old_id` to follow the replacement `id`.
-            for queued_item in state
-                .items
-                .iter_mut()
-                .filter(|i| matches!(i.state, ItemState::Queued) && i.id != *old_id && i.id != id)
-            {
-                if queued_item.after.iter().any(|d| d == old_id) {
-                    let mut rewritten = Vec::with_capacity(queued_item.after.len());
-                    for dep in &queued_item.after {
-                        let next_dep = if dep == old_id { &id } else { dep };
-                        if !rewritten.iter().any(|existing: &String| existing == next_dep) {
-                            rewritten.push(next_dep.clone());
+                // Retarget EVERY unlanded dependent of `old_id` onto the replacement `id`, so held
+                // (blocked) children follow the fix automatically: no restack, no retry.
+                for dep_item in state.items.iter_mut().filter(|i| {
+                    !matches!(i.state, ItemState::Landed) && i.id != *old_id && i.id != id
+                }) {
+                    if dep_item.after.iter().any(|d| d == old_id) {
+                        let mut rewritten = Vec::with_capacity(dep_item.after.len());
+                        for dep in &dep_item.after {
+                            let next_dep = if dep == old_id { &id } else { dep };
+                            if !rewritten.iter().any(|existing: &String| existing == next_dep) {
+                                rewritten.push(next_dep.clone());
+                            }
+                        }
+                        dep_item.after = rewritten;
+                    }
+                }
+
+                if *old_id != id {
+                    if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
+                        if !matches!(old_item.state, ItemState::Quarantined(r) if r.is_cancellation()) {
+                            old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
+                            old_item.finished_at = Some(ts);
+                            old_item.failure_summary = Some(format!("replaced by {id}"));
+                            old_item.owner_expires_at = None;
                         }
                     }
-                    queued_item.after = rewritten;
-                }
-            }
-
-            if *old_id != id {
-                if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
-                    old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
-                    old_item.finished_at = Some(ts);
-                    old_item.failure_summary = Some(format!("replaced by {id}"));
                 }
             }
         }
@@ -743,6 +832,9 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
             let _ = repo.delete_ref(queue_remote.as_deref(), &new_ref_name);
         }
         return Err(err);
+    }
+    for it in &reaped_on_replace {
+        let _ = wt::on_item_cancelled(paths, &cfg, it);
     }
     let post_submit = (|| -> Result<()> {
         if let Some(ref meta) = leased_meta {
@@ -865,6 +957,14 @@ pub fn retry_item(
         if matches!(item.state, ItemState::Testing) {
             bail!("item '{item_id}' is currently testing in an active batch");
         }
+        if let ItemState::Quarantined(r) = &item.state {
+            if r.is_cancellation() {
+                bail!("item '{item_id}' was {r}; submit a new item instead of retrying");
+            }
+            if !item.owner_alive(now_unix()) && item.owner_expires_at.is_some() {
+                bail!("owner window for '{item_id}' expired; ownership is never revived (submit a new item)");
+            }
+        }
         let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
         let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
         repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &item.sha)?;
@@ -875,6 +975,7 @@ pub fn retry_item(
         item.state = ItemState::Queued;
         item.finished_at = None;
         item.failure_summary = None;
+        item.owner_expires_at = None;
         item.submitted_at = now_unix();
         Ok(item.clone())
     })?;
@@ -894,53 +995,229 @@ pub fn retry_item(
     Ok(cloned)
 }
 
-/// Cancel a queued or quarantined item, removing its queue/failure refs and marking it `Cancelled`.
-/// Refuses items currently `Testing` in an active batch so a cancelled commit cannot race onto target.
+/// Cancel a queued or quarantined item AND every unlanded descendant (`CancelFrom` in
+/// `formal/tla/StackOwnership.tla`): descendants can never land without it, so their
+/// submitters receive `parent_cancelled` as their answer. Refuses if any affected item is
+/// `Testing` so a cancelled commit cannot race onto target.
 pub fn cancel_item(
     repo: &GitRepo,
     paths: &MqPaths,
     item_id: &str,
     local_only: bool,
 ) -> Result<QueueItem> {
+    cancel_item_cascade(repo, paths, item_id, local_only).map(|(root, _)| root)
+}
+
+/// [`cancel_item`] returning `(root, cascaded descendant ids)`.
+pub fn cancel_item_cascade(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    item_id: &str,
+    local_only: bool,
+) -> Result<(QueueItem, Vec<String>)> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
     let target_remote = effective_remote(repo, &cfg, local_only);
     let queue_remote = effective_queue_remote(repo, &cfg, local_only);
     let target_branch = repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
 
-    let cloned = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+    let cancelled = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let root = state
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+        if matches!(root.state, ItemState::Testing) {
+            bail!("item '{item_id}' is currently testing in an active batch; wait for completion or pause queue");
+        }
+        if matches!(root.state, ItemState::Landed) {
+            bail!("item '{item_id}' already landed");
+        }
+        let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+        let descendants = unlanded_descendants(&state.items, item_id, &lease_ctx);
+        if let Some(t) = descendants.iter().find(|d| {
+            state.items.iter().any(|i| &i.id == *d && matches!(i.state, ItemState::Testing))
+        }) {
+            bail!("dependent '{t}' of '{item_id}' is currently testing; wait for completion or pause queue");
+        }
+        let mut plan = vec![(item_id.to_string(), QuarantineReason::Cancelled, "cancelled by user".to_string())];
+        for d in &descendants {
+            plan.push((d.clone(), QuarantineReason::Cancelled, format!("parent {item_id} cancelled")));
+        }
+        cancel_in_state(repo, paths, &cfg, queue_remote.as_deref(), state, &plan)
+    })?;
+    for it in &cancelled {
+        let _ = wt::on_item_cancelled(paths, &cfg, it);
+    }
+    let root = cancelled
+        .iter()
+        .find(|i| i.id == item_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+    let cascaded = cancelled.iter().filter(|i| i.id != item_id).map(|i| i.id.clone()).collect();
+    Ok((root, cascaded))
+}
+
+/// Mark items cancelled inside an open `update_state` RMW: delete queue/failed/claimed refs and
+/// failure cards, set the terminal reason + summary, clear the owner window, append events.
+/// Skips items that are already landed, testing, or cancelled. Returns the updated items so the
+/// caller can release their worktree leases (`wt::on_item_cancelled`) OUTSIDE `StateLock`.
+pub fn cancel_in_state(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    remote: Option<&str>,
+    state: &mut QueueState,
+    plan: &[(String, QuarantineReason, String)],
+) -> Result<Vec<QueueItem>> {
+    let ts = now_unix();
+    let mut out = Vec::new();
+    for (id, reason, summary) in plan {
+        let Some(item) = state.items.iter_mut().find(|i| &i.id == id) else {
+            continue;
+        };
+        match &item.state {
+            ItemState::Landed | ItemState::Testing => continue,
+            ItemState::Quarantined(r) if r.is_cancellation() => continue,
+            _ => {}
+        }
+        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
+        let _ = repo.delete_ref(remote, &item.ref_name);
+        let _ = repo.delete_ref(remote, &failed_ref);
+        let _ = repo.delete_ref(remote, &claimed_ref);
+        let _ = fs::remove_file(paths.failure_path(&item.id));
+        item.state = ItemState::Quarantined(*reason);
+        item.finished_at = Some(ts);
+        item.failure_summary = Some(summary.clone());
+        item.owner_expires_at = None;
+        out.push(item.clone());
+        append_event(
+            paths,
+            &EventRecord {
+                ts,
+                kind: if *reason == QuarantineReason::Abandoned { "abandoned" } else { "cancelled" }.into(),
+                item_id: Some(id.clone()),
+                batch_number: None,
+                sha: Some(item.sha.clone()),
+                duration_secs: None,
+                detail: Some(summary.clone()),
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// `Reap` in `formal/tla/StackOwnership.tla`: every quarantined item whose owner window lapsed
+/// while at least one queued item is blocked on it becomes `Abandoned`, and its unlanded
+/// descendants are cancelled (`parent X abandoned`). Ownership is never revived.
+pub fn reap_expired_owners_in_state(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    remote: Option<&str>,
+    state: &mut QueueState,
+    now: u64,
+) -> Result<Vec<QueueItem>> {
+    let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+    let roots: Vec<(String, Option<String>)> = state
+        .items
+        .iter()
+        .filter(|i| i.state.is_active_failure() && !i.owner_alive(now))
+        .map(|i| (i.id.clone(), i.owner.clone().or_else(|| i.submitted_by.clone())))
+        .collect();
+    let mut out = Vec::new();
+    for (root, owner) in roots {
+        let descendants = unlanded_descendants(&state.items, &root, &lease_ctx);
+        let someone_waits = descendants
+            .iter()
+            .any(|d| state.items.iter().any(|i| &i.id == d && matches!(i.state, ItemState::Queued)));
+        if !someone_waits {
+            continue;
+        }
+        let who = owner.as_deref().unwrap_or("unknown");
+        let mut plan = vec![(
+            root.clone(),
+            QuarantineReason::Abandoned,
+            format!("owner window expired (owner {who}); reaped by a blocked waiter"),
+        )];
+        for d in &descendants {
+            plan.push((d.clone(), QuarantineReason::Cancelled, format!("parent {root} abandoned: owner window expired")));
+        }
+        out.extend(cancel_in_state(repo, paths, cfg, remote, state, &plan)?);
+    }
+    Ok(out)
+}
+
+/// Waiter-side reaper (`submit --wait` / `watch` loops, drain start). Returns reaped/cancelled ids.
+pub fn reap_expired_owners(repo: &GitRepo, paths: &MqPaths, local_only: bool) -> Result<Vec<String>> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let target_remote = effective_remote(repo, &cfg, local_only);
+    let queue_remote = effective_queue_remote(repo, &cfg, local_only);
+    let target_branch = repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
+    let now = now_unix();
+    // Cheap read-only probe first so idle waiters never take StateLock.
+    let probe = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
+    if !probe.items.iter().any(|i| i.state.is_active_failure() && !i.owner_alive(now)) {
+        return Ok(Vec::new());
+    }
+    let cancelled = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        reap_expired_owners_in_state(repo, paths, &cfg, queue_remote.as_deref(), state, now)
+    })?;
+    for it in &cancelled {
+        let _ = wt::on_item_cancelled(paths, &cfg, it);
+    }
+    Ok(cancelled.into_iter().map(|i| i.id).collect())
+}
+
+/// Extend (never revive) a quarantined item's owner window, optionally transferring ownership.
+/// Returns the new expiry, or an error if the window already lapsed.
+pub fn extend_owner_window(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    item_id: &str,
+    new_owner: Option<&str>,
+    ttl_secs: u64,
+) -> Result<u64> {
+    let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
+    update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let now = now_unix();
         let item = state
             .items
             .iter_mut()
             .find(|i| i.id == item_id)
             .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
-        if matches!(item.state, ItemState::Testing) {
-            bail!("item '{item_id}' is currently testing in an active batch; wait for completion or pause queue");
+        if !item.state.is_active_failure() {
+            bail!("item '{item_id}' is not an owned quarantined failure");
         }
-        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
-        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
-        repo.delete_ref(queue_remote.as_deref(), &item.ref_name)?;
-        repo.delete_ref(queue_remote.as_deref(), &failed_ref)?;
-        let _ = repo.delete_ref(queue_remote.as_deref(), &claimed_ref);
-        let _ = fs::remove_file(paths.failure_path(&item.id));
-        item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
-        item.finished_at = Some(now_unix());
-        item.failure_summary = Some("cancelled by user".into());
-        Ok(item.clone())
-    })?;
+        if !item.owner_alive(now) {
+            bail!("owner window for '{item_id}' expired; ownership is never revived (it will be reaped)");
+        }
+        let current = item.owner.clone().or_else(|| item.submitted_by.clone());
+        let handoff = new_owner.filter(|o| current.as_deref() != Some(*o));
+        if handoff.is_some() {
+            if item.owner_transfers >= crate::core::state::MAX_OWNER_TRANSFERS {
+                bail!(
+                    "'{item_id}' was already handed off {} times; the current owner must fix or cancel it",
+                    item.owner_transfers
+                );
+            }
+            item.owner_transfers += 1;
+        }
+        let until = item.owner_expires_at.unwrap_or(now).max(now.saturating_add(ttl_secs.max(1)));
+        item.owner_expires_at = Some(until);
+        if let Some(o) = handoff {
+            item.owner = Some(o.to_string());
+        }
+        Ok(until)
+    })
+}
 
-    append_event(
-        paths,
-        &EventRecord {
-            ts: now_unix(),
-            kind: "cancelled".into(),
-            item_id: Some(cloned.id.clone()),
-            batch_number: None,
-            sha: Some(cloned.sha.clone()),
-            duration_secs: None,
-            detail: None,
-        },
-    )?;
-    Ok(cloned)
+/// `(blocked item, blocking ancestor)` pairs for status/watch output.
+pub fn blocked_items(paths: &MqPaths, state: &QueueState) -> Vec<(String, String)> {
+    let ctx = wt::build_lease_dep_context(paths, &state.items);
+    select_batch_with_leases(&state.items, usize::MAX, &ctx).blocked
 }
 
 /// Bump an item's priority (used by TUI `[P]` control).
@@ -1047,9 +1324,20 @@ pub fn quarantine_item(
     detail: &BatchFailDetail,
 ) -> Result<()> {
     let ts = now_unix();
+    // Queued items held behind this failure (they stay Queued; the owner decides their fate).
+    let blocked: Vec<String> = {
+        let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+        unlanded_descendants(&state.items, item_id, &lease_ctx)
+            .into_iter()
+            .filter(|d| state.items.iter().any(|i| &i.id == d && matches!(i.state, ItemState::Queued)))
+            .collect()
+    };
     let Some(item) = state.items.iter_mut().find(|i| i.id == item_id) else {
         return Ok(());
     };
+    // The submitter owns its failure (StackOwnership.tla). DepCycle is also a submission error.
+    let owner = item.owner.clone().or_else(|| item.submitted_by.clone());
+    let owner_expires_at = ts.saturating_add(cfg.queue.owner_ttl_secs.max(1));
 
     let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
     let short_sha = &item.sha[..8.min(item.sha.len())];
@@ -1075,15 +1363,20 @@ pub fn quarantine_item(
             item.slug, short_sha, short_base, item.id
         )
     };
-    let next_action = match detail.reason {
-        QuarantineReason::RebaseConflict => {
-            format!("Resolve rebase conflict on {short_base} and re-submit with `git mq submit`.")
-        }
-        QuarantineReason::DepFailed => {
-            "Fix the failed upstream dependency first, then run `git mq retry`.".into()
-        }
-        _ => format!("Fix failing gate '{}' and run `git mq submit`.", detail.gate),
+    let what = match detail.reason {
+        QuarantineReason::RebaseConflict => format!("Resolve the rebase conflict on {short_base}"),
+        QuarantineReason::DepCycle => "Break the --after dependency cycle".to_string(),
+        _ => format!("Fix failing gate '{}'", detail.gate),
     };
+    let held = if blocked.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} blocked item(s) wait on you: {})", blocked.len(), blocked.join(", "))
+    };
+    let next_action = format!(
+        "You own this failure until unix {owner_expires_at}{held}. {what}, then `git mq submit --replaces {id} --wait`; or `git mq cancel {id}` (cascades to blocked items). Extend with `git mq claim {id}`; if it lapses, a blocked waiter reaps it.",
+        id = item.id
+    );
 
     let report = FailureReport {
         schema_version: 1,
@@ -1118,6 +1411,9 @@ pub fn quarantine_item(
         commits: Vec::new(),
         diff_stat: None,
         timestamp: ts,
+        owner: owner.clone(),
+        owner_expires_at: Some(owner_expires_at),
+        blocked: blocked.clone(),
     };
 
     let json = report.to_bounded_json();
@@ -1129,6 +1425,8 @@ pub fn quarantine_item(
     item.finished_at = Some(ts);
     item.failure_summary = Some(detail.summary.clone());
     item.repro_cmd = Some(retry_command);
+    item.owner = owner;
+    item.owner_expires_at = Some(owner_expires_at);
 
     state.lifetime_quarantined += 1;
     if detail.reason == QuarantineReason::RebaseConflict {

@@ -9,6 +9,14 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_git-mq"))
 }
 
+/// Hermetic `git-mq` invocation: never inherit the caller's agent identity (e.g. when the
+/// suite itself runs as a merge-queue gate under `MQ_OWNER`), which would make test items owned.
+fn bin_cmd() -> Command {
+    let mut c = Command::new(bin());
+    c.env_remove("MQ_OWNER").env_remove("MQ_SESSION");
+    c
+}
+
 struct TestRepo {
     _tmp: TempDir,
     bare: PathBuf,
@@ -52,7 +60,7 @@ impl TestRepo {
     }
 
     fn mq(&self, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(bin())
+        let out = bin_cmd()
             .current_dir(&self.work)
             .args(args)
             .output()
@@ -418,7 +426,7 @@ paths = ["src/**"]
 }
 
 #[test]
-fn t9_priority_after_ordering_and_dep_failed_cascade() {
+fn t9_priority_after_ordering_and_child_holds_behind_owned_failure() {
     let cfg = r#"
 [queue]
 batch_size = 1
@@ -444,17 +452,32 @@ run = "test ! -f bad_parent.txt"
     let rep2 = repo.mq_json(&["drain", "--once"]);
     assert_eq!(rep2["landed"].as_array().unwrap(), &vec![Value::String(low_id)]);
 
-    // Now test --after cascade: parent fails -> child is quarantined with dep_failed!
-    let p_id = repo.submit("parent-bad", "parent-bad", &["--priority", "high"]);
+    // --after a failing parent: the child HOLDS (stays queued, blocked), it is never dep_failed.
+    let p_id = repo.submit("parent-bad", "parent-bad", &["--priority", "high", "--owner", "alice"]);
     let c_id = repo.submit("child-after-bad", "child-after-bad", &["--after", &p_id]);
 
     let rep3 = repo.mq_json(&["drain", "--once"]);
-    assert_eq!(rep3["quarantined"].as_array().unwrap(), &vec![Value::String(p_id)]);
+    assert_eq!(rep3["quarantined"].as_array().unwrap(), &vec![Value::String(p_id.clone())]);
     let rep4 = repo.mq_json(&["drain", "--once"]);
-    assert_eq!(rep4["quarantined"].as_array().unwrap(), &vec![Value::String(c_id.clone())]);
+    assert!(rep4["quarantined"].as_array().unwrap().is_empty(), "child must not be quarantined: {rep4}");
+    assert!(rep4["landed"].as_array().unwrap().is_empty(), "child must not land without parent: {rep4}");
 
-    let card = repo.mq_json(&["failures", "--id", &c_id]);
-    assert_eq!(card.as_array().unwrap()[0]["reason"], "dep_failed");
+    let st = repo.mq_json(&["status"]);
+    let child = st["items"].as_array().unwrap().iter().find(|i| i["id"] == c_id).unwrap();
+    assert_eq!(child["state"]["state"], "queued");
+    assert_eq!(st["blocked"][0]["item_id"], c_id);
+    assert_eq!(st["blocked"][0]["blocked_by"], p_id);
+    assert_eq!(st["blocked"][0]["owner"], "alice");
+
+    // The parent's card names its accountable owner, the owner window, and who waits on it.
+    let card = repo.mq_json(&["failures", "--id", &p_id]);
+    let card = &card.as_array().unwrap()[0];
+    assert_eq!(card["owner"], "alice");
+    assert!(card["owner_expires_at"].as_u64().unwrap() > 0);
+    assert_eq!(card["blocked"][0], c_id);
+    assert!(card["next_action"].as_str().unwrap().contains("You own this failure"));
+    let none = repo.mq_json(&["failures", "--id", &c_id]);
+    assert!(none.as_array().unwrap().is_empty(), "held child has no failure card: {none}");
 }
 
 #[test]
@@ -519,7 +542,7 @@ run = "test -f '{}'"
     assert!(status["next_action"].as_str().is_some());
 
     // MCP JSON-RPC 2.0 smoke test: initialize + tools/list + tools/call (mq_status).
-    let mut child = Command::new(bin())
+    let mut child = bin_cmd()
         .current_dir(&repo.work)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -578,7 +601,7 @@ run = "exit 0"
     git(&wt_dir, &["commit", "-m", "feat-b"]);
 
     // Status inside the linked worktree reports behind_target == 1 and recommends `git mq sync`.
-    let out = Command::new(bin())
+    let out = bin_cmd()
         .current_dir(&wt_dir)
         .args(["--json", "status"])
         .output()
@@ -589,7 +612,7 @@ run = "exit 0"
     assert!(st["next_action"].as_str().unwrap_or("").contains("git mq sync"));
 
     // Sync rebases the clean linked worktree onto origin/main and brings behind_target to 0.
-    let sync_out = Command::new(bin())
+    let sync_out = bin_cmd()
         .current_dir(&wt_dir)
         .args(["--json", "sync"])
         .output()
@@ -602,7 +625,7 @@ run = "exit 0"
     assert!(wt_dir.join("b.txt").exists(), "local commit b.txt must be preserved");
 
     // Second sync is an instant up_to_date no-op.
-    let noop = Command::new(bin())
+    let noop = bin_cmd()
         .current_dir(&wt_dir)
         .args(["--json", "sync"])
         .output()
@@ -620,7 +643,7 @@ run = "exit 0"
     fs::write(wt_conflict.join("a.txt"), "conflicting-a\n").unwrap();
     git(&wt_conflict, &["add", "a.txt"]);
     git(&wt_conflict, &["commit", "-m", "conflict-a"]);
-    let cf = Command::new(bin())
+    let cf = bin_cmd()
         .current_dir(&wt_conflict)
         .args(["--json", "sync"])
         .output()
@@ -664,16 +687,23 @@ run = "test ! -f POISON"
     let bad_id = sub["id"].as_str().unwrap().to_string();
     let _ = f.mq_json(&["drain", "--once", "--push"]);
 
-    // Spawn 6 concurrent OS threads racing to claim the single quarantined failure.
+    // The failure is OWNED by its submitter: `claim --next` never grabs it from a live owner.
+    let (code, stdout, _) = f.mq(&["--json", "claim", "--next", "--owner", "agent-x"]);
+    assert_eq!(code, 1, "owned failure must not be claimable via --next: {stdout}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["status"], "owned_by_submitter");
+
+    // Spawn 6 concurrent OS threads racing an explicit hand-off claim of the failure.
     let work = f.work.clone();
     let handles: Vec<_> = (0..6)
         .map(|idx| {
             let dir = work.clone();
+            let id = bad_id.clone();
             std::thread::spawn(move || {
                 let owner = format!("agent-{idx}");
-                let out = Command::new(bin())
+                let out = bin_cmd()
                     .current_dir(&dir)
-                    .args(["--json", "claim", "--next", "--owner", &owner, "--ttl", "1"])
+                    .args(["--json", "claim", &id, "--owner", &owner, "--ttl", "1"])
                     .output()
                     .unwrap();
                 let val: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -691,13 +721,31 @@ run = "test ! -f POISON"
     assert_eq!(winners[0].1["failure"]["submitted_by"], "worker-alpha");
     assert_eq!(winners[0].1["failure"]["session"], "agy:sess-001");
 
-    // Wait for the 1s TTL to expire, then a second agent steals the expired lease atomically.
+    // The 1s claim lapses but the item's owner window is still open: an explicit hand-off works.
     std::thread::sleep(std::time::Duration::from_secs(2));
     let (code, stdout, stderr) = f.mq(&["--json", "claim", &bad_id, "--owner", "agent-takeover", "--ttl", "60"]);
-    assert_eq!(code, 0, "expired lease must be stealable: stdout={stdout} stderr={stderr}");
+    assert_eq!(code, 0, "hand-off within owner window must work: stdout={stdout} stderr={stderr}");
     let stolen: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(stolen["status"], "claimed");
     assert_eq!(stolen["lease"]["owner"], "agent-takeover");
+
+    // Hand-offs are bounded (ClaimLease.tla MaxTransfers = 3): the 4th distinct hand-off is refused.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (code, stdout, _) = f.mq(&["--json", "claim", &bad_id, "--owner", "agent-takeover", "--ttl", "60"]);
+    assert_eq!(code, 0, "same owner renews without counting a hand-off: {stdout}");
+    let st = f.mq_json(&["status"]);
+    let rec = st["items"].as_array().unwrap().iter().find(|i| i["id"] == bad_id).unwrap().clone();
+    assert_eq!(rec["owner"], "agent-takeover");
+    assert_eq!(rec["owner_transfers"], 2);
+    // Claims are CAS on the claim ref: let agent-takeover's claim lapse, then hand off once more.
+    let _ = f.mq(&["--json", "claim", &bad_id, "--owner", "agent-takeover", "--ttl", "1"]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let (code, stdout, _) = f.mq(&["--json", "claim", &bad_id, "--owner", "agent-three", "--ttl", "1"]);
+    assert_eq!(code, 0, "3rd hand-off allowed: {stdout}");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let (code, stdout, _) = f.mq(&["--json", "claim", &bad_id, "--owner", "agent-four", "--ttl", "60"]);
+    assert_eq!(code, 1, "4th hand-off refused: {stdout}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["status"], "handoff_limit");
 
     // Replacing the failed item with a fixed submit releases both claim and failure card.
     f.commit_branch("good-fix", &[("fixed.txt", "ok\n")]);
@@ -738,7 +786,7 @@ run = "{gate_cmd}"
     // Launch drain in background thread (holds DrainLock across the 3s gate).
     let drain_dir = f.work.clone();
     let drain_handle = std::thread::spawn(move || {
-        Command::new(bin())
+        bin_cmd()
             .current_dir(&drain_dir)
             .args(["--json", "drain", "--once", "--push"])
             .output()
@@ -757,7 +805,7 @@ run = "{gate_cmd}"
 
     // 1. Concurrent submit MUST NOT block on DrainLock (must finish well under the 3s gate).
     let t0 = std::time::Instant::now();
-    let sub_b_out = Command::new(bin())
+    let sub_b_out = bin_cmd()
         .current_dir(&wt_b)
         .args([
             "--json",
@@ -787,7 +835,7 @@ run = "{gate_cmd}"
     let id_b = sub_b["id"].as_str().unwrap().to_string();
 
     // 2. Concurrent pause MUST NOT block and MUST NOT be clobbered when drain commits batch A.
-    let pause_out = Command::new(bin())
+    let pause_out = bin_cmd()
         .current_dir(&wt_b)
         .args(["--json", "pause"])
         .output()
@@ -795,7 +843,7 @@ run = "{gate_cmd}"
     assert!(pause_out.status.success());
 
     // 3. Cancelling item A while it is actively Testing MUST be rejected cleanly.
-    let cancel_a = Command::new(bin())
+    let cancel_a = bin_cmd()
         .current_dir(&wt_b)
         .args(["--json", "cancel", &id_a])
         .output()
@@ -855,14 +903,14 @@ run = "exit 0"
     git(&wt, &["commit", "-m", "feat-x"]);
 
     // Submit & inspect status from the linked worktree BEFORE anything initializes state.json from `work`.
-    let sub = Command::new(bin())
+    let sub = bin_cmd()
         .current_dir(&wt)
         .args(["--json", "submit", "--name", "feat-x"])
         .output()
         .unwrap();
     assert!(sub.status.success());
 
-    let st_out = Command::new(bin())
+    let st_out = bin_cmd()
         .current_dir(&wt)
         .args(["--json", "status"])
         .output()
@@ -985,7 +1033,7 @@ fn git_raw_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, S
 }
 
 fn mq_with_bin_path(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin())
+    let out = bin_cmd()
         .current_dir(dir)
         .env("PATH", path_with_test_bin())
         .args(args)
@@ -1362,7 +1410,7 @@ run = "exit 0"
 }
 
 fn mq_in(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin())
+    let out = bin_cmd()
         .current_dir(dir)
         .args(args)
         .output()
@@ -1865,7 +1913,7 @@ run = "exit 0"
     );
 
     // 2. MCP exposes mq_wt_new, mq_wt_renew, mq_wt_dag, mq_wt_rm and executes them cleanly.
-    let mut child = Command::new(bin())
+    let mut child = bin_cmd()
         .current_dir(&f.work)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -2525,7 +2573,7 @@ on_fail = 'git mq fix --item "$MQ_ITEM_ID"'
 
     // 1. `submit --wait --drain` on a passing commit: exits 0 with single landed JSON object.
     f.commit_branch("feat-pass", &[("good.txt", "ok\n")]);
-    let out_pass = Command::new(bin())
+    let out_pass = bin_cmd()
         .current_dir(&f.work)
         .env("PATH", &test_path)
         .args(["submit", "--branch", "feat-pass", "--name", "pass", "--wait", "--drain", "--poll-ms", "25"])
@@ -2548,7 +2596,7 @@ on_fail = 'git mq fix --item "$MQ_ITEM_ID"'
     // 2. `submit --wait --drain` on a failing commit: exits 1 with <=2 KB failure card JSON
     //    AND WatchGuard is registered before drain spawns, so on_fail `git mq fix` skips!
     f.commit_branch("feat-fail", &[("BAD_FILE", "boom\n")]);
-    let out_fail = Command::new(bin())
+    let out_fail = bin_cmd()
         .current_dir(&f.work)
         .env("PATH", &test_path)
         .args(["submit", "--branch", "feat-fail", "--name", "fail", "--wait", "--drain", "--poll-ms", "25"])
@@ -2575,7 +2623,7 @@ on_fail = 'git mq fix --item "$MQ_ITEM_ID"'
 
     // 3. `submit --wait --timeout-secs 1` without drain: exits 2 with timeout JSON & id.
     f.commit_branch("feat-timeout", &[("timeout.txt", "wait\n")]);
-    let out_to = Command::new(bin())
+    let out_to = bin_cmd()
         .current_dir(&f.work)
         .env("PATH", &test_path)
         .args(["submit", "--branch", "feat-timeout", "--name", "to", "--wait", "--timeout-secs", "1", "--poll-ms", "25"])
@@ -2675,30 +2723,24 @@ run = "exit 0"
     assert!(dr2["quarantined"].as_array().unwrap().is_empty());
     assert_eq!(f.mq_json(&["stats"])["quarantined"], 0);
 
-    // 3. Cancelling a parent while a queued dependent exists must retain parent until the dependent
-    //    is quarantined with `dep_failed` (never admit child prematurely!), then prune parent.
+    // 3. Cancelling a parent cascades to its queued dependents (they can never land without it):
+    //    both are cancelled atomically, the child never lands, and both prune (no watchers).
     f.commit_branch("feat-p", &[("p.txt", "p\n")]);
     let p_id = f.submit("feat-p", "p", &[]);
     f.commit_branch("feat-blocked", &[("blocked.txt", "b\n")]);
     let blocked_id = f.submit("feat-blocked", "blocked", &["--after", &p_id]);
 
-    let _ = f.mq_json(&["cancel", &p_id]);
-    let st3_before = f.mq_json(&["status"]);
-    assert!(
-        st3_before["items"].as_array().unwrap().iter().any(|i| i["id"] == p_id),
-        "parent must stay while queued child depends on it: {st3_before}"
-    );
-
+    let cancelled = f.mq_json(&["cancel", &p_id]);
+    assert_eq!(cancelled["cascaded"].as_array().unwrap(), &vec![Value::String(blocked_id.clone())]);
     let dr3 = f.mq_json(&["drain", "--once"]);
-    assert_eq!(dr3["quarantined"].as_array().unwrap(), &vec![Value::String(blocked_id.clone())]);
     assert!(
         !dr3["landed"].as_array().unwrap().iter().any(|v| v == &blocked_id),
         "blocked child must NEVER land after parent cancel: {dr3}"
     );
     let st3_after = f.mq_json(&["status"]);
     assert!(
-        !st3_after["items"].as_array().unwrap().iter().any(|i| i["id"] == p_id),
-        "parent must be pruned once blocked child is quarantined: {st3_after}"
+        !st3_after["items"].as_array().unwrap().iter().any(|i| i["id"] == p_id || i["id"] == blocked_id),
+        "cancelled parent and cascaded child must prune: {st3_after}"
     );
 
     // 4. Cancelling an item with an active watcher pid keeps it until watcher exits.
@@ -3277,4 +3319,168 @@ clean_ignored = true
     assert!(alias3.join("target/wipe_me.o").exists());
     let _ = f.mq_json(&["wt", "rm", "feat-wipe"]);
     assert!(!p_slot.join("target/wipe_me.o").exists(), "clean_ignored=true must remove target/wipe_me.o");
+}
+
+fn item<'a>(st: &'a Value, id: &str) -> &'a Value {
+    st["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap_or_else(|| panic!("item {id} missing from status: {st}"))
+}
+
+/// StackOwnership.tla: a stack whose parent fails HOLDS; the owner's fix lands the whole stack
+/// with no retry/restack by descendants, including when parent and child share one batch.
+#[test]
+fn t40_stack_holds_behind_owned_failure_and_fix_lands_whole_stack() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+batch_size = 4
+adaptive_batch = false
+
+[[gates]]
+name = "check"
+run = "test ! -f bad_parent.txt"
+"#,
+    );
+    f.commit_branch("parent-bad", &[("bad_parent.txt", "1\n")]);
+    f.commit_branch("child", &[("child.txt", "1\n")]);
+    f.commit_branch("grandchild", &[("grandchild.txt", "1\n")]);
+    f.commit_branch("unrelated", &[("unrelated.txt", "1\n")]);
+    let p_id = f.submit("parent-bad", "parent", &["--owner", "alice"]);
+    let c_id = f.submit("child", "child", &["--after", &p_id, "--owner", "bob"]);
+    let g_id = f.submit("grandchild", "grandchild", &["--after", &c_id, "--owner", "carol"]);
+    let u_id = f.submit("unrelated", "unrelated", &[]);
+
+    // One batch [parent, child, grandchild, unrelated] fails; bisect isolates the parent and the
+    // stack above it returns to Queued (held), while the unrelated item still lands.
+    let rep = f.mq_json(&["drain", "--once"]);
+    assert_eq!(rep["quarantined"].as_array().unwrap(), &vec![Value::String(p_id.clone())], "{rep}");
+    let st = f.mq_json(&["status"]);
+    assert_eq!(item(&st, &p_id)["state"]["state"], "quarantined");
+    assert_eq!(item(&st, &c_id)["state"]["state"], "queued", "{st}");
+    assert_eq!(item(&st, &g_id)["state"]["state"], "queued", "{st}");
+    assert_eq!(item(&st, &u_id)["state"]["state"], "landed", "{st}");
+    let blocked: Vec<&str> = st["blocked"].as_array().unwrap().iter().filter_map(|b| b["item_id"].as_str()).collect();
+    assert!(blocked.contains(&c_id.as_str()) && blocked.contains(&g_id.as_str()), "{st}");
+
+    // Draining again does nothing to the held stack (no dep_failed, no landing).
+    let again = f.mq_json(&["drain", "--once"]);
+    assert!(again["quarantined"].as_array().unwrap().is_empty(), "{again}");
+    assert!(again["landed"].as_array().unwrap().is_empty(), "{again}");
+
+    // The owner fixes the parent; descendants follow the replacement automatically.
+    f.commit_branch("parent-fixed", &[("parent.txt", "fixed\n")]);
+    let fixed = f.mq_json(&["submit", "--branch", "parent-fixed", "--name", "parent", "--replaces", &p_id]);
+    let fixed_id = fixed["id"].as_str().unwrap().to_string();
+    let st2 = f.mq_json(&["status"]);
+    assert_eq!(item(&st2, &c_id)["after"][0], fixed_id, "child rewired onto the fix: {st2}");
+
+    for _ in 0..3 {
+        let _ = f.mq_json(&["drain", "--once"]);
+    }
+    let st3 = f.mq_json(&["status"]);
+    for id in [&fixed_id, &c_id, &g_id] {
+        assert_eq!(item(&st3, id)["state"]["state"], "landed", "{id} must land: {st3}");
+    }
+    let files = f.origin_files();
+    assert!(files.contains(&"child.txt".to_string()) && files.contains(&"grandchild.txt".to_string()));
+    assert!(!files.contains(&"bad_parent.txt".to_string()));
+}
+
+/// CancelFrom: abandoning a quarantined parent cancels every unlanded descendant, and each
+/// descendant's waiter receives the answer (exit 1, `parent ... cancelled`).
+#[test]
+fn t41_cancel_cascades_to_stack_and_answers_waiters() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+batch_size = 1
+adaptive_batch = false
+
+[[gates]]
+name = "check"
+run = "test ! -f bad_parent.txt"
+"#,
+    );
+    f.commit_branch("parent-bad", &[("bad_parent.txt", "1\n")]);
+    f.commit_branch("child", &[("child.txt", "1\n")]);
+    let p_id = f.submit("parent-bad", "parent", &["--owner", "alice"]);
+    let c_id = f.submit("child", "child", &["--after", &p_id, "--owner", "bob"]);
+    let _ = f.mq_json(&["drain", "--once"]);
+
+    // Bob is waiting on his child; Alice abandons her failure.
+    let work = f.work.clone();
+    let cid = c_id.clone();
+    let waiter = std::thread::spawn(move || {
+        bin_cmd()
+            .current_dir(&work)
+            .args(["--json", "watch", &cid, "--poll-ms", "50", "--timeout-secs", "30"])
+            .output()
+            .unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let cancelled = f.mq_json(&["cancel", &p_id]);
+    assert_eq!(cancelled["cascaded"].as_array().unwrap(), &vec![Value::String(c_id.clone())]);
+
+    let out = waiter.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "waiter must get a terminal answer");
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["state"]["reason"], "cancelled");
+    assert!(answer["failure_summary"].as_str().unwrap().contains(&format!("parent {p_id} cancelled")));
+    assert!(!f.origin_files().contains(&"child.txt".to_string()));
+}
+
+/// Reap + no resurrection: once the owner window lapses, claims/retries are refused and a
+/// blocked waiter reaps the failure; its descendants get `parent ... abandoned`.
+#[test]
+fn t42_expired_owner_is_reaped_by_blocked_waiter_and_never_revived() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+batch_size = 1
+adaptive_batch = false
+owner_ttl_secs = 6
+
+[[gates]]
+name = "check"
+run = "test ! -f bad_parent.txt"
+"#,
+    );
+    f.commit_branch("parent-bad", &[("bad_parent.txt", "1\n")]);
+    f.commit_branch("child", &[("child.txt", "1\n")]);
+    f.commit_branch("lonely-bad", &[("bad_parent.txt", "2\n"), ("lonely.txt", "1\n")]);
+    let p_id = f.submit("parent-bad", "parent", &["--owner", "alice"]);
+    let c_id = f.submit("child", "child", &["--after", &p_id, "--owner", "bob"]);
+    let l_id = f.submit("lonely-bad", "lonely", &["--owner", "dave"]);
+    // Both failures quarantine well inside their 6s owner windows (drain start also reaps).
+    let _ = f.mq_json(&["drain", "--once"]);
+    let _ = f.mq_json(&["drain", "--once"]);
+    let st0 = f.mq_json(&["status"]);
+    assert_eq!(item(&st0, &p_id)["state"]["reason"], "gate_failed", "{st0}");
+    assert_eq!(item(&st0, &l_id)["state"]["reason"], "gate_failed", "{st0}");
+    std::thread::sleep(std::time::Duration::from_secs(7));
+
+    // Ownership is never revived.
+    let (code, stdout, _) = f.mq(&["--json", "claim", &p_id, "--owner", "mallory"]);
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["status"], "owner_expired");
+    let (code, _, stderr) = f.mq(&["retry", &p_id]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("never revived"), "{stderr}");
+
+    // Bob's waiter is the actor that reaps Alice's expired failure.
+    let (code, stdout, _) = f.mq(&["--json", "watch", &c_id, "--poll-ms", "50", "--timeout-secs", "30"]);
+    assert_eq!(code, 1, "{stdout}");
+    let answer: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(answer["state"]["reason"], "cancelled");
+    assert!(answer["failure_summary"].as_str().unwrap().contains("abandoned"));
+
+    let st = f.mq_json(&["status"]);
+    assert_eq!(item(&st, &p_id)["state"]["reason"], "abandoned");
+    // Nobody waits on the lonely failure: no actor is obliged to touch it.
+    assert_eq!(item(&st, &l_id)["state"]["reason"], "gate_failed");
+    assert_eq!(st["counts"]["quarantined"], 1, "{st}");
 }

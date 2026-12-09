@@ -147,10 +147,18 @@ pub struct QueueConfig {
     pub coalesce_secs: u64,
     #[serde(default = "default_max_logs")]
     pub max_logs: usize,
+    /// Seconds a quarantined item's submitter owns it before waiters may reap it
+    /// (`formal/tla/StackOwnership.tla`). Extended by heartbeats/claims while alive; never revived.
+    #[serde(default = "default_owner_ttl_secs")]
+    pub owner_ttl_secs: u64,
 }
 
 fn default_max_logs() -> usize {
     200
+}
+
+fn default_owner_ttl_secs() -> u64 {
+    1800
 }
 
 impl Default for QueueConfig {
@@ -172,6 +180,7 @@ impl Default for QueueConfig {
             poll_secs: 10,
             coalesce_secs: 0,
             max_logs: default_max_logs(),
+            owner_ttl_secs: default_owner_ttl_secs(),
         }
     }
 }
@@ -462,6 +471,7 @@ push_policy = "auto"
 direct_push = "block"           # "block" (default), "block_during_drain", or "allow"
 auto_drain = true               # true: start a background drain automatically on submit
 poll_secs = 10
+owner_ttl_secs = 1800           # a submitter owns its quarantined item this long (extendable, never revived)
 
 [[gates]]
 name = "verify"

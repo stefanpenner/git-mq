@@ -62,6 +62,14 @@ pub enum QuarantineReason {
     Unknown,
 }
 
+impl QuarantineReason {
+    /// Final, owner-less outcomes: intentionally cancelled/replaced, or reaped after the
+    /// submitter's owner window lapsed (`C` in `formal/tla/StackOwnership.tla`).
+    pub fn is_cancellation(&self) -> bool {
+        matches!(self, Self::Cancelled | Self::Abandoned)
+    }
+}
+
 impl fmt::Display for QuarantineReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
@@ -93,9 +101,9 @@ impl ItemState {
         matches!(self, Self::Landed | Self::Quarantined(_))
     }
 
-    /// True for actionable quarantine failures (excludes intentionally cancelled/replaced items).
+    /// True for actionable quarantine failures (excludes cancelled/replaced/reaped items).
     pub fn is_active_failure(&self) -> bool {
-        matches!(self, Self::Quarantined(r) if *r != QuarantineReason::Cancelled)
+        matches!(self, Self::Quarantined(r) if !r.is_cancellation())
     }
 
     pub fn label(&self) -> &'static str {
@@ -143,6 +151,30 @@ pub struct QueueItem {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<ImpactSummary>,
+    /// Accountable owner of a quarantined item (defaults to `submitted_by`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Owner window end (unix secs) while quarantined; past it, waiters reap the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_expires_at: Option<u64>,
+    /// Live hand-offs so far (bounded: `MaxTransfers` in `formal/tla/ClaimLease.tla`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub owner_transfers: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Maximum explicit ownership hand-offs per quarantined item (ClaimLease.tla `MaxTransfers`):
+/// unbounded hand-offs could keep an item owned forever without anyone fixing it.
+pub const MAX_OWNER_TRANSFERS: u32 = 3;
+
+impl QueueItem {
+    /// True while a quarantined item's owner window is open (`alive` in StackOwnership.tla).
+    pub fn owner_alive(&self, now: u64) -> bool {
+        self.owner_expires_at.is_some_and(|t| now < t)
+    }
 }
 
 /// Live gate execution snapshot for the active batch.
@@ -558,6 +590,9 @@ mod tests {
             lease_id: None,
             title: None,
             impact: None,
+            owner: None,
+            owner_expires_at: None,
+            owner_transfers: 0,
         }
     }
 

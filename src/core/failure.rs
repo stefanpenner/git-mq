@@ -54,6 +54,15 @@ pub struct FailureReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_stat: Option<String>,
     pub timestamp: u64,
+    /// Accountable owner of a quarantined item (`formal/tla/StackOwnership.tla`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Owner window end (unix secs); afterwards waiters blocked on the item reap it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_expires_at: Option<u64>,
+    /// Queued items held (blocked) behind this failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<String>,
 }
 
 /// Truncate `s` to at most `max_bytes` on a valid UTF-8 character boundary.
@@ -138,6 +147,7 @@ impl FailureReport {
         report.commits.clear();
         report.deps.truncate(4);
         report.dependents.truncate(4);
+        report.blocked.truncate(4);
         report.summary = truncate_utf8(&self.summary, 48);
         report.next_action = truncate_utf8(&self.next_action, 48);
         report.retry_command = truncate_utf8(&self.retry_command, 160);
@@ -159,6 +169,7 @@ impl FailureReport {
         }
         report.deps.clear();
         report.dependents.clear();
+        report.blocked.clear();
         serde_json::to_string(&report).unwrap_or_else(|_| {
             r#"{"schema_version":1,"kind":"quarantined","reason":"unknown","summary":"failure report truncated"}"#.into()
         })
@@ -212,6 +223,9 @@ mod tests {
             commits: (0..20).map(|i| format!("deadbee commit number {i} with long description")).collect(),
             diff_stat: Some("src/auth.rs | 100 ++++\n".repeat(40)),
             timestamp: 1_700_000_000,
+            owner: None,
+            owner_expires_at: None,
+            blocked: Vec::new(),
         };
         let json = huge.to_bounded_json();
         assert!(json.len() <= MAX_FAILURE_JSON_BYTES, "len was {}", json.len());
@@ -254,6 +268,9 @@ mod tests {
             commits: Vec::new(),
             diff_stat: None,
             timestamp: 1_700_000_000,
+            owner: None,
+            owner_expires_at: None,
+            blocked: Vec::new(),
         };
         let json = card.to_bounded_json();
         assert!(json.len() <= MAX_FAILURE_JSON_BYTES);

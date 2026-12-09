@@ -17,6 +17,18 @@ vars == <<itemState, inState, deps, queueRef, failedRef, watcherAlive>>
 DepSatisfied(d) ==
   IF inState[d] THEN itemState[d] = "Landed" ELSE TRUE
 
+\* Transitive `after` ancestors / descendants under the CURRENT deps.
+RECURSIVE Anc(_)
+Anc(i) == UNION {{d} \cup Anc(d) : d \in deps[i]}
+Desc(i) == {k \in Items : inState[k] /\ i \in Anc(k)}
+
+\* "blocked": Queued behind a Quarantined (active failure) ancestor. It HOLDS
+\* (stays Queued, never admitted) until the failure is replaced or cancelled;
+\* who owes that is modeled in StackOwnership.tla.
+Blocked(i) ==
+  /\ itemState[i] = "Queued"
+  /\ \E d \in Anc(i) : inState[d] /\ itemState[d] = "Quarantined"
+
 HasLiveDependent(i) ==
   \E k \in Items :
     /\ inState[k]
@@ -33,7 +45,8 @@ Init ==
 
 \* Submit replacement `new` for `old` (queued or quarantined):
 \* marks `old` Cancelled, deletes `old`'s queue & failed refs, enqueues `new`,
-\* and retargets any Queued item's `after` dependency from `old` to `new`.
+\* and retargets EVERY not-Landed dependent's `after` from `old` to `new`
+\* (Queued, blocked, Quarantined alike), so nothing is left behind `old`.
 SubmitReplacement(old, new) ==
   /\ old # new
   /\ inState[old]
@@ -45,18 +58,22 @@ SubmitReplacement(old, new) ==
   /\ queueRef' = [queueRef EXCEPT ![old] = FALSE, ![new] = TRUE]
   /\ failedRef' = [failedRef EXCEPT ![old] = FALSE]
   /\ deps' = [k \in Items |->
-       IF itemState[k] = "Queued" /\ old \in deps[k]
+       IF itemState[k] # "Landed" /\ old \in deps[k]
        THEN (deps[k] \ {old}) \cup {new}
        ELSE deps[k]]
   /\ UNCHANGED <<watcherAlive>>
 
-\* Cancel an item in Queued or Quarantined; removes queue/failed refs and marks Cancelled.
+\* Cancel an item in Queued or Quarantined AND every unlanded descendant
+\* (their waiters get "parent cancelled" as their answer); removes queue/failed
+\* refs. Refused while any descendant is mid-test.
+Doomed(i) == {i} \cup {k \in Desc(i) : itemState[k] \notin {"Landed", "Cancelled"}}
 CancelItem(i) ==
   /\ inState[i]
   /\ itemState[i] \in {"Queued", "Quarantined"}
-  /\ itemState' = [itemState EXCEPT ![i] = "Cancelled"]
-  /\ queueRef' = [queueRef EXCEPT ![i] = FALSE]
-  /\ failedRef' = [failedRef EXCEPT ![i] = FALSE]
+  /\ \A k \in Desc(i) : itemState[k] # "Testing"
+  /\ itemState' = [k \in Items |-> IF k \in Doomed(i) THEN "Cancelled" ELSE itemState[k]]
+  /\ queueRef' = [k \in Items |-> IF k \in Doomed(i) THEN FALSE ELSE queueRef[k]]
+  /\ failedRef' = [k \in Items |-> IF k \in Doomed(i) THEN FALSE ELSE failedRef[k]]
   /\ UNCHANGED <<inState, deps, watcherAlive>>
 
 \* Scheduler admits a Queued item whose dependencies are all satisfied (mirrors scheduler.rs).
@@ -84,14 +101,18 @@ FinishTestingQuarantine(i) ==
   /\ failedRef' = [failedRef EXCEPT ![i] = TRUE]
   /\ UNCHANGED <<inState, deps, watcherAlive>>
 
-\* Scheduler cascades DepFailed to Queued items with a Quarantined or Cancelled dependency.
-DepFailCascade(i) ==
+\* Safety net (scheduler `dep_cancelled`): a Queued item whose dependency is
+\* Cancelled and was not replaced (a replaced dep has no dependents left) is
+\* Cancelled too. A Quarantined dependency does NOT cascade: the item is
+\* blocked and stays Queued (no DepFailed). CancelItem's cascade makes this
+\* unreachable here (see NoQueuedBehindCancelled); kept to mirror the code.
+ParentCancelled(i) ==
   /\ inState[i]
   /\ itemState[i] = "Queued"
-  /\ \E d \in deps[i] : inState[d] /\ itemState[d] \in {"Quarantined", "Cancelled"}
-  /\ itemState' = [itemState EXCEPT ![i] = "Quarantined"]
+  /\ \E d \in deps[i] : inState[d] /\ itemState[d] = "Cancelled"
+  /\ itemState' = [itemState EXCEPT ![i] = "Cancelled"]
   /\ queueRef' = [queueRef EXCEPT ![i] = FALSE]
-  /\ failedRef' = [failedRef EXCEPT ![i] = TRUE]
+  /\ failedRef' = [failedRef EXCEPT ![i] = FALSE]
   /\ UNCHANGED <<inState, deps, watcherAlive>>
 
 \* Watcher observes terminal state (Landed, Quarantined, Cancelled) and exits cleanly.
@@ -117,9 +138,13 @@ PruneCancelled(i) ==
   /\ inState' = [inState EXCEPT ![i] = FALSE]
   /\ UNCHANGED <<itemState, deps, queueRef, failedRef, watcherAlive>>
 
+Settled(i) ==
+  \/ itemState[i] \in {"NotSubmitted", "Landed", "Quarantined"}
+  \/ (itemState[i] = "Cancelled" /\ ~inState[i])
+  \/ Blocked(i)
+
 Done ==
-  /\ \A i \in Items : itemState[i] \in {"NotSubmitted", "Landed", "Quarantined", "Cancelled"}
-  /\ \A i \in Items : itemState[i] = "Cancelled" => ~inState[i]
+  /\ \A i \in Items : Settled(i)
   /\ \A i \in Items : ~watcherAlive[i]
   /\ UNCHANGED vars
 
@@ -131,7 +156,7 @@ Next ==
        \/ StartTesting(i)
        \/ FinishTestingLand(i)
        \/ FinishTestingQuarantine(i)
-       \/ DepFailCascade(i)
+       \/ ParentCancelled(i)
        \/ WatcherObserveAndExit(i)
        \/ WatcherCrash(i)
        \/ PruneCancelled(i)
@@ -159,14 +184,26 @@ NoPrematureDepAdmission ==
 NoOrphanedLiveWatcher ==
   \A i \in Items : watcherAlive[i] => inState[i]
 
+\* Cancellation cascades atomically: no Queued item is left behind a
+\* Cancelled (retained) dependency.
+NoQueuedBehindCancelled ==
+  \A i \in Items : itemState[i] = "Queued" =>
+    \A d \in deps[i] : ~(inState[d] /\ itemState[d] = "Cancelled")
+
+\* Only a real test failure quarantines: no DepFailed quarantine exists, so
+\* every Quarantined item has all its deps Landed (it was admitted).
+QuarantineOnlyFromTesting ==
+  \A i \in Items : itemState[i] = "Quarantined" =>
+    \A d \in deps[i] : itemState[d] = "Landed"
+
 \* --- Liveness Properties ---
 
 CancelledEventuallyPruned ==
   \A i \in Items : (itemState[i] = "Cancelled") ~> (~inState[i])
 
+\* Every item ends landed, quarantined, cancelled-and-pruned, or blocked
+\* behind a live Quarantined dependency (an acceptable end state here).
 AllSubmittedEventuallyResolve ==
-  <>(\A i \in Items :
-       itemState[i] \in {"NotSubmitted", "Landed", "Quarantined", "Cancelled"}
-       /\ (itemState[i] = "Cancelled" => ~inState[i]))
+  <>(\A i \in Items : Settled(i))
 
 ====

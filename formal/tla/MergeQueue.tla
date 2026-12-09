@@ -11,9 +11,10 @@ CONSTANTS
   MaxCrashes         \* Bound on SIGKILL crashes for finite liveness check
 
 \* Example DAG for model checking: b depends on a (good); d depends on c (bad);
+\* e (good) depends on d, so it is blocked transitively once c is quarantined;
 \* p conflicts with target and is rejected at submit preflight before entering Queued.
 DepDef ==
-  ("a" :> {} @@ "b" :> {"a"} @@ "c" :> {} @@ "d" :> {"c"} @@ "p" :> {})
+  ("a" :> {} @@ "b" :> {"a"} @@ "c" :> {} @@ "d" :> {"c"} @@ "e" :> {"d"} @@ "p" :> {})
 
 VARIABLES
   lock,         \* Runner holding OS flock (DrainLock), or "none"
@@ -38,9 +39,21 @@ Ready(i, B) ==
   /\ itemState[i] = "Queued"
   /\ \A d \in Dep[i] : itemState[d] = "Landed" \/ d \in B
 
-DepFailed(i) ==
+\* Transitive `--after` ancestors (Dep is acyclic).
+RECURSIVE Anc(_)
+Anc(i) == UNION {{d} \cup Anc(d) : d \in Dep[i]}
+
+\* "blocked": Queued behind a Quarantined ancestor. Blocked items HOLD (stay
+\* Queued); they are never batched and never quarantined on their parent's
+\* behalf (no DepFailed). Who unblocks them -- the quarantined item's owner
+\* fixing/abandoning it, or a waiter reaping it once the owner is gone -- is
+\* modeled in StackOwnership.tla; here a Quarantined item is simply final.
+Blocked(i) ==
   /\ itemState[i] = "Queued"
-  /\ \E d \in Dep[i] : itemState[d] = "Quarantined"
+  /\ \E d \in Anc(i) : itemState[d] = "Quarantined"
+
+\* Something a drain can make progress on right now.
+AnyReady == \E i \in Items : Ready(i, {})
 
 Init ==
   /\ lock = "none"
@@ -69,7 +82,7 @@ PreflightReject(i) ==
 AutoDrainSpawn(r) ==
   /\ lock = "none"
   /\ ~spawned[r]
-  /\ \E i \in Items : itemState[i] = "Queued"
+  /\ AnyReady
   /\ spawned' = [spawned EXCEPT ![r] = TRUE]
   /\ UNCHANGED <<lock, pc, activeBatch, baseTip, trustedCfg, itemState,
                  targetTip, targetGreen, landCount, extPushes, crashes>>
@@ -83,25 +96,15 @@ AutoDrainLoseLock(r) ==
   /\ UNCHANGED <<lock, pc, activeBatch, baseTip, trustedCfg, itemState,
                  targetTip, targetGreen, landCount, extPushes, crashes>>
 
-\* Spawned auto-drain runner exits cleanly once no queued items remain.
+\* Spawned auto-drain runner exits cleanly once nothing is READY (blocked
+\* items may remain Queued; a drain cannot help them).
 AutoDrainExitIdle(r) ==
   /\ spawned[r]
   /\ pc[r] = "idle"
   /\ lock = "none"
-  /\ ~(\E i \in Items : itemState[i] = "Queued")
+  /\ ~AnyReady
   /\ spawned' = [spawned EXCEPT ![r] = FALSE]
   /\ UNCHANGED <<lock, pc, activeBatch, baseTip, trustedCfg, itemState,
-                 targetTip, targetGreen, landCount, extPushes, crashes>>
-
-\* Runner acquires flock and quarantines an item whose dependency failed.
-QuarantineDepFailed(r) ==
-  /\ spawned[r]
-  /\ lock = "none"
-  /\ pc[r] = "idle"
-  /\ \E i \in Items :
-       /\ DepFailed(i)
-       /\ itemState' = [itemState EXCEPT ![i] = "Quarantined"]
-  /\ UNCHANGED <<lock, spawned, pc, activeBatch, baseTip, trustedCfg,
                  targetTip, targetGreen, landCount, extPushes, crashes>>
 
 \* Runner acquires flock, snapshots baseTip, loads trusted .mq.toml, selects ready batch.
@@ -184,8 +187,10 @@ Crash(r) ==
   /\ crashes' = crashes + 1
   /\ UNCHANGED <<baseTip, itemState, targetTip, targetGreen, landCount, extPushes>>
 
+Terminal(i) == itemState[i] \in {"Landed", "Quarantined", "Rejected"}
+
 Done ==
-  /\ \A i \in Items : itemState[i] \in {"Landed", "Quarantined", "Rejected"}
+  /\ \A i \in Items : Terminal(i) \/ Blocked(i)
   /\ \A r \in Runners : ~spawned[r]
   /\ UNCHANGED vars
 
@@ -193,14 +198,14 @@ Progress ==
   \/ (\E i \in Items : PreflightReject(i))
   \/ (\E r \in Runners :
         AutoDrainSpawn(r) \/ AutoDrainLoseLock(r) \/ AutoDrainExitIdle(r)
-        \/ QuarantineDepFailed(r) \/ AcquireAndPick(r) \/ Verify(r) \/ AtomicPush(r))
+        \/ AcquireAndPick(r) \/ Verify(r) \/ AtomicPush(r))
 
 Next ==
   Progress \/ ExternalPush \/ (\E r \in Runners : Crash(r)) \/ Done
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 
-\* --- 6 Safety Invariants ---
+\* --- 7 Safety Invariants ---
 
 MutualExclusion ==
   /\ Cardinality({r \in Runners : pc[r] # "idle"}) <= 1
@@ -226,13 +231,21 @@ DepRespect ==
 
 TargetAlwaysGreen == targetGreen = TRUE
 
+\* Blocked items are never picked into a batch (and so never quarantined
+\* for their ancestor's failure).
+BlockedNeverBatched ==
+  \A r \in Runners : \A i \in activeBatch[r] : ~Blocked(i)
+
 \* --- 2 Liveness Properties ---
 
+\* Every item ends terminal or blocked behind a quarantined ancestor
+\* (unblocking is StackOwnership.tla's obligation, not the drain's).
 EventualResolution ==
-  <>(\A i \in Items : itemState[i] \in {"Landed", "Quarantined", "Rejected"})
+  <>(\A i \in Items : Terminal(i) \/ Blocked(i))
 
+\* (Ancestors, not just direct deps: e is good but sits behind bad c.)
 GoodItemsLand ==
   \A i \in Good :
-    (\A d \in Dep[i] : d \in Good) => <>(itemState[i] = "Landed")
+    (\A d \in Anc(i) : d \in Good) => <>(itemState[i] = "Landed")
 
 ====

@@ -799,6 +799,9 @@ mod tests {
             session: None,
             title: Some("feat(api): add rate limiting".into()),
             impact: None,
+            owner: None,
+            owner_expires_at: None,
+            owner_transfers: 0,
         });
         queue.items.push(QueueItem {
             id: "bad-2".into(),
@@ -821,6 +824,9 @@ mod tests {
             session: None,
             title: Some("fix(auth): broken token check".into()),
             impact: None,
+            owner: None,
+            owner_expires_at: None,
+            owner_transfers: 0,
         });
         AppState {
             queue,
@@ -941,6 +947,9 @@ mod tests {
             session: None,
             title: Some("chore: superseded".into()),
             impact: None,
+            owner: None,
+            owner_expires_at: None,
+            owner_transfers: 0,
         });
         let rows = app.selectable_rows();
         let item_ids: Vec<&str> = rows

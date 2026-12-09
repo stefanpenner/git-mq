@@ -1,147 +1,181 @@
 ---- MODULE ClaimLease ----
+(***************************************************************************)
+(* Claim/owner lease on quarantined queue items (refs/mq/claimed/<item>).  *)
+(*                                                                         *)
+(*  - A quarantined item starts owned by its SUBMITTER (owner window open, *)
+(*    i.e. owner_expires_at in the future).                                *)
+(*  - While the window is open the owner may renew it (heartbeat) and any  *)
+(*    agent may take it over by explicit id (transfer). Both are CAS on    *)
+(*    the claim ref, so there is always exactly one owner.                 *)
+(*  - Once the window lapses the item is NEVER re-owned (no StealExpired): *)
+(*    claims are refused (`owner_expired`) and the reaper turns it into    *)
+(*    Cancelled (Abandoned). A new attempt is a new submission/identity.   *)
+(*  - Who runs the reaper (a live waiter blocked on the item) is modeled   *)
+(*    in StackOwnership.tla; here the reaper is simply fair.               *)
+(***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
-  Fixers,      \* Set of concurrent fixer agents racing to claim quarantined failures
-  Items,       \* Set of quarantined failure items
-  MaxCrashes,  \* Bound on fixer crashes for finite liveness model checking
-  MaxExpiries  \* Bound on TTL lease expirations
+  Fixers,       \* Agents: submitters and would-be fixers
+  Items,        \* Quarantined failure items
+  Submitter,    \* [Items -> Fixers] initial (accountable) owner
+  MaxCrashes,   \* Bound on fixer crash/resume cycles (finite liveness)
+  MaxTransfers  \* Bound on live ownership transfers (finite liveness)
+
+\* Example: each item submitted by a different agent.
+SubmitterDef == ("x" :> "f1" @@ "y" :> "f2")
 
 VARIABLES
-  status,       \* [Items -> {"Failed", "Resolved"}]
-  leaseOwner,   \* [Items -> Fixers \cup {"none"}]  (refs/mq/claimed/<item>)
-  leaseEpoch,   \* [Items -> Nat]                   (commit SHA on refs/mq/claimed/<item>)
-  leaseExpired, \* [Items -> BOOLEAN]               (now > expires_at)
-  fixerItem,    \* [Fixers -> Items \cup {"none"}]  (item fixer is currently repairing)
-  fixerEpoch,   \* [Fixers -> Nat]                  (lease SHA won by fixer)
-  crashes,      \* Total fixer crashes so far
-  expiries      \* Total TTL expirations so far
+  status,     \* [Items -> {"Failed", "Resolved", "Cancelled"}]
+  owner,      \* [Items -> Fixers \cup {"none"}]  claim ref owner; "none" once terminal
+  expired,    \* [Items -> BOOLEAN]  now >= owner_expires_at; MONOTONIC (no resurrection)
+  fixerItem,  \* [Fixers -> Items \cup {"none"}]  item the fixer's live process works on
+  crashes,    \* Total fixer crashes so far
+  transfers   \* Total transfers so far
 
-vars == <<status, leaseOwner, leaseEpoch, leaseExpired,
-          fixerItem, fixerEpoch, crashes, expiries>>
+vars == <<status, owner, expired, fixerItem, crashes, transfers>>
 
 Init ==
   /\ status = [i \in Items |-> "Failed"]
-  /\ leaseOwner = [i \in Items |-> "none"]
-  /\ leaseEpoch = [i \in Items |-> 0]
-  /\ leaseExpired = [i \in Items |-> FALSE]
-  /\ fixerItem = [f \in Fixers |-> "none"]
-  /\ fixerEpoch = [f \in Fixers |-> 0]
+  /\ owner = [i \in Items |-> Submitter[i]]
+  /\ expired = [i \in Items |-> FALSE]
+  \* The submitter is still attached (blocked in `submit --wait`) when it fails.
+  /\ fixerItem = [f \in Fixers |-> IF \E i \in Items : Submitter[i] = f
+                                   THEN CHOOSE i \in Items : Submitter[i] = f
+                                   ELSE "none"]
   /\ crashes = 0
-  /\ expiries = 0
+  /\ transfers = 0
 
-\* Atomic Git CAS: create refs/mq/claimed/<i> expecting old = 0000...0000 ("none").
-ClaimFresh(f, i) ==
-  /\ status[i] = "Failed"
-  /\ leaseOwner[i] = "none"
+Live(i) == status[i] = "Failed" /\ ~expired[i]
+
+\* Owner re-attaches to its own still-open lease (`git mq claim <id>` renew,
+\* `wt renew`, `sync` in the item's worktree). Refused once expired.
+Resume(f, i) ==
+  /\ Live(i)
+  /\ owner[i] = f
   /\ fixerItem[f] = "none"
-  /\ leaseOwner' = [leaseOwner EXCEPT ![i] = f]
-  /\ leaseEpoch' = [leaseEpoch EXCEPT ![i] = @ + 1]
-  /\ leaseExpired' = [leaseExpired EXCEPT ![i] = FALSE]
   /\ fixerItem' = [fixerItem EXCEPT ![f] = i]
-  /\ fixerEpoch' = [fixerEpoch EXCEPT ![f] = leaseEpoch[i] + 1]
-  /\ UNCHANGED <<status, crashes, expiries>>
+  /\ UNCHANGED <<status, owner, expired, crashes, transfers>>
 
-\* Crashed owner's orphaned lease always expires eventually (unbounded).
+\* Explicit-id transfer: CAS the claim ref from the live owner to f.
+\* Refused once expired (`owner_expired`).
+Transfer(f, i) ==
+  /\ Live(i)
+  /\ owner[i] # f
+  /\ fixerItem[f] = "none"
+  /\ transfers < MaxTransfers
+  /\ owner' = [owner EXCEPT ![i] = f]
+  /\ fixerItem' = [fixerItem EXCEPT ![f] = i]
+  /\ transfers' = transfers + 1
+  /\ UNCHANGED <<status, expired, crashes>>
+
+\* Nobody heartbeats an unattended lease: its window lapses.
 OrphanLeaseExpires(i) ==
-  /\ status[i] = "Failed"
-  /\ leaseOwner[i] # "none"
-  /\ leaseExpired[i] = FALSE
-  /\ fixerItem[leaseOwner[i]] # i
-  /\ leaseExpired' = [leaseExpired EXCEPT ![i] = TRUE]
-  /\ UNCHANGED <<status, leaseOwner, leaseEpoch, fixerItem, fixerEpoch, crashes, expiries>>
+  /\ Live(i)
+  /\ fixerItem[owner[i]] # i
+  /\ expired' = [expired EXCEPT ![i] = TRUE]
+  /\ UNCHANGED <<status, owner, fixerItem, crashes, transfers>>
 
-\* Slow live fixer exceeds its TTL (bounded so finite liveness holds).
+\* A slow, attached owner overruns its window (at most once per item, since
+\* expiry is permanent -- no counter needed).
 LiveLeaseExpires(i) ==
-  /\ status[i] = "Failed"
-  /\ leaseOwner[i] # "none"
-  /\ leaseExpired[i] = FALSE
-  /\ fixerItem[leaseOwner[i]] = i
-  /\ expiries < MaxExpiries
-  /\ leaseExpired' = [leaseExpired EXCEPT ![i] = TRUE]
-  /\ expiries' = expiries + 1
-  /\ UNCHANGED <<status, leaseOwner, leaseEpoch, fixerItem, fixerEpoch, crashes>>
+  /\ Live(i)
+  /\ fixerItem[owner[i]] = i
+  /\ expired' = [expired EXCEPT ![i] = TRUE]
+  /\ UNCHANGED <<status, owner, fixerItem, crashes, transfers>>
 
-\* Atomic Git CAS takeover: --force-with-lease=refs/mq/claimed/<i>:<expired_sha>.
-StealExpired(f, i) ==
-  /\ status[i] = "Failed"
-  /\ leaseOwner[i] # "none"
-  /\ leaseExpired[i] = TRUE
-  /\ fixerItem[f] = "none"
-  /\ leaseOwner' = [leaseOwner EXCEPT ![i] = f]
-  /\ leaseEpoch' = [leaseEpoch EXCEPT ![i] = @ + 1]
-  /\ leaseExpired' = [leaseExpired EXCEPT ![i] = FALSE]
-  /\ fixerItem' = [fixerItem EXCEPT ![f] = i]
-  /\ fixerEpoch' = [fixerEpoch EXCEPT ![f] = leaseEpoch[i] + 1]
-  /\ UNCHANGED <<status, crashes, expiries>>
-
-\* Fixer finishes repair (submit --replaces / retry / discard) iff its lease is still valid.
+\* Owner finishes (submit --replaces / cancel) iff it still owns a live lease.
 Resolve(f, i) ==
   /\ fixerItem[f] = i
-  /\ status[i] = "Failed"
-  /\ leaseOwner[i] = f
-  /\ fixerEpoch[f] = leaseEpoch[i]
-  /\ leaseExpired[i] = FALSE
+  /\ owner[i] = f
+  /\ Live(i)
   /\ status' = [status EXCEPT ![i] = "Resolved"]
-  /\ leaseOwner' = [leaseOwner EXCEPT ![i] = "none"]
-  /\ leaseExpired' = [leaseExpired EXCEPT ![i] = FALSE]
+  /\ owner' = [owner EXCEPT ![i] = "none"]
   /\ fixerItem' = [fixerItem EXCEPT ![f] = "none"]
-  /\ fixerEpoch' = [fixerEpoch EXCEPT ![f] = 0]
-  /\ UNCHANGED <<leaseEpoch, crashes, expiries>>
+  /\ UNCHANGED <<expired, crashes, transfers>>
 
-\* Slow fixer whose lease expired or was stolen sees CAS mismatch and aborts cleanly.
+\* Expired owner => Abandoned/Cancelled. Never re-owned.
+ReapExpired(i) ==
+  /\ status[i] = "Failed"
+  /\ expired[i]
+  /\ status' = [status EXCEPT ![i] = "Cancelled"]
+  /\ owner' = [owner EXCEPT ![i] = "none"]
+  /\ UNCHANGED <<expired, fixerItem, crashes, transfers>>
+
+\* A fixer whose lease was transferred away, expired, or settled sees the CAS
+\* mismatch and aborts cleanly.
 StaleFixerAborts(f) ==
   /\ fixerItem[f] # "none"
-  /\ LET i == fixerItem[f] IN
-       status[i] = "Resolved"
-       \/ leaseOwner[i] # f
-       \/ fixerEpoch[f] # leaseEpoch[i]
-       \/ leaseExpired[i] = TRUE
+  /\ LET i == fixerItem[f] IN ~Live(i) \/ owner[i] # f
   /\ fixerItem' = [fixerItem EXCEPT ![f] = "none"]
-  /\ fixerEpoch' = [fixerEpoch EXCEPT ![f] = 0]
-  /\ UNCHANGED <<status, leaseOwner, leaseEpoch, leaseExpired, crashes, expiries>>
+  /\ UNCHANGED <<status, owner, expired, crashes, transfers>>
 
-\* Fixer dies mid-repair; its claimed ref remains dangling until TTL expires.
+\* Fixer process dies; its claim ref stays until resumed or the window lapses.
 FixerCrash(f) ==
   /\ crashes < MaxCrashes
   /\ fixerItem[f] # "none"
   /\ fixerItem' = [fixerItem EXCEPT ![f] = "none"]
-  /\ fixerEpoch' = [fixerEpoch EXCEPT ![f] = 0]
   /\ crashes' = crashes + 1
-  /\ UNCHANGED <<status, leaseOwner, leaseEpoch, leaseExpired, expiries>>
+  /\ UNCHANGED <<status, owner, expired, transfers>>
 
 Done ==
-  /\ \A i \in Items : status[i] = "Resolved"
+  /\ \A i \in Items : status[i] \in {"Resolved", "Cancelled"}
   /\ \A f \in Fixers : fixerItem[f] = "none"
   /\ UNCHANGED vars
 
 Progress ==
-  \/ \E f \in Fixers, i \in Items : ClaimFresh(f, i) \/ StealExpired(f, i) \/ Resolve(f, i)
+  \/ \E f \in Fixers, i \in Items : Resume(f, i) \/ Resolve(f, i)
   \/ \E f \in Fixers : StaleFixerAborts(f)
-  \/ \E i \in Items : OrphanLeaseExpires(i)
+  \/ \E i \in Items : OrphanLeaseExpires(i) \/ ReapExpired(i)
 
 Next ==
-  Progress \/ (\E f \in Fixers : FixerCrash(f)) \/ (\E i \in Items : LiveLeaseExpires(i)) \/ Done
+  \/ Progress
+  \/ \E f \in Fixers, i \in Items : Transfer(f, i)
+  \/ \E f \in Fixers : FixerCrash(f)
+  \/ \E i \in Items : LiveLeaseExpires(i)
+  \/ Done
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 
 \* --- Safety Invariants ---
 
+TypeOK ==
+  /\ status \in [Items -> {"Failed", "Resolved", "Cancelled"}]
+  /\ owner \in [Items -> Fixers \cup {"none"}]
+  /\ expired \in [Items -> BOOLEAN]
+  /\ fixerItem \in [Fixers -> Items \cup {"none"}]
+
 \* At most one fixer holds a live, non-expired lease on any quarantined item.
 AtMostOneActiveFixer ==
   \A i \in Items :
-    Cardinality({f \in Fixers :
-      fixerItem[f] = i /\ leaseOwner[i] = f /\ fixerEpoch[f] = leaseEpoch[i] /\ ~leaseExpired[i]
-    }) <= 1
+    Cardinality({f \in Fixers : fixerItem[f] = i /\ owner[i] = f /\ Live(i)}) <= 1
 
-\* Every resolved item has cleaned up its claim ref.
-ResolvedCleansClaim ==
-  \A i \in Items : status[i] = "Resolved" => leaseOwner[i] = "none"
+\* Every quarantined item has exactly one accountable owner; settled items
+\* have cleaned up their claim ref.
+FailedIsOwned ==
+  \A i \in Items : (status[i] = "Failed") <=> (owner[i] # "none")
 
-\* --- Liveness Property ---
+\* An expired item is never Resolved by a (re-)owner.
+ExpiredNeverResolved ==
+  \A i \in Items : expired[i] => status[i] # "Resolved"
 
-\* Even with fixer crashes, TTL expiry lets another fixer steal and resolve every failure.
-AllFailuresEventuallyResolved ==
-  <>(\A i \in Items : status[i] = "Resolved")
+\* --- Action property: no resurrection ---
+
+\* Once expired: stays expired, keeps its (dead) owner until reaped, and can
+\* only move Failed -> Cancelled.
+NoResurrection ==
+  [][\A i \in Items :
+       expired[i] =>
+         /\ expired'[i]
+         /\ status'[i] \in {status[i], "Cancelled"}
+         /\ (owner'[i] = owner[i] \/ status'[i] = "Cancelled")]_vars
+
+\* --- Liveness ---
+
+AllFailuresEventuallySettled ==
+  <>(\A i \in Items : status[i] \in {"Resolved", "Cancelled"})
+
+ExpiredEventuallyCancelled ==
+  \A i \in Items : (status[i] = "Failed" /\ expired[i]) ~> (status[i] = "Cancelled")
 
 ====

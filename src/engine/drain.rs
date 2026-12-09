@@ -9,7 +9,10 @@ use crate::core::state::{
     QueueState,
 };
 use crate::engine::config::{load_trusted_config, MqConfig};
-use crate::engine::daemon::{load_state, now_unix, quarantine_item, record_landed, update_state};
+use crate::engine::daemon::{
+    cancel_in_state, load_state, now_unix, quarantine_item, reap_expired_owners_in_state, record_landed,
+    update_state,
+};
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
 use crate::engine::impact::{analyze_batch, are_independent, ImpactMode, ItemImpact};
 use crate::engine::lock::{DrainLock, MqPaths};
@@ -136,6 +139,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         }
 
         let mut phase1_quarantined_items: Vec<QueueItem> = Vec::new();
+        let mut phase1_cancelled_items: Vec<QueueItem> = Vec::new();
         let phase1 = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
             // Holding DrainLock proves no other drain process is active; recover any Testing items
             // orphaned by a prior SIGKILL back to Queued so they are never permanently wedged.
@@ -145,6 +149,17 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             if state.paused {
                 return Ok(Phase1::Paused(state.batch_counter, state.next_action()));
             }
+
+            // StackOwnership.tla `Reap`: failures whose owner window lapsed while something is
+            // blocked on them are abandoned and their unlanded descendants cancelled.
+            phase1_cancelled_items.extend(reap_expired_owners_in_state(
+                repo,
+                paths,
+                &cfg,
+                queue_remote.as_deref(),
+                state,
+                now_unix(),
+            )?);
 
             let configured_batch = opts.batch_size.unwrap_or(cfg.queue.batch_size).max(1);
             let eff_batch = adaptive_batch_size(
@@ -156,19 +171,16 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
 
             let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
             let plan = select_batch_with_leases(&state.items, eff_batch, &lease_ctx);
-            quarantine_dep_issues(
-                repo,
-                paths,
-                &cfg,
-                queue_remote.as_deref(),
-                state,
-                &base_sha,
-                &plan.dep_failed,
-                QuarantineReason::DepFailed,
-                "dependency item was quarantined",
-                &mut total_quarantined,
-                &mut phase1_quarantined_items,
-            )?;
+            // Children of OWNED failures hold (plan.blocked: no action). Children of cancelled /
+            // abandoned ancestors can never land: cancel them so their submitters get an answer.
+            let cascade: Vec<(String, QuarantineReason, String)> = plan
+                .dep_cancelled
+                .iter()
+                .map(|(id, anc)| (id.clone(), QuarantineReason::Cancelled, format!("parent {anc} cancelled")))
+                .collect();
+            let cancelled_now = cancel_in_state(repo, paths, &cfg, queue_remote.as_deref(), state, &cascade)?;
+            total_quarantined.extend(cancelled_now.iter().map(|i| i.id.clone()));
+            phase1_cancelled_items.extend(cancelled_now);
             quarantine_dep_issues(
                 repo,
                 paths,
@@ -242,6 +254,9 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         for q_item in &phase1_quarantined_items {
             let _ = wt::on_item_settled(repo, paths, &cfg, q_item, false, Some(&q_item.id), &base_sha);
         }
+        for c_item in &phase1_cancelled_items {
+            let _ = wt::on_item_cancelled(paths, &cfg, c_item);
+        }
 
         let (batch_number, batch_items) = match phase1 {
             Phase1::Paused(batch_number, next_action) => {
@@ -311,8 +326,10 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             &mut |sub: &[QueueItem]| {
                 let dep_snapshot = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
                 let lease_ctx = wt::build_lease_dep_context(paths, &dep_snapshot.items);
-                if let Some(fail) = check_dep_respect(sub, &dep_snapshot, &lease_ctx, &mut quarantined_in_bisect, &base_sha) {
-                    return BatchCheck::Failed(fail);
+                if !deps_respected(sub, &dep_snapshot, &lease_ctx, &quarantined_in_bisect) {
+                    // Hold, don't fail (StackOwnership.tla): a dependency was quarantined earlier in
+                    // this bisect. Deferred items return to Queued while siblings keep landing.
+                    return BatchCheck::Deferred;
                 }
 
                 let (trusted_cfg, _) = match load_trusted_config(
@@ -482,7 +499,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 quarantine_item(repo, paths, &cfg, queue_remote.as_deref(), state, &it.id, detail)?;
                 total_quarantined.push(it.id.clone());
             }
-            for it in &outcome.remaining {
+            for it in outcome.remaining.iter().chain(outcome.deferred.iter()) {
                 if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
                     if matches!(rec.state, ItemState::Testing) {
                         rec.state = ItemState::Queued;
@@ -722,13 +739,14 @@ fn advise_split_by_impact(
     BisectDecision::Split(innocent, culprit_list)
 }
 
-fn check_dep_respect(
+/// True when every `after` dependency of every item in `sub` is landed or earlier in `sub`, and
+/// none was quarantined during this bisect.
+fn deps_respected(
     sub: &[QueueItem],
     state: &QueueState,
     lease_ctx: &LeaseDepContext,
-    quarantined_in_bisect: &mut HashSet<String>,
-    base_sha: &str,
-) -> Option<BatchFailDetail> {
+    quarantined_in_bisect: &HashSet<String>,
+) -> bool {
     let mut seen_in_sub: HashSet<&str> = HashSet::new();
     for item in sub {
         for dep in &item.after {
@@ -740,28 +758,13 @@ fn check_dep_respect(
                 .items
                 .iter()
                 .any(|x| x.id == resolved && matches!(x.state, ItemState::Landed));
-            if quarantined_in_bisect.contains(resolved)
-                || (!dep_landed && !seen_in_sub.contains(resolved))
-            {
-                if sub.len() == 1 {
-                    quarantined_in_bisect.insert(item.id.clone());
-                }
-                return Some(BatchFailDetail {
-                    reason: QuarantineReason::DepFailed,
-                    gate: "scheduler".into(),
-                    exit_code: None,
-                    summary: format!("upstream dependency '{dep}' failed"),
-                    tail: String::new(),
-                    log_path: String::new(),
-                    base_sha: base_sha.to_string(),
-                    failed_targets: Vec::new(),
-                    passed_targets: Vec::new(),
-                });
+            if quarantined_in_bisect.contains(resolved) || (!dep_landed && !seen_in_sub.contains(resolved)) {
+                return false;
             }
         }
         seen_in_sub.insert(item.id.as_str());
     }
-    None
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,6 +851,9 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
                 lease_id: None,
                 title: None,
                 impact: None,
+                owner: None,
+                owner_expires_at: None,
+                owner_transfers: 0,
             });
         }
     }

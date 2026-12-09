@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs, WtAction};
 use crate::core::failure::CARD_KIND_ABANDONED_WORKTREE;
 use crate::core::state::{ItemState, Priority};
-use crate::engine::config::{load_trusted_target_config, render_default_config};
+use crate::engine::config::{load_trusted_config, load_trusted_target_config, render_default_config};
 use crate::engine::daemon::{
-    cancel_item, claim_failure, detect_inflight_overlaps, has_active_claim, latest_target_sha,
+    blocked_items, cancel_item_cascade, claim_failure, reap_expired_owners, detect_inflight_overlaps, has_active_claim, latest_target_sha,
     load_failures, load_state, maybe_spawn_auto_drain, now_unix, retry_item, run_daemon_loop,
     set_queue_paused, submit_item, sync_worktree, PreflightConflictError, SubmitOptions,
 };
@@ -90,8 +90,16 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             Ok(0)
         }
         Command::Cancel { id, local_only } => {
-            let item = cancel_item(&repo, &paths, &id, local_only)?;
-            emit(&item, json, || format!("cancelled {}", item.id))?;
+            let (item, cascaded) = cancel_item_cascade(&repo, &paths, &id, local_only)?;
+            let mut payload = serde_json::to_value(&item)?;
+            payload["cascaded"] = serde_json::json!(cascaded);
+            emit(&payload, json, || {
+                if cascaded.is_empty() {
+                    format!("cancelled {}", item.id)
+                } else {
+                    format!("cancelled {} (+{} dependent(s): {})", item.id, cascaded.len(), cascaded.join(", "))
+                }
+            })?;
             Ok(0)
         }
         Command::Watch {
@@ -386,6 +394,18 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         .iter()
         .filter(|i| i.state.is_active_failure())
         .count();
+    let blocked: Vec<serde_json::Value> = blocked_items(paths, &state)
+        .into_iter()
+        .map(|(item_id, by)| {
+            let anc = state.items.iter().find(|i| i.id == by);
+            serde_json::json!({
+                "item_id": item_id,
+                "blocked_by": by,
+                "owner": anc.and_then(|a| a.owner.clone().or_else(|| a.submitted_by.clone())),
+                "owner_expires_at": anc.and_then(|a| a.owner_expires_at),
+            })
+        })
+        .collect();
     let next_action = if behind_target > 0 && queued == 0 && quarantined == 0 {
         format!(
             "Run `git mq sync` to rebase onto {target_branch} ({behind_target} commits behind)."
@@ -402,10 +422,12 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         "daemon_pid": state.daemon_pid,
         "counts": {
             "queued": queued,
+            "blocked": blocked.len(),
             "testing": testing,
             "landed": landed,
             "quarantined": quarantined
         },
+        "blocked": blocked,
         "active_batch": state.active_batch,
         "stats": stats,
         "next_action": next_action,
@@ -758,8 +780,41 @@ fn wait_for_item(
     _watch_guard: WatchGuard,
 ) -> Result<i32> {
     let start = Instant::now();
+    // A waiter is the actor that StackOwnership.tla's fairness relies on: while blocked it reaps
+    // expired owners upstream and keeps a drain running once something is ready.
+    let auto_drain = load_trusted_config(repo, None, None, None)
+        .map(|(c, _)| c.queue.auto_drain)
+        .unwrap_or(false);
+    let mut last_tick: Option<Instant> = None;
+    let mut announced_block: Option<String> = None;
     loop {
+        let tick_due = last_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+        if tick_due {
+            last_tick = Some(Instant::now());
+            let _ = reap_expired_owners(repo, paths, false);
+        }
         let state = load_state(paths, repo, "", "", 4);
+        if tick_due && state.items.iter().any(|i| i.id == id && matches!(i.state, ItemState::Queued)) {
+            let blocked = blocked_items(paths, &state);
+            match blocked.iter().find(|(b, _)| b == id) {
+                Some((_, by)) => {
+                    if !json && announced_block.as_deref() != Some(by.as_str()) {
+                        let owner = state.items.iter().find(|i| &i.id == by);
+                        eprintln!(
+                            "blocked: '{id}' waits on quarantined '{by}' (owner {}, window until unix {}); it lands automatically once '{by}' is fixed",
+                            owner.and_then(|o| o.owner.as_deref().or(o.submitted_by.as_deref())).unwrap_or("unknown"),
+                            owner.and_then(|o| o.owner_expires_at).unwrap_or(0)
+                        );
+                    }
+                    announced_block = Some(by.clone());
+                }
+                None => {
+                    if auto_drain && !DrainLock::is_held(paths) {
+                        let _ = maybe_spawn_auto_drain(repo, paths, false);
+                    }
+                }
+            }
+        }
         if let Some(item) = state.items.iter().find(|i| i.id == id) {
             match &item.state {
                 ItemState::Landed => {

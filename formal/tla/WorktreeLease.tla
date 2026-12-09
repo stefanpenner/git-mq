@@ -16,6 +16,7 @@ Deps ==
 VARIABLES
   wtState,     \* [Worktrees -> {"Active", "Submitted", "Claimable", "Reaped"}]
   owner,       \* [Worktrees -> Agents \cup {"none"}]
+  submitter,   \* [Worktrees -> Agents \cup {"none"}] who last submitted w (accountable on quarantine)
   hasWork,     \* [Worktrees -> BOOLEAN] uncommitted or unlanded work exists
   baseAligned, \* [Worktrees -> BOOLEAN] is_ancestor(refs/mq/base/<w>, HEAD)
   landed,      \* [Worktrees -> BOOLEAN] MONOTONIC: once landed on target, stays TRUE
@@ -25,7 +26,7 @@ VARIABLES
   rewrites,    \* 0..MaxRewrites
   quarantines  \* 0..MaxQuarantines
 
-vars == <<wtState, owner, hasWork, baseAligned, landed, archived,
+vars == <<wtState, owner, submitter, hasWork, baseAligned, landed, archived,
           landedOrder, crashes, rewrites, quarantines>>
 
 HasLiveDependent(w) ==
@@ -37,6 +38,7 @@ DepsLanded(w) ==
 TypeOK ==
   /\ wtState \in [Worktrees -> {"Active", "Submitted", "Claimable", "Reaped"}]
   /\ owner \in [Worktrees -> Agents \cup {"none"}]
+  /\ submitter \in [Worktrees -> Agents \cup {"none"}]
   /\ hasWork \in [Worktrees -> BOOLEAN]
   /\ baseAligned \in [Worktrees -> BOOLEAN]
   /\ landed \in [Worktrees -> BOOLEAN]
@@ -48,6 +50,7 @@ TypeOK ==
 Init ==
   /\ wtState = [w \in Worktrees |-> "Active"]
   /\ owner = ("a" :> "ag1" @@ "b" :> "ag2" @@ "c" :> "ag1")
+  /\ submitter = [w \in Worktrees |-> "none"]
   /\ hasWork = [w \in Worktrees |-> FALSE]
   /\ baseAligned = [w \in Worktrees |-> TRUE]
   /\ landed = [w \in Worktrees |-> FALSE]
@@ -65,7 +68,7 @@ Work(w) ==
   /\ wtState[w] = "Active"
   /\ ~hasWork[w]
   /\ hasWork' = [hasWork EXCEPT ![w] = TRUE]
-  /\ UNCHANGED <<wtState, owner, baseAligned, landed, archived,
+  /\ UNCHANGED <<submitter, wtState, owner, baseAligned, landed, archived,
                  landedOrder, crashes, rewrites, quarantines>>
 
 \* Amend / git reset WITHIN own commits: named DAG deps & baseAligned stay intact!
@@ -74,8 +77,8 @@ RewriteOwn(w) ==
   /\ hasWork[w]
   /\ rewrites < MaxRewrites
   /\ rewrites' = rewrites + 1
-  /\ UNCHANGED <<wtState, owner, hasWork, baseAligned, landed, archived,
-                 landedOrder, crashes, rewrites, quarantines>>
+  /\ UNCHANGED <<submitter, wtState, owner, hasWork, baseAligned, landed, archived,
+                 landedOrder, crashes, quarantines>>
 
 \* `git reset --hard` PAST refs/mq/base/<w> breaks ancestry until `git mq sync`.
 ResetPastBase(w) ==
@@ -85,7 +88,7 @@ ResetPastBase(w) ==
   /\ rewrites < MaxRewrites
   /\ baseAligned' = [baseAligned EXCEPT ![w] = FALSE]
   /\ rewrites' = rewrites + 1
-  /\ UNCHANGED <<wtState, owner, hasWork, landed, archived,
+  /\ UNCHANGED <<submitter, wtState, owner, hasWork, landed, archived,
                  landedOrder, crashes, quarantines>>
 
 \* `git mq sync` restacks via `--onto` latest named deps & re-anchors refs/mq/base/<w>.
@@ -93,7 +96,7 @@ Sync(w) ==
   /\ wtState[w] = "Active"
   /\ ~baseAligned[w]
   /\ baseAligned' = [baseAligned EXCEPT ![w] = TRUE]
-  /\ UNCHANGED <<wtState, owner, hasWork, landed, archived,
+  /\ UNCHANGED <<submitter, wtState, owner, hasWork, landed, archived,
                  landedOrder, crashes, rewrites, quarantines>>
 
 \* Clean exit 1: Discard Active worktree (refuses if live dependent exists; archives if hasWork).
@@ -103,7 +106,7 @@ DiscardActive(w) ==
   /\ wtState' = [wtState EXCEPT ![w] = "Reaped"]
   /\ owner' = [owner EXCEPT ![w] = "none"]
   /\ archived' = [archived EXCEPT ![w] = IF hasWork[w] THEN TRUE ELSE archived[w]]
-  /\ UNCHANGED <<hasWork, baseAligned, landed, landedOrder, crashes, rewrites, quarantines>>
+  /\ UNCHANGED <<submitter, hasWork, baseAligned, landed, landedOrder, crashes, rewrites, quarantines>>
 
 \* Clean exit 2: Submit Active worktree into Merge Queue (strictly requires baseAligned!).
 Submit(w) ==
@@ -112,6 +115,7 @@ Submit(w) ==
   /\ baseAligned[w]
   /\ wtState' = [wtState EXCEPT ![w] = "Submitted"]
   /\ owner' = [owner EXCEPT ![w] = "none"]   \* Handed off to MQ; agent is free to lease next task!
+  /\ submitter' = [submitter EXCEPT ![w] = owner[w]]
   /\ UNCHANGED <<hasWork, baseAligned, landed, archived,
                  landedOrder, crashes, rewrites, quarantines>>
 
@@ -131,14 +135,15 @@ ExpireLease(w) ==
        wtState' = [wtState EXCEPT ![w] = "Reaped"]
      ELSE
        wtState' = [wtState EXCEPT ![w] = "Claimable"]
-  /\ UNCHANGED <<hasWork, baseAligned, landed, archived, landedOrder, rewrites, quarantines>>
+  /\ UNCHANGED <<submitter, hasWork, baseAligned, landed, archived, landedOrder, rewrites, quarantines>>
 
-\* Unified CAS claim: works identically for abandoned leases AND MQ-quarantined failures!
+\* CAS claim of an abandoned (expired) lease -- including a quarantined one
+\* whose submitter went away. Quarantine itself no longer makes it Claimable.
 Claim(a, w) ==
   /\ wtState[w] = "Claimable"
   /\ wtState' = [wtState EXCEPT ![w] = "Active"]
   /\ owner' = [owner EXCEPT ![w] = a]
-  /\ UNCHANGED <<hasWork, baseAligned, landed, archived,
+  /\ UNCHANGED <<submitter, hasWork, baseAligned, landed, archived,
                  landedOrder, crashes, rewrites, quarantines>>
 
 \* Archive-and-discard a Claimable worktree (refuses while live dependents exist).
@@ -147,7 +152,7 @@ ArchiveDiscardClaimable(w) ==
   /\ ~HasLiveDependent(w)
   /\ wtState' = [wtState EXCEPT ![w] = "Reaped"]
   /\ archived' = [archived EXCEPT ![w] = IF hasWork[w] THEN TRUE ELSE archived[w]]
-  /\ UNCHANGED <<owner, hasWork, baseAligned, landed, landedOrder, crashes, rewrites, quarantines>>
+  /\ UNCHANGED <<submitter, owner, hasWork, baseAligned, landed, landedOrder, crashes, rewrites, quarantines>>
 
 \* ---------------------------------------------------------------------------
 \* Merge Queue Outcomes (respecting named DAG deps!)
@@ -159,14 +164,18 @@ MQLand(w) ==
   /\ landed' = [landed EXCEPT ![w] = TRUE]
   /\ landedOrder' = Append(landedOrder, w)
   /\ wtState' = [wtState EXCEPT ![w] = "Reaped"]
-  /\ UNCHANGED <<owner, hasWork, baseAligned, archived, crashes, rewrites, quarantines>>
+  /\ UNCHANGED <<submitter, owner, hasWork, baseAligned, archived, crashes, rewrites, quarantines>>
 
+\* Gate failure: the lease returns to Active, owned by its SUBMITTER (the
+\* accountable owner fixes or cancels it), not Claimable. If that owner goes
+\* away, ExpireLease turns it Claimable (salvage = new submission).
 MQQuarantine(w) ==
   /\ wtState[w] = "Submitted"
   /\ quarantines < MaxQuarantines
   /\ quarantines' = quarantines + 1
-  /\ wtState' = [wtState EXCEPT ![w] = "Claimable"]
-  /\ UNCHANGED <<owner, hasWork, baseAligned, landed, archived, landedOrder, crashes, rewrites>>
+  /\ wtState' = [wtState EXCEPT ![w] = "Active"]
+  /\ owner' = [owner EXCEPT ![w] = submitter[w]]
+  /\ UNCHANGED <<submitter, hasWork, baseAligned, landed, archived, landedOrder, crashes, rewrites>>
 
 Done ==
   /\ \A w \in Worktrees : wtState[w] = "Reaped"
@@ -194,6 +203,10 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 \* ---------------------------------------------------------------------------
 \* Safety Invariants
 \* ---------------------------------------------------------------------------
+
+\* A submitted/quarantined worktree always knows its accountable submitter.
+SubmitterKnown ==
+  \A w \in Worktrees : wtState[w] = "Submitted" => submitter[w] \in Agents
 
 SingleActiveOwner ==
   \A w \in Worktrees :

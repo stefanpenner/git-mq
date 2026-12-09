@@ -28,6 +28,11 @@ pub enum BatchCheck<F> {
     Failed(F),
     /// Concurrent external push or transient abort: stop bisect cleanly without quarantining.
     Aborted,
+    /// Sub-batch cannot be verified right now (an item's dependency was quarantined earlier in
+    /// this bisect, so it must HOLD per `formal/tla/StackOwnership.tla`). Multi-item batches are
+    /// split without verifying; single items are returned as `deferred` (back to `Queued`), and
+    /// sibling sub-batches continue.
+    Deferred,
 }
 
 /// Complete result of running speculative batch + bisect on an input batch.
@@ -36,6 +41,8 @@ pub struct BisectOutcome<T, F> {
     pub landed: Vec<T>,
     pub quarantined: Vec<(T, F)>,
     pub remaining: Vec<T>,
+    /// Items held back (neither landed nor quarantined) because a dependency failed this round.
+    pub deferred: Vec<T>,
     pub verify_calls: usize,
     pub tree: BisectNode,
 }
@@ -96,6 +103,7 @@ where
             landed: Vec::new(),
             quarantined: Vec::new(),
             remaining: Vec::new(),
+            deferred: Vec::new(),
             verify_calls: 0,
             tree: BisectNode {
                 items: labels,
@@ -110,6 +118,7 @@ where
             landed: batch.to_vec(),
             quarantined: Vec::new(),
             remaining: Vec::new(),
+            deferred: Vec::new(),
             verify_calls: 1,
             tree: BisectNode {
                 items: labels,
@@ -121,6 +130,7 @@ where
             landed: Vec::new(),
             quarantined: Vec::new(),
             remaining: batch.to_vec(),
+            deferred: Vec::new(),
             verify_calls: 1,
             tree: BisectNode {
                 items: labels,
@@ -128,12 +138,70 @@ where
                 children: Vec::new(),
             },
         },
+        BatchCheck::Deferred => {
+            if batch.len() == 1 {
+                return BisectOutcome {
+                    landed: Vec::new(),
+                    quarantined: Vec::new(),
+                    remaining: Vec::new(),
+                    deferred: batch.to_vec(),
+                    verify_calls: 0,
+                    tree: BisectNode {
+                        items: labels,
+                        outcome: "deferred".into(),
+                        children: Vec::new(),
+                    },
+                };
+            }
+            let split_idx = match mode {
+                BisectMode::Linear => 1,
+                _ => batch.len() / 2,
+            };
+            let (left, right) = batch.split_at(split_idx);
+            let left_res = run_bisect_with_plan(left, mode, label, check_and_land, advise_split);
+            if !left_res.remaining.is_empty() {
+                let mut remaining = left_res.remaining;
+                remaining.extend_from_slice(right);
+                return BisectOutcome {
+                    landed: left_res.landed,
+                    quarantined: left_res.quarantined,
+                    remaining,
+                    deferred: left_res.deferred,
+                    verify_calls: left_res.verify_calls,
+                    tree: BisectNode {
+                        items: labels,
+                        outcome: "split_aborted".into(),
+                        children: vec![left_res.tree],
+                    },
+                };
+            }
+            let right_res = run_bisect_with_plan(right, mode, label, check_and_land, advise_split);
+            let mut landed = left_res.landed;
+            landed.extend(right_res.landed);
+            let mut quarantined = left_res.quarantined;
+            quarantined.extend(right_res.quarantined);
+            let mut deferred = left_res.deferred;
+            deferred.extend(right_res.deferred);
+            BisectOutcome {
+                landed,
+                quarantined,
+                remaining: right_res.remaining,
+                deferred,
+                verify_calls: left_res.verify_calls + right_res.verify_calls,
+                tree: BisectNode {
+                    items: labels,
+                    outcome: "deferred_split".into(),
+                    children: vec![left_res.tree, right_res.tree],
+                },
+            }
+        }
         BatchCheck::Failed(fail) => {
             if batch.len() == 1 {
                 return BisectOutcome {
                     landed: Vec::new(),
                     quarantined: vec![(batch[0].clone(), fail)],
                     remaining: Vec::new(),
+                    deferred: Vec::new(),
                     verify_calls: 1,
                     tree: BisectNode {
                         items: labels,
@@ -148,6 +216,7 @@ where
                     landed: Vec::new(),
                     quarantined: Vec::new(),
                     remaining: batch.to_vec(),
+                    deferred: Vec::new(),
                     verify_calls: 1,
                     tree: BisectNode {
                         items: labels,
@@ -180,6 +249,7 @@ where
                         landed: rest_res.landed,
                         quarantined,
                         remaining: rest_res.remaining,
+                        deferred: rest_res.deferred,
                         verify_calls: 1 + rest_res.verify_calls,
                         tree: BisectNode {
                             items: labels,
@@ -210,6 +280,7 @@ where
                     landed: left_res.landed,
                     quarantined: left_res.quarantined,
                     remaining,
+                    deferred: left_res.deferred,
                     verify_calls: 1 + left_res.verify_calls,
                     tree: BisectNode {
                         items: labels,
@@ -227,11 +298,14 @@ where
             landed.extend(right_res.landed);
             let mut quarantined = left_res.quarantined;
             quarantined.extend(right_res.quarantined);
+            let mut deferred = left_res.deferred;
+            deferred.extend(right_res.deferred);
 
             BisectOutcome {
                 landed,
                 quarantined,
                 remaining: right_res.remaining,
+                deferred,
                 verify_calls: 1 + left_res.verify_calls + right_res.verify_calls,
                 tree: BisectNode {
                     items: labels,
@@ -357,5 +431,29 @@ mod tests {
         assert_eq!(res.landed, vec!["innocent", "s1"]);
         assert_eq!(res.quarantined, vec![("s2", "s_target")]);
         assert_eq!(base, vec!["innocent", "s1"]);
+    }
+
+    #[test]
+    fn deferred_dependents_hold_while_siblings_keep_landing() {
+        // P fails; C depends on P (deferred once P is quarantined); U, V are unrelated and land.
+        let mut quarantined: Vec<&str> = Vec::new();
+        let batch = vec!["P", "C", "U", "V"];
+        let res = run_bisect(&batch, BisectMode::Binary, &|s| (*s).to_string(), &mut |sub: &[&str]| {
+            if sub.contains(&"C") && (quarantined.contains(&"P") || !sub.contains(&"P")) {
+                return BatchCheck::Deferred;
+            }
+            if sub.contains(&"P") {
+                if sub.len() == 1 {
+                    quarantined.push("P");
+                }
+                BatchCheck::Failed("p_broken")
+            } else {
+                BatchCheck::PassedAndLanded
+            }
+        });
+        assert_eq!(res.quarantined, vec![("P", "p_broken")]);
+        assert_eq!(res.deferred, vec!["C"]);
+        assert_eq!(res.landed, vec!["U", "V"]);
+        assert!(res.remaining.is_empty());
     }
 }
