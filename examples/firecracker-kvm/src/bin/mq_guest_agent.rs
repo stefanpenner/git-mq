@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux_agent {
     use anyhow::{bail, Context, Result};
-    use git_mq::engine::firecracker::{
+    use git_mq_firecracker::{
         execute_guest_control_request, read_framed_json, write_framed_json, VsockControlRequest,
     };
     use std::ffi::CString;
@@ -228,7 +228,6 @@ mod linux_agent {
                     }
                 }
                 let _ = vsock_w.flush();
-                // Signal write-side EOF across AF_VSOCK so upstream sees request completion.
                 use std::os::fd::AsRawFd;
                 unsafe {
                     libc::shutdown(vsock_w.as_raw_fd(), libc::SHUT_WR);

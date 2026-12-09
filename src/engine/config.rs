@@ -31,20 +31,7 @@ pub struct MqConfig {
 pub enum ExecutorKind {
     #[default]
     Local,
-    FirecrackerVsock,
-}
-
-/// Action Cache write policy enforced by `mq-vsock-proxy` on guest RBE traffic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AcWritePolicy {
-    /// Block `ActionCache.UpdateActionResult` from speculative guest VMs.
-    #[default]
-    Block,
-    /// Tag writes with an isolated speculative instance name.
-    RewriteInstance,
-    /// Allow writes upstream (recommended only for `TrustedMain`).
-    Allow,
+    Cmd,
 }
 
 /// Gate executor backend configuration (`[executor]`).
@@ -52,60 +39,10 @@ pub enum AcWritePolicy {
 #[serde(default)]
 pub struct ExecutorConfig {
     pub kind: ExecutorKind,
+    /// Command executed when `kind = "cmd"` (reads `ExecutorRequestV1` JSON on stdin,
+    /// writes `ExecutorResponseV1` JSON on stdout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firecracker: Option<FirecrackerConfig>,
-}
-
-/// Firecracker microVM + UDS-bridged `AF_VSOCK` execution settings (`[executor.firecracker]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FirecrackerConfig {
-    pub firecracker_bin: String,
-    pub jailer_bin: Option<String>,
-    pub snapshot_path: String,
-    pub mem_file_path: String,
-    /// Exact vsock UDS path recorded inside `snapshot_path` when restoring without `jailer`.
-    pub snapshot_vsock_uds_path: Option<String>,
-    /// Exact rootfs block path recorded inside `snapshot_path` (destination for `cow_clone_cmd`).
-    pub snapshot_rootfs_path: Option<String>,
-    pub rootfs_base_path: Option<String>,
-    pub cow_clone_cmd: Option<String>,
-    pub runtime_dir: String,
-    /// Existing Firecracker vsock UDS endpoint (when connecting to a pre-warmed VM/pool).
-    pub vsock_uds_path: Option<String>,
-    pub control_port: u32,
-    pub rbe_proxy_port: u32,
-    pub rbe_upstream_addr: Option<String>,
-    pub speculative_ac_policy: AcWritePolicy,
-    pub speculative_instance_name: String,
-    pub reseed_entropy: bool,
-    pub guest_workspace: String,
-    pub connect_timeout_secs: u64,
-}
-
-impl Default for FirecrackerConfig {
-    fn default() -> Self {
-        Self {
-            firecracker_bin: "firecracker".into(),
-            jailer_bin: None,
-            snapshot_path: String::new(),
-            mem_file_path: String::new(),
-            snapshot_vsock_uds_path: None,
-            snapshot_rootfs_path: None,
-            rootfs_base_path: None,
-            cow_clone_cmd: None,
-            runtime_dir: "/tmp/git-mq-fc".into(),
-            vsock_uds_path: None,
-            control_port: 5200,
-            rbe_proxy_port: 5201,
-            rbe_upstream_addr: None,
-            speculative_ac_policy: AcWritePolicy::Block,
-            speculative_instance_name: "mq-speculative".into(),
-            reseed_entropy: true,
-            guest_workspace: "/workspace".into(),
-            connect_timeout_secs: 15,
-        }
-    }
+    pub cmd: Option<String>,
 }
 
 /// Batch ordering policy when `[impact]` is enabled.
@@ -725,38 +662,23 @@ max_defer_secs = 60
     }
 
     #[test]
-    fn parses_executor_config_defaults_and_firecracker_overrides() {
+    fn parses_executor_config_defaults_and_cmd_override() {
         let minimal: MqConfig = toml::from_str("[queue]\n").expect("valid minimal");
         assert_eq!(minimal.executor.kind, ExecutorKind::Local);
-        assert!(minimal.executor.firecracker.is_none());
+        assert!(minimal.executor.cmd.is_none());
 
-        let fc_cfg: MqConfig = toml::from_str(
+        let cmd_cfg: MqConfig = toml::from_str(
             r#"
 [executor]
-kind = "firecracker_vsock"
-
-[executor.firecracker]
-snapshot_path = "/var/lib/mq/main.snap"
-mem_file_path = "/var/lib/mq/main.mem"
-snapshot_vsock_uds_path = "/tmp/git-mq-fc/v.sock"
-snapshot_rootfs_path = "/var/lib/mq/root.ext4"
-rbe_upstream_addr = "127.0.0.1:8980"
-speculative_ac_policy = "block"
-control_port = 5200
-rbe_proxy_port = 5201
+kind = "cmd"
+cmd = "mq-fc-executor --config firecracker.toml"
 "#,
         )
-        .expect("valid firecracker toml");
-        assert_eq!(fc_cfg.executor.kind, ExecutorKind::FirecrackerVsock);
-        let fc = fc_cfg.executor.firecracker.expect("firecracker config");
-        assert_eq!(fc.firecracker_bin, "firecracker");
-        assert_eq!(fc.snapshot_path, "/var/lib/mq/main.snap");
-        assert_eq!(fc.mem_file_path, "/var/lib/mq/main.mem");
-        assert_eq!(fc.snapshot_vsock_uds_path.as_deref(), Some("/tmp/git-mq-fc/v.sock"));
-        assert_eq!(fc.snapshot_rootfs_path.as_deref(), Some("/var/lib/mq/root.ext4"));
-        assert_eq!(fc.rbe_upstream_addr.as_deref(), Some("127.0.0.1:8980"));
-        assert_eq!(fc.speculative_ac_policy, AcWritePolicy::Block);
-        assert!(fc.reseed_entropy);
-        assert_eq!(fc.guest_workspace, "/workspace");
+        .expect("valid cmd executor toml");
+        assert_eq!(cmd_cfg.executor.kind, ExecutorKind::Cmd);
+        assert_eq!(
+            cmd_cfg.executor.cmd.as_deref(),
+            Some("mq-fc-executor --config firecracker.toml")
+        );
     }
 }

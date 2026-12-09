@@ -18,15 +18,16 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy (default + headless)
+      - name: Clippy (workspace + headless)
         run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --no-default-features --all-targets -- -D warnings
-      - name: Test (default + headless)
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p git-mq --no-default-features --all-targets -- -D warnings
+      - name: Test (workspace + headless)
         run: |
-          cargo build --no-default-features
-          PATH="$PWD/target/debug:$PATH" cargo test --all-targets
-          PATH="$PWD/target/debug:$PATH" cargo test --no-default-features --all-targets
+          cargo build --workspace
+          PATH="$PWD/target/debug:$PATH" cargo test --workspace --all-targets
+          cargo build -p git-mq --no-default-features
+          PATH="$PWD/target/debug:$PATH" cargo test -p git-mq --no-default-features --all-targets
 
   formal:
     runs-on: ubuntu-latest

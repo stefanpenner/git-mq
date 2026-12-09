@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end verification of git-mq's Firecracker microVM + AF_VSOCK executor +
+# End-to-end verification of git-mq's external Firecracker microVM + AF_VSOCK executor +
 # RBE ActionCache proxy against real Linux KVM (/dev/kvm).
 #
 # Runs 4 live checks using real `git mq submit` + `git mq drain --once`:
@@ -11,7 +11,7 @@ set -euo pipefail
 #   4. Failing commit: BEP failed target harvested over vsock -> clean quarantine
 
 if [ "$(uname -s)" != "Linux" ]; then
-  echo "error: scripts/test-firecracker-kvm.sh requires Linux with /dev/kvm" >&2
+  echo "error: examples/firecracker-kvm/scripts/test-firecracker-kvm.sh requires Linux with /dev/kvm" >&2
   exit 1
 fi
 if [ ! -e /dev/kvm ]; then
@@ -28,7 +28,8 @@ if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
   exit 1
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+TARGET_BASE="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 ARCH="$(uname -m)"
 case "$ARCH" in
   aarch64|arm64)
@@ -65,13 +66,12 @@ trap cleanup EXIT
 
 mkdir -p "$ASSETS_DIR" "$WORK_DIR" "$FC_RUNTIME_DIR"
 
-echo "==> [1/6] Building git-mq (host) and static mq-guest-agent ($MUSL_TARGET)"
+echo "==> [1/6] Building git-mq, mq-fc-executor, and static mq-guest-agent ($MUSL_TARGET)"
 cd "$REPO_ROOT"
-cargo build --release --bin git-mq
-GIT_MQ_BIN="$REPO_ROOT/target/release/git-mq"
-if [ ! -x "$GIT_MQ_BIN" ] && [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  GIT_MQ_BIN="$CARGO_TARGET_DIR/release/git-mq"
-fi
+cargo build --release -p git-mq --bin git-mq
+cargo build --release -p git-mq-firecracker --bin mq-fc-executor
+GIT_MQ_BIN="$TARGET_BASE/release/git-mq"
+FC_EXEC_BIN="$TARGET_BASE/release/mq-fc-executor"
 
 if rustup target list --installed | grep -qx "$MUSL_TARGET"; then
   CC_ENV=""
@@ -79,11 +79,10 @@ if rustup target list --installed | grep -qx "$MUSL_TARGET"; then
     CC_ENV="musl-gcc"
   fi
   if [ -n "$CC_ENV" ]; then
-    env "CC_${MUSL_TARGET//-/_}=$CC_ENV" cargo build --release --target "$MUSL_TARGET" --bin mq-guest-agent
+    env "CC_${MUSL_TARGET//-/_}=$CC_ENV" cargo build --release --target "$MUSL_TARGET" -p git-mq-firecracker --bin mq-guest-agent
   else
-    cargo build --release --target "$MUSL_TARGET" --bin mq-guest-agent
+    cargo build --release --target "$MUSL_TARGET" -p git-mq-firecracker --bin mq-guest-agent
   fi
-  TARGET_BASE="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
   GUEST_AGENT_BIN="$TARGET_BASE/$MUSL_TARGET/release/mq-guest-agent"
 else
   echo "error: rustup target '$MUSL_TARGET' not installed; run: rustup target add $MUSL_TARGET" >&2
@@ -188,7 +187,6 @@ JSON
 "$FC_BIN" --api-sock "$BUILDER_API" --config-file "$WORK_DIR/builder.json" >"$WORK_DIR/fc-boot.log" 2>&1 &
 BUILDER_PID=$!
 
-# Wait for guest mq-guest-agent inside Firecracker to accept AF_VSOCK port 5200, then run `sync`.
 python3 - "$V_SOCK" "$WORK_DIR/fc-boot.log" <<'PY'
 import json, socket, struct, sys, time
 
@@ -333,19 +331,8 @@ print(json.dumps({"schema_version": 1, "results": res}))
 SH
 chmod +x mock_impact.sh
 
-cat > .mq.toml <<TOML
-[queue]
-remote = "origin"
-target_branch = "main"
-batch_size = 4
-
-[impact]
-cmd = "sh ./mock_impact.sh"
-
-[executor]
-kind = "firecracker_vsock"
-
-[executor.firecracker]
+FC_CFG="$WORK_DIR/firecracker.toml"
+cat > "$FC_CFG" <<TOML
 firecracker_bin = "$FC_BIN"
 snapshot_path = "$SNAP_PATH"
 mem_file_path = "$MEM_PATH"
@@ -360,6 +347,20 @@ rbe_proxy_port = 5201
 reseed_entropy = true
 guest_workspace = "/workspace"
 connect_timeout_secs = 15
+TOML
+
+cat > .mq.toml <<TOML
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[impact]
+cmd = "sh ./mock_impact.sh"
+
+[executor]
+kind = "cmd"
+cmd = "$FC_EXEC_BIN --config $FC_CFG"
 
 [[gates]]
 name = "verify"
@@ -399,7 +400,6 @@ assert_landed() {
 
 echo "==> [6/6] Running 4 live Firecracker KVM + red-team checks"
 
-# Check 1: Clean guest environment, no .git, no eth0, entropy seed, write leak markers.
 RES1="$(submit_and_drain check1-hygiene bash -c '
   mkdir -p checks
   cat > checks/01.sh <<'\''EOF'\''
@@ -417,7 +417,6 @@ EOF
 assert_landed "$RES1" "check1-hygiene"
 echo "    [PASS 1/4] Normal PR restored snapshot, verified no .git/no eth0/entropy reseed, landed"
 
-# Check 2: Cache poisoning guard across real kernel AF_VSOCK -> RbeVsockProxy.
 RES2="$(submit_and_drain check2-rbe-proxy bash -c '
   mkdir -p checks
   cat > checks/02.sh <<'\''EOF'\''
@@ -456,7 +455,6 @@ fi
 grep -q "GetActionResult" "$RBE_HITS_LOG"
 echo "    [PASS 2/4] RbeVsockProxy blocked speculative UpdateActionResult & allowed GetActionResult"
 
-# Check 3: Cross-batch CoW + memory snapshot isolation (check1 leak markers must NOT exist).
 RES3="$(submit_and_drain check3-isolation bash -c '
   mkdir -p checks
   cat > checks/03.sh <<'\''EOF'\''
@@ -471,7 +469,6 @@ EOF
 assert_landed "$RES3" "check3-isolation"
 echo "    [PASS 3/4] CoW disk + fresh snapshot isolation verified (zero cross-batch leakage)"
 
-# Check 4: Failing commit harvests Bazel BEP failure over AF_VSOCK and quarantines cleanly.
 RES4="$(submit_and_drain check4-bep-fail bash -c '
   mkdir -p bad checks
   printf "boom\n" > bad/fail.txt

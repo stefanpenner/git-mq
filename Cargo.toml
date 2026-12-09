@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "examples/firecracker-kvm"]
+resolver = "2"
+
 [package]
 name = "git-mq"
 version = "0.1.0"
@@ -18,10 +22,6 @@ tui = ["dep:ratatui", "dep:crossterm"]
 [[bin]]
 name = "git-mq"
 path = "src/main.rs"
-
-[[bin]]
-name = "mq-guest-agent"
-path = "src/bin/mq_guest_agent.rs"
 
 [dependencies]
 anyhow = "1"

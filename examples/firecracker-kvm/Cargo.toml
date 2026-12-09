@@ -1,0 +1,29 @@
+[package]
+name = "git-mq-firecracker"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Reference Firecracker KVM + AF_VSOCK sandbox executor and guest init agent for git-mq."
+
+[[bin]]
+name = "mq-fc-executor"
+path = "src/bin/mq_fc_executor.rs"
+
+[[bin]]
+name = "mq-guest-agent"
+path = "src/bin/mq_guest_agent.rs"
+
+[dependencies]
+git-mq = { path = "../..", default-features = false }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,24 @@
+# Example Firecracker executor configuration for `mq-fc-executor --config <path>`.
+# Wire into your repo `.mq.toml` via:
+#
+#   [executor]
+#   kind = "cmd"
+#   cmd = "mq-fc-executor --config firecracker.toml"
+
+firecracker_bin = "firecracker"
+snapshot_path = "/var/lib/git-mq-fc/main.snap"
+mem_file_path = "/var/lib/git-mq-fc/main.mem"
+snapshot_vsock_uds_path = "/tmp/git-mq-fc/v.sock"
+snapshot_rootfs_path = "/var/lib/git-mq-fc/root.ext4"
+rootfs_base_path = "/var/lib/git-mq-fc/root.base.ext4"
+cow_clone_cmd = "cp --reflink=auto {base} {dest}"
+runtime_dir = "/tmp/git-mq-fc"
+
+control_port = 5200
+rbe_proxy_port = 5201
+# Optional upstream REAPI / remote cache address reached through the host vsock proxy:
+# rbe_upstream_addr = "127.0.0.1:8980"
+speculative_ac_policy = "block"
+reseed_entropy = true
+guest_workspace = "/workspace"
+connect_timeout_secs = 15

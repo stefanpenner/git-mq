@@ -14,10 +14,10 @@ default_ttl_secs = 1800
 
 [[gates]]
 name = "clippy"
-run = "cargo clippy --all-targets -- -D warnings && cargo clippy --no-default-features --all-targets -- -D warnings"
+run = "cargo clippy --workspace --all-targets -- -D warnings && cargo clippy -p git-mq --no-default-features --all-targets -- -D warnings"
 
 [[gates]]
 name = "test"
-run = "cargo test && cargo test --no-default-features"
+run = "cargo build --workspace && PATH=\"$PWD/target/debug:$PATH\" cargo test --workspace --all-targets && cargo test -p git-mq --no-default-features --all-targets"
 needs = ["clippy"]
-paths = ["src/**", "tests/**", "Cargo.toml"]
+paths = ["src/**", "tests/**", "examples/**", "Cargo.toml"]

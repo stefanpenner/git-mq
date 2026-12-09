@@ -3631,70 +3631,53 @@ printf '{"id":{"testSummary":{"label":"//site:smoke_test"}},"testSummary":{"over
 
 #[cfg(unix)]
 #[test]
-fn t43_firecracker_vsock_executor_end_to_end_drain_and_bep_summary() {
-    use git_mq::engine::firecracker::{
-        execute_guest_control_request, read_framed_json, write_framed_json, VsockControlRequest,
-    };
-    use std::io::{ErrorKind, Read as _, Write as _};
+fn t43_external_cmd_executor_end_to_end_drain_and_bep_summary() {
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
-    let fc_tmp = tempfile::Builder::new()
-        .prefix("mqfc")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let v_sock = fc_tmp.path().join("v.sock");
-    let guest_root = fc_tmp.path().join("guest_ws");
-    fs::create_dir_all(&guest_root).unwrap();
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_c = Arc::clone(&stop);
-    let listener = UnixListener::bind(&v_sock).unwrap();
-    listener.set_nonblocking(true).unwrap();
-
-    let guest_root_c = guest_root.clone();
-    let server = std::thread::spawn(move || {
-        let mut req_idx = 0usize;
-        while !stop_c.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut conn, _)) => {
-                    let _ = conn.set_nonblocking(false);
-                    let mut hs = Vec::new();
-                    let mut b = [0u8; 1];
-                    while conn.read(&mut b).unwrap_or(0) == 1 {
-                        if b[0] == b'\n' {
-                            break;
-                        }
-                        hs.push(b[0]);
-                    }
-                    assert_eq!(String::from_utf8(hs).unwrap(), "CONNECT 5200");
-                    conn.write_all(b"OK 10001\n").unwrap();
-                    conn.flush().unwrap();
-
-                    let req: VsockControlRequest = read_framed_json(&mut conn).unwrap();
-                    assert!(
-                        req.entropy_seed_hex.as_ref().is_some_and(|s| s.len() == 64),
-                        "expected 32-byte hex entropy seed"
-                    );
-                    assert!(!req.patch_diff.is_empty(), "expected non-empty git patch_diff");
-                    assert_eq!(req.verify_mode, "scoped");
-
-                    req_idx += 1;
-                    let run_ws = guest_root_c.join(format!("run-{req_idx}"));
-                    fs::create_dir_all(&run_ws).unwrap();
-                    assert!(!run_ws.join(".git").exists(), "guest workspace must not contain .git");
-                    let resp = execute_guest_control_request(&req, &run_ws);
-                    write_framed_json(&mut conn, &resp).unwrap();
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                Err(_) => break,
-            }
+    let ext_exec_script = r#"#!/usr/bin/env sh
+set -eu
+python3 -c '
+import json, subprocess, sys
+req = json.load(sys.stdin)
+assert req["schema_version"] == 1
+assert req["verify_mode"] == "scoped"
+assert req["trust_tier"] == "speculative"
+base = req["base_sha"]
+cand = req["candidate_sha"]
+ws = req["worktree"]
+diff = subprocess.check_output(["git", "-C", ws, "diff", "--name-only", base, cand], text=True).splitlines()
+if any(p.startswith("bad/") for p in diff):
+    print(json.dumps({
+        "schema_version": 1,
+        "exit_code": 1,
+        "timed_out": False,
+        "output": "bad change failed inside external executor\n",
+        "summary_json": "{\"id\":{\"testSummary\":{\"label\":\"//bad:bad_test\"}},\"testSummary\":{\"overallStatus\":\"FAILED\"}}\n",
+        "attestation": {
+            "executor": "external-cmd-test",
+            "base_sha": base,
+            "candidate_sha": cand,
+            "trust_tier": req["trust_tier"],
+            "ac_write_blocked": True
         }
-    });
+    }))
+else:
+    print(json.dumps({
+        "schema_version": 1,
+        "exit_code": 0,
+        "timed_out": False,
+        "output": "ok inside external executor\n",
+        "summary_json": "{\"id\":{\"testSummary\":{\"label\":\"//site:smoke_test\"}},\"testSummary\":{\"overallStatus\":\"PASSED\"}}\n",
+        "attestation": {
+            "executor": "external-cmd-test",
+            "base_sha": base,
+            "candidate_sha": cand,
+            "trust_tier": req["trust_tier"],
+            "ac_write_blocked": True
+        }
+    }))
+'
+"#;
 
     let impact_script = r#"#!/usr/bin/env sh
 set -eu
@@ -3713,17 +3696,7 @@ print(json.dumps({"schema_version": 1, "results": res}))
 '
 "#;
 
-    let gate_cmd = concat!(
-        "if [ -f bad/fail.txt ]; then ",
-        "printf '{\"id\":{\"testSummary\":{\"label\":\"//bad:bad_test\"}},\"testSummary\":{\"overallStatus\":\"FAILED\"}}\\n' > \"$MQ_SUMMARY_JSON\"; ",
-        "exit 1; ",
-        "fi; ",
-        "test -f site/ok.html; ",
-        "printf '{\"id\":{\"testSummary\":{\"label\":\"//site:smoke_test\"}},\"testSummary\":{\"overallStatus\":\"PASSED\"}}\\n' > \"$MQ_SUMMARY_JSON\""
-    );
-
-    let cfg_toml = format!(
-        r#"
+    let cfg_toml = r#"
 [queue]
 remote = "origin"
 target_branch = "main"
@@ -3733,41 +3706,38 @@ batch_size = 4
 cmd = "sh ./mock_impact.sh"
 
 [executor]
-kind = "firecracker_vsock"
-
-[executor.firecracker]
-vsock_uds_path = "{}"
-control_port = 5200
-reseed_entropy = true
+kind = "cmd"
+cmd = "sh ./ext_executor.sh"
 
 [[gates]]
 name = "verify"
-run = '''{}'''
+run = "true"
 scope = "impact"
 summary_format = "bazel_bep"
-"#,
-        v_sock.display(),
-        gate_cmd,
-    );
+"#;
 
-    let f = TestRepo::new(&cfg_toml);
-    fs::write(f.work.join("mock_impact.sh"), impact_script).unwrap();
-    let mut perms = fs::metadata(f.work.join("mock_impact.sh"))
-        .unwrap()
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(f.work.join("mock_impact.sh"), perms).unwrap();
-    git(&f.work, &["add", "mock_impact.sh"]);
-    git(&f.work, &["commit", "-m", "add mock impact"]);
+    let f = TestRepo::new(cfg_toml);
+    for (name, body) in [
+        ("mock_impact.sh", impact_script),
+        ("ext_executor.sh", ext_exec_script),
+    ] {
+        let path = f.work.join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+    git(&f.work, &["add", "mock_impact.sh", "ext_executor.sh"]);
+    git(&f.work, &["commit", "-m", "add mock impact and external executor"]);
     git(&f.work, &["push", "origin", "main"]);
 
-    // 1. Passing change executes inside .git-free guest VM over vsock and lands cleanly.
+    // 1. Passing change executes via `[executor] kind = "cmd"` and lands cleanly.
     f.commit_branch("site-ok", &[("site/ok.html", "<h1>ok</h1>\n")]);
     let ok_id = f.submit("site-ok", "site-ok", &[]);
     let r1 = f.mq_json(&["drain", "--once"]);
     assert_eq!(r1["landed"].as_array().unwrap(), &vec![Value::String(ok_id.clone())], "{r1}");
 
-    // 2. Failing change returns Bazel BEP failed target over vsock and quarantines cleanly.
+    // 2. Failing change returns Bazel BEP failed target via external executor and quarantines cleanly.
     f.commit_branch("bad-change", &[("bad/fail.txt", "boom\n")]);
     let bad_id = f.submit("bad-change", "bad-change", &[]);
     let r2 = f.mq_json(&["drain", "--once"]);
@@ -3784,9 +3754,6 @@ summary_format = "bazel_bep"
             .contains("//bad:bad_test"),
         "{fail_card}"
     );
-
-    stop.store(true, Ordering::Relaxed);
-    server.join().unwrap();
 }
 
 #[test]
