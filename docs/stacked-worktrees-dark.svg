@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 446" width="1060" height="446" role="img" aria-label="git-mq stacked worktrees workflow: stack worktrees with git mq wt new --from, keep cut-points in refs/mq/base/* so git mq sync safely rebases children via --onto when parents amend or land, drain in topological order, auto-prune clean worktrees or archive dirty ones to refs/mq/archived/*, and surface expired dirty leases via git mq claim --next">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; fill: #8b949e; }
+      .h2 { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; fill: #e6edf3; }
+      .body { font-size: 12.5px; font-weight: 400; fill: #8b949e; }
+      .code { font-size: 12.5px; font-weight: 600; fill: #e6edf3; }
+      .code-sm { font-size: 11.5px; font-weight: 500; fill: #8b949e; }
+      .pill { font-size: 12px; font-weight: 600; fill: #e6edf3; }
+      .edge { font-size: 12px; font-weight: 500; fill: #8b949e; }
+      .time { font-size: 10.5px; font-weight: 500; letter-spacing: 0.01em; fill: #6e7681; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e7681"/>
+    </marker>
+    <marker id="arrow-pass" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrow-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d29922"/>
+    </marker>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0.5" y="0.5" width="1059" height="445" rx="14" fill="#0d1117" stroke="#30363d"/>
+
+  <!-- Column eyebrows -->
+  <text x="139" y="38" text-anchor="middle" class="sans eyebrow">1. Stacked Worktrees</text>
+  <text x="424" y="38" text-anchor="middle" class="sans eyebrow">2. Parent Rewrites</text>
+  <text x="692" y="38" text-anchor="middle" class="sans eyebrow">3. Ordered Landing</text>
+  <text x="929" y="38" text-anchor="middle" class="sans eyebrow">4. Disk Cleanup</text>
+
+  <!-- 1. Stacked Worktrees -->
+  <rect x="34" y="58" width="210" height="212" rx="12" fill="#161b22" stroke="#30363d"/>
+
+  <rect x="50" y="74" width="178" height="36" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="64" y="97" class="mono code">auth</text>
+  <text x="214" y="97" text-anchor="end" class="sans body">root</text>
+
+  <line x1="139" y1="110" x2="139" y2="124" stroke="#6e7681" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <rect x="50" y="128" width="178" height="36" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="64" y="151" class="mono code">api</text>
+  <text x="214" y="151" text-anchor="end" class="mono code-sm">--from auth</text>
+
+  <line x1="139" y1="164" x2="139" y2="178" stroke="#6e7681" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <rect x="50" y="182" width="178" height="36" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="64" y="205" class="mono code">ui</text>
+  <text x="214" y="205" text-anchor="end" class="mono code-sm">--from api</text>
+
+  <rect x="56" y="232" width="166" height="24" rx="6" fill="#21262d"/>
+  <text x="139" y="248" text-anchor="middle" class="mono" style="font-size:11px;font-weight:600;fill:#e6edf3;">refs/mq/base/*</text>
+
+  <!-- Edge: Stacked Worktrees -> Safe Rebase -->
+  <line x1="244" y1="164" x2="312" y2="164" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <rect x="250" y="130" width="56" height="22" rx="6" fill="#21262d"/>
+  <text x="278" y="145" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#e6edf3;">amend</text>
+  <text x="278" y="182" text-anchor="middle" class="mono time">or land</text>
+
+  <!-- 2. Safe Rebase (git mq sync) -->
+  <rect x="316" y="72" width="216" height="184" rx="12" fill="#0e223d" stroke="#58a6ff" stroke-width="1.6"/>
+  <text x="424" y="106" text-anchor="middle" class="mono" style="font-size:16px;font-weight:700;fill:#e6edf3;">git mq sync</text>
+  <text x="424" y="134" text-anchor="middle" class="sans body">Reads cut-point in</text>
+  <text x="424" y="153" text-anchor="middle" class="mono code-sm">refs/mq/base/&lt;slug&gt;</text>
+  <text x="424" y="176" text-anchor="middle" class="sans body">Replays child commits only</text>
+  <rect x="334" y="196" width="180" height="26" rx="13" fill="#0d1117" stroke="#58a6ff" stroke-opacity="0.55"/>
+  <text x="424" y="213" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#58a6ff;">rebase --onto &lt;tip&gt;</text>
+  <text x="424" y="241" text-anchor="middle" class="mono time">children stay clean</text>
+
+  <!-- Edge: Safe Rebase -> Ordered Landing -->
+  <line x1="532" y1="164" x2="594" y2="164" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <rect x="536" y="130" width="54" height="22" rx="6" fill="#21262d"/>
+  <text x="563" y="145" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#e6edf3;">submit</text>
+  <text x="563" y="182" text-anchor="middle" class="mono time">DAG order</text>
+
+  <!-- 3. Ordered Landing -->
+  <rect x="598" y="72" width="188" height="184" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="692" y="103" text-anchor="middle" class="sans h2">Ordered Drain</text>
+
+  <rect x="616" y="118" width="152" height="28" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="628" y="136" class="mono code">1. auth</text>
+  <text x="756" y="136" text-anchor="end" class="sans code-sm">first</text>
+
+  <rect x="616" y="152" width="152" height="28" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="628" y="170" class="mono code">2. api</text>
+  <text x="756" y="170" text-anchor="end" class="sans code-sm">after auth</text>
+
+  <rect x="616" y="186" width="152" height="28" rx="7" fill="#0d1117" stroke="#30363d"/>
+  <text x="628" y="204" class="mono code">3. ui</text>
+  <text x="756" y="204" text-anchor="end" class="sans code-sm">after api</text>
+
+  <text x="692" y="239" text-anchor="middle" class="sans body">topological guarantee</text>
+
+  <!-- 4a. Landed & Clean -> Auto-Prune -->
+  <path d="M 786 114 L 828 114" fill="none" stroke="#3fb950" stroke-width="1.9" marker-end="url(#arrow-pass)"/>
+  <text x="807" y="104" text-anchor="middle" class="sans" style="font-size:12px;font-weight:600;fill:#56d364;">land</text>
+
+  <rect x="832" y="58" width="194" height="108" rx="12" fill="#0f291a" stroke="#3fb950" stroke-width="1.5"/>
+  <text x="929" y="88" text-anchor="middle" class="sans" style="font-size:15px;font-weight:650;fill:#56d364;">Auto-Prune</text>
+  <text x="929" y="111" text-anchor="middle" class="sans" style="font-size:12.5px;fill:#56d364;">delete clean worktree</text>
+  <text x="929" y="130" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#56d364;">+ [hooks] on_prune</text>
+  <text x="929" y="151" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:#56d364;opacity:0.72;">drops build caches</text>
+
+  <!-- 4b. Archive & TTL -->
+  <path d="M 786 210 L 804 210 Q 812 210 812 218 L 812 227 Q 812 235 820 235 L 828 235" fill="none" stroke="#d29922" stroke-width="1.8" marker-end="url(#arrow-warn)"/>
+  <text x="806" y="199" text-anchor="middle" class="sans" style="font-size:11.5px;font-weight:600;fill:#e3b341;">stale</text>
+
+  <rect x="832" y="180" width="194" height="110" rx="12" fill="#291e08" stroke="#d29922" stroke-width="1.5"/>
+  <text x="929" y="210" text-anchor="middle" class="sans" style="font-size:15px;font-weight:650;fill:#e3b341;">Archive &amp; TTL</text>
+  <text x="929" y="232" text-anchor="middle" class="mono" style="font-size:11.5px;font-weight:600;fill:#e3b341;">wt rm --archive</text>
+  <text x="929" y="251" text-anchor="middle" class="mono" style="font-size:11px;fill:#e3b341;">refs/mq/archived/*</text>
+  <text x="929" y="274" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:#e3b341;opacity:0.72;">empty TTL: auto-delete</text>
+
+  <!-- Dirty Expired Lease -> Error Card -->
+  <path d="M 929 290 L 929 355 Q 929 365 919 365 L 736 365" fill="none" stroke="#d29922" stroke-width="1.8" marker-end="url(#arrow-warn)"/>
+  <text x="836" y="354" text-anchor="middle" class="sans" style="font-size:11.5px;font-weight:600;fill:#e3b341;">dirty expired</text>
+
+  <rect x="444" y="316" width="288" height="98" rx="12" fill="#291e08" stroke="#d29922" stroke-width="1.5"/>
+  <text x="588" y="344" text-anchor="middle" class="sans" style="font-size:15px;font-weight:650;fill:#e3b341;">Dirty Lease Card</text>
+  <text x="588" y="365" text-anchor="middle" class="mono" style="font-size:12.5px;font-weight:600;fill:#e3b341;">git mq claim --next</text>
+  <text x="588" y="384" text-anchor="middle" class="sans" style="font-size:11.5px;fill:#e3b341;">surfaces dirty work · zero silent loss</text>
+  <text x="588" y="402" text-anchor="middle" class="mono" style="font-size:10.5px;font-weight:500;fill:#e3b341;opacity:0.72;">extend with git mq wt renew</text>
+
+  <!-- Bottom-left: Inspect & Adopt -->
+  <rect x="34" y="316" width="366" height="98" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="54" y="343" class="sans h2">Inspect &amp; Adopt</text>
+  <text x="54" y="365" class="mono code-sm">wt dag</text>
+  <text x="190" y="365" class="sans body">live tree + queue state</text>
+  <text x="54" y="384" class="mono code-sm">wt adopt --scan</text>
+  <text x="190" y="384" class="sans body">import existing worktrees</text>
+  <text x="54" y="403" class="mono code-sm">--from a --from b</text>
+  <text x="190" y="403" class="sans body">multi-parent stacks</text>
+</svg>

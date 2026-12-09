@@ -72,6 +72,12 @@ For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
 
 If you manage worktrees yourself, skip this. `git mq worktree` (short alias: `git mq wt`) does nothing unless you use it.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/stacked-worktrees-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/stacked-worktrees-light.svg">
+  <img alt="git-mq stacked worktrees workflow: stack worktrees with git mq wt new --from, keep cut-points in refs/mq/base/* so git mq sync safely rebases children via --onto when parents amend or land, drain in topological order, auto-prune clean worktrees or archive dirty ones to refs/mq/archived/*, and surface expired dirty leases via git mq claim --next" src="docs/stacked-worktrees-light.svg" width="1060">
+</picture>
+
 ```sh
 git mq worktree new api --from auth         # branch off auth; guaranteed to land after auth
 git mq worktree dag                         # see live worktrees, dependencies, and queue state
