@@ -11,6 +11,8 @@ use crate::engine::lock::{DrainLock, MqPaths};
 pub const MANAGED_MARKER: &str = "# managed-by: git-mq";
 pub const PRE_PUSH_SHIM: &str =
     "#!/bin/sh\n# managed-by: git-mq\nexec git-mq hook pre-push \"$@\"\n";
+pub const PRE_COMMIT_SHIM: &str =
+    "#!/bin/sh\n# managed-by: git-mq\nexec git-mq hook pre-commit \"$@\"\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,26 +48,36 @@ pub fn pre_push_hook_path(repo: &GitRepo) -> PathBuf {
     repo.common_dir().join("hooks").join("pre-push")
 }
 
-pub fn pre_push_hook_status(repo: &GitRepo) -> PrePushHookStatus {
-    let path = pre_push_hook_path(repo);
-    if fs::symlink_metadata(&path).is_err() {
+pub fn pre_commit_hook_path(repo: &GitRepo) -> PathBuf {
+    repo.common_dir().join("hooks").join("pre-commit")
+}
+
+fn hook_status_at(path: &Path) -> PrePushHookStatus {
+    if fs::symlink_metadata(path).is_err() {
         return PrePushHookStatus::Missing;
     }
-    match fs::read_to_string(&path) {
+    match fs::read_to_string(path) {
         Ok(content) if content.contains(MANAGED_MARKER) => PrePushHookStatus::Installed,
         _ => PrePushHookStatus::Unmanaged,
     }
 }
 
-pub fn install_pre_push_hook(repo: &GitRepo, force: bool) -> Result<HookInstallReport> {
-    let path = pre_push_hook_path(repo);
-    let already_managed = match fs::symlink_metadata(&path) {
-        Ok(_) => match fs::read_to_string(&path) {
+pub fn pre_push_hook_status(repo: &GitRepo) -> PrePushHookStatus {
+    hook_status_at(&pre_push_hook_path(repo))
+}
+
+pub fn pre_commit_hook_status(repo: &GitRepo) -> PrePushHookStatus {
+    hook_status_at(&pre_commit_hook_path(repo))
+}
+
+fn install_hook_at(path: &Path, shim: &str, name: &str, force: bool) -> Result<HookInstallReport> {
+    let already_managed = match fs::symlink_metadata(path) {
+        Ok(_) => match fs::read_to_string(path) {
             Ok(content) if content.contains(MANAGED_MARKER) => true,
             _ => {
                 if !force {
                     bail!(
-                        "pre-push hook already exists at {} and is not managed by git-mq (pass --force to overwrite)",
+                        "{name} hook already exists at {} and is not managed by git-mq (pass --force to overwrite)",
                         path.display()
                     );
                 }
@@ -80,9 +92,9 @@ pub fn install_pre_push_hook(repo: &GitRepo, force: bool) -> Result<HookInstallR
             .with_context(|| format!("failed to create hooks directory {}", parent.display()))?;
     }
 
-    fs::write(&path, PRE_PUSH_SHIM)
-        .with_context(|| format!("failed to write pre-push hook {}", path.display()))?;
-    set_executable(&path)?;
+    fs::write(path, shim)
+        .with_context(|| format!("failed to write {name} hook {}", path.display()))?;
+    set_executable(path)?;
 
     Ok(HookInstallReport {
         status: if already_managed {
@@ -94,28 +106,48 @@ pub fn install_pre_push_hook(repo: &GitRepo, force: bool) -> Result<HookInstallR
     })
 }
 
-pub fn uninstall_pre_push_hook(repo: &GitRepo) -> Result<HookInstallReport> {
-    let path = pre_push_hook_path(repo);
-    if fs::symlink_metadata(&path).is_err() {
+pub fn install_pre_push_hook(repo: &GitRepo, force: bool) -> Result<HookInstallReport> {
+    install_hook_at(&pre_push_hook_path(repo), PRE_PUSH_SHIM, "pre-push", force)
+}
+
+pub fn install_pre_commit_hook(repo: &GitRepo, force: bool) -> Result<HookInstallReport> {
+    install_hook_at(
+        &pre_commit_hook_path(repo),
+        PRE_COMMIT_SHIM,
+        "pre-commit",
+        force,
+    )
+}
+
+fn uninstall_hook_at(path: &Path, name: &str) -> Result<HookInstallReport> {
+    if fs::symlink_metadata(path).is_err() {
         return Ok(HookInstallReport {
             status: "not_installed".into(),
             path: path.display().to_string(),
         });
     }
-    let content = fs::read_to_string(&path).unwrap_or_default();
+    let content = fs::read_to_string(path).unwrap_or_default();
     if !content.contains(MANAGED_MARKER) {
         bail!(
-            "refusing to remove pre-push hook at {}: not managed by git-mq",
+            "refusing to remove {name} hook at {}: not managed by git-mq",
             path.display()
         );
     }
-    fs::remove_file(&path)
-        .with_context(|| format!("failed to remove pre-push hook {}", path.display()))?;
+    fs::remove_file(path)
+        .with_context(|| format!("failed to remove {name} hook {}", path.display()))?;
 
     Ok(HookInstallReport {
         status: "uninstalled".into(),
         path: path.display().to_string(),
     })
+}
+
+pub fn uninstall_pre_push_hook(repo: &GitRepo) -> Result<HookInstallReport> {
+    uninstall_hook_at(&pre_push_hook_path(repo), "pre-push")
+}
+
+pub fn uninstall_pre_commit_hook(repo: &GitRepo) -> Result<HookInstallReport> {
+    uninstall_hook_at(&pre_commit_hook_path(repo), "pre-commit")
 }
 
 /// Evaluate Git's `pre-push` hook stdin lines and return Allow or Block(message).
@@ -265,6 +297,55 @@ fn expected_mq_worktree_path(repo: &GitRepo, cfg: &MqConfig, paths: &MqPaths) ->
     } else {
         repo.root().join(&p)
     }
+}
+
+/// Evaluate Git's `pre-commit` hook and block automated agents from committing directly
+/// onto the target branch in the primary root checkout.
+pub fn evaluate_pre_commit(repo: &GitRepo) -> Result<PrePushDecision> {
+    evaluate_pre_commit_with_flags(repo, is_agent_env(), env_is_one("MQ_ALLOW_ROOT_COMMIT"))
+}
+
+pub fn evaluate_pre_commit_with_flags(
+    repo: &GitRepo,
+    is_agent: bool,
+    allow_override: bool,
+) -> Result<PrePushDecision> {
+    if allow_override || !is_agent {
+        return Ok(PrePushDecision::Allow);
+    }
+    // Linked worktrees (`git mq wt new`, `.git/mq/worktree`) have `.git` as a file, not a dir.
+    if !repo.root().join(".git").is_dir() {
+        return Ok(PrePushDecision::Allow);
+    }
+    let (_cfg, target_branch) = load_hook_config_and_target(repo, "origin")?;
+    let Ok(cur) = repo.current_branch() else {
+        // Detached HEAD commits are permitted.
+        return Ok(PrePushDecision::Allow);
+    };
+    if cur == target_branch {
+        return Ok(PrePushDecision::Block(format!(
+            "git-mq: agent commits directly on '{target_branch}' in the primary root checkout are blocked.\n\
+             Create a leased worktree instead: `git mq wt new <slug> --owner <agent>`\n\
+             (Or set `MQ_ALLOW_ROOT_COMMIT=1` to override intentionally.)"
+        )));
+    }
+    Ok(PrePushDecision::Allow)
+}
+
+fn is_agent_env() -> bool {
+    const VARS: &[&str] = &[
+        "ANTIGRAVITY_AGENT",
+        "MQ_SESSION",
+        "CODEX_CI",
+        "CODEX_THREAD_ID",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "GROK_CLI",
+        "CURSOR_AGENT",
+    ];
+    VARS.iter()
+        .any(|name| std::env::var(name).map(|v| !v.trim().is_empty()).unwrap_or(false))
+        || env_is_one("MQ_GUARD_ROOT_COMMIT")
 }
 
 fn env_is_one(name: &str) -> bool {

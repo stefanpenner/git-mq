@@ -92,6 +92,7 @@ impl TestRepo {
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
+        .env("PATH", path_with_test_bin())
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
@@ -1034,7 +1035,12 @@ run = "exit 0"
     git(&f.work, &["checkout", "main"]);
     fs::write(f.work.join("direct_root.txt"), "nope\n").unwrap();
     git(&f.work, &["add", "direct_root.txt"]);
-    git(&f.work, &["commit", "-m", "direct push attempt from root"]);
+    let (commit_rc, _, commit_err) = git_raw_with_env(
+        &f.work,
+        &["commit", "-m", "direct push attempt from root"],
+        &[("MQ_ALLOW_ROOT_COMMIT", "1")],
+    );
+    assert_eq!(commit_rc, 0, "setup commit failed: {commit_err}");
     let (code, _, stderr) = git_raw_with_env(&f.work, &["push", "origin", "main"], &[]);
     assert_ne!(code, 0, "direct push to origin main from root must be blocked");
     assert!(
@@ -1124,7 +1130,8 @@ run = "exit 0"
     git(&f.work, &["checkout", "main"]);
     fs::write(f.work.join("idle_bg.txt"), "1\n").unwrap();
     git(&f.work, &["add", "idle_bg.txt"]);
-    git(&f.work, &["commit", "-m", "idle break-glass"]);
+    let (c0, _, e0) = git_raw_with_env(&f.work, &["commit", "-m", "idle break-glass"], &[("MQ_ALLOW_ROOT_COMMIT", "1")]);
+    assert_eq!(c0, 0, "setup commit failed: {e0}");
     let (code1, _, err1) = git_raw_with_env(
         &f.work,
         &["push", "origin", "main"],
@@ -1141,7 +1148,8 @@ run = "exit 0"
 
     fs::write(f.work.join("during_drain.txt"), "2\n").unwrap();
     git(&f.work, &["add", "during_drain.txt"]);
-    git(&f.work, &["commit", "-m", "break-glass during active drain"]);
+    let (cd0, _, ed0) = git_raw_with_env(&f.work, &["commit", "-m", "break-glass during active drain"], &[("MQ_ALLOW_ROOT_COMMIT", "1")]);
+    assert_eq!(cd0, 0, "setup commit failed: {ed0}");
     let (code2, _, err2) = git_raw_with_env(
         &f.work,
         &["push", "origin", "main"],
@@ -1182,7 +1190,8 @@ run = "exit 0"
     git(&f.work, &["checkout", "main"]);
     fs::write(f.work.join("idle_ok.txt"), "ok\n").unwrap();
     git(&f.work, &["add", "idle_ok.txt"]);
-    git(&f.work, &["commit", "-m", "idle direct push"]);
+    let (ci0, _, ei0) = git_raw_with_env(&f.work, &["commit", "-m", "idle direct push"], &[("MQ_ALLOW_ROOT_COMMIT", "1")]);
+    assert_eq!(ci0, 0, "setup commit failed: {ei0}");
     let (c1, _, e1) = git_raw_with_env(&f.work, &["push", "origin", "main"], &[]);
     assert_eq!(c1, 0, "idle push must succeed under block_during_drain: {e1}");
     assert!(f.origin_files().iter().any(|p| p == "idle_ok.txt"));
@@ -1195,7 +1204,8 @@ run = "exit 0"
 
     fs::write(f.work.join("blocked_drain.txt"), "nope\n").unwrap();
     git(&f.work, &["add", "blocked_drain.txt"]);
-    git(&f.work, &["commit", "-m", "push while draining"]);
+    let (cb0, _, eb0) = git_raw_with_env(&f.work, &["commit", "-m", "push while draining"], &[("MQ_ALLOW_ROOT_COMMIT", "1")]);
+    assert_eq!(cb0, 0, "setup commit failed: {eb0}");
     let (c2, _, e2) = git_raw_with_env(&f.work, &["push", "origin", "main"], &[]);
     assert_ne!(c2, 0, "push during active drain must be blocked under block_during_drain");
     assert!(e2.contains("git mq submit"), "stderr={e2}");
@@ -1257,6 +1267,98 @@ target_branch = "main"
     let un2 = f.mq_json(&["hook", "uninstall"]);
     assert_eq!(un2["status"], "uninstalled");
     assert!(!hook_file.exists());
+}
+
+#[test]
+fn t36_pre_commit_hook_blocks_agent_root_target_allows_human_and_worktrees() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "auto"
+batch_size = 4
+
+[[gates]]
+name = "ok"
+run = "exit 0"
+"#,
+    );
+
+    let inst = f.mq_json(&["hook", "install"]);
+    assert_eq!(inst["status"], "installed");
+    assert_eq!(inst["pre_commit_status"], "installed");
+    let pre_commit_file = f.work.join(".git/hooks/pre-commit");
+    assert!(pre_commit_file.exists());
+
+    let doc = f.mq_json(&["doctor"]);
+    assert_eq!(doc["pre_commit_hook"], "installed");
+
+    git(&f.work, &["checkout", "main"]);
+    fs::write(f.work.join("agent_root.txt"), "blocked\n").unwrap();
+    git(&f.work, &["add", "agent_root.txt"]);
+
+    // 1. Agent commit directly on target branch in primary root checkout MUST be blocked.
+    let (agent_rc, _, agent_err) = git_raw_with_env(
+        &f.work,
+        &["commit", "-m", "agent commit on root main"],
+        &[("ANTIGRAVITY_AGENT", "1")],
+    );
+    assert_ne!(agent_rc, 0, "agent commit on root target must be blocked");
+    assert!(
+        agent_err.contains("git mq wt new"),
+        "rejection must suggest `git mq wt new`: {agent_err}"
+    );
+
+    // 2. Explicit MQ_ALLOW_ROOT_COMMIT=1 override succeeds.
+    let (override_rc, _, override_err) = git_raw_with_env(
+        &f.work,
+        &["commit", "-m", "override root commit"],
+        &[("ANTIGRAVITY_AGENT", "1"), ("MQ_ALLOW_ROOT_COMMIT", "1")],
+    );
+    assert_eq!(override_rc, 0, "override failed: {override_err}");
+
+    // 3. Human commit (all agent env vars cleared) succeeds on root target branch.
+    fs::write(f.work.join("human_root.txt"), "allowed\n").unwrap();
+    git(&f.work, &["add", "human_root.txt"]);
+    let mut human_cmd = Command::new("git");
+    human_cmd
+        .current_dir(&f.work)
+        .env("PATH", path_with_test_bin())
+        .args(["-c", "commit.gpgsign=false", "commit", "-m", "human commit"]);
+    for var in [
+        "ANTIGRAVITY_AGENT",
+        "MQ_SESSION",
+        "CODEX_CI",
+        "CODEX_THREAD_ID",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "GROK_CLI",
+        "CURSOR_AGENT",
+        "MQ_GUARD_ROOT_COMMIT",
+    ] {
+        human_cmd.env_remove(var);
+    }
+    let human_out = human_cmd.output().expect("run human git commit");
+    assert!(
+        human_out.status.success(),
+        "human root commit should pass: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+
+    // 4. Agent commit in a linked worktree succeeds even with ANTIGRAVITY_AGENT=1.
+    let wt = f._tmp.path().join("linked-agent-commit-wt");
+    git(
+        &f.work,
+        &["worktree", "add", "-b", "agent-feat", wt.to_str().unwrap(), "origin/main"],
+    );
+    fs::write(wt.join("wt_ok.txt"), "worktree ok\n").unwrap();
+    git(&wt, &["add", "wt_ok.txt"]);
+    let (wt_rc, _, wt_err) = git_raw_with_env(
+        &wt,
+        &["commit", "-m", "agent commit in linked worktree"],
+        &[("ANTIGRAVITY_AGENT", "1")],
+    );
+    assert_eq!(wt_rc, 0, "linked worktree agent commit failed: {wt_err}");
 }
 
 fn mq_in(dir: &Path, args: &[&str]) -> (i32, String, String) {

@@ -193,7 +193,7 @@ pub enum HookAction {
         #[arg(long)]
         force: bool,
     },
-    /// Remove the managed pre-push guard hook from <git-common-dir>/hooks/pre-push.
+    /// Remove the managed pre-push and pre-commit guard hooks from <git-common-dir>/hooks/.
     Uninstall,
     /// Evaluate a Git pre-push hook invocation (reads ref updates from stdin).
     PrePush {
@@ -202,6 +202,8 @@ pub enum HookAction {
         /// Remote URL passed by Git ($2).
         url: Option<String>,
     },
+    /// Evaluate a Git pre-commit hook invocation (blocks agent commits on root target branch).
+    PreCommit,
 }
 
 #[derive(Debug, Subcommand)]

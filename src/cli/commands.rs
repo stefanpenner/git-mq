@@ -16,8 +16,9 @@ use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
 use crate::engine::fixer::{run_fix, FixOptions, WatchGuard};
 use crate::engine::git::GitRepo;
 use crate::engine::hook::{
-    install_pre_push_hook, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
-    uninstall_pre_push_hook, PrePushDecision,
+    evaluate_pre_commit, install_pre_commit_hook, install_pre_push_hook, pre_commit_hook_path,
+    pre_commit_hook_status, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
+    uninstall_pre_commit_hook, uninstall_pre_push_hook, PrePushDecision, PrePushHookStatus,
 };
 use crate::engine::lock::MqPaths;
 use crate::engine::metrics::{self, MetricsEvent};
@@ -758,6 +759,8 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
     };
     let hook_status = pre_push_hook_status(repo);
     let hook_path = pre_push_hook_path(repo);
+    let pre_commit_status = pre_commit_hook_status(repo);
+    let pre_commit_path = pre_commit_hook_path(repo);
     let report = serde_json::json!({
         "ok": true,
         "repo_root": repo.root().display().to_string(),
@@ -773,15 +776,18 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
         "direct_push_policy": cfg.queue.direct_push,
         "pre_push_hook": hook_status,
         "pre_push_hook_path": hook_path.display().to_string(),
+        "pre_commit_hook": pre_commit_status,
+        "pre_commit_hook_path": pre_commit_path.display().to_string(),
     });
     emit(&report, json, || {
         format!(
-            "doctor OK: repo={} target={} gates={} trusted_cfg_on_target={} pre_push_hook={} direct_push={}",
+            "doctor OK: repo={} target={} gates={} trusted_cfg_on_target={} pre_push_hook={} pre_commit_hook={} direct_push={}",
             repo.root().display(),
             target_branch,
             cfg.gates.len(),
             trusted_cfg_on_target,
             hook_status.as_str(),
+            pre_commit_status.as_str(),
             cfg.queue.direct_push.as_str()
         )
     })?;
@@ -791,13 +797,49 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
 fn cmd_hook(repo: &GitRepo, paths: &MqPaths, action: HookAction, json: bool) -> Result<i32> {
     match action {
         HookAction::Install { force } => {
+            if !force && pre_push_hook_status(repo) != PrePushHookStatus::Unmanaged && pre_commit_hook_status(repo) == PrePushHookStatus::Unmanaged {
+                anyhow::bail!(
+                    "pre-commit hook already exists at {} and is not managed by git-mq (pass --force to overwrite)",
+                    pre_commit_hook_path(repo).display()
+                );
+            }
             let rep = install_pre_push_hook(repo, force)?;
-            emit(&rep, json, || format!("pre-push hook {}: {}", rep.status, rep.path))?;
+            let pre_commit = install_pre_commit_hook(repo, force)?;
+            let out = serde_json::json!({
+                "status": rep.status,
+                "path": rep.path,
+                "pre_commit_status": pre_commit.status,
+                "pre_commit_path": pre_commit.path,
+            });
+            emit(&out, json, || {
+                format!(
+                    "pre-push hook {}: {}; pre-commit hook {}: {}",
+                    rep.status, rep.path, pre_commit.status, pre_commit.path
+                )
+            })?;
             Ok(0)
         }
         HookAction::Uninstall => {
+            if pre_push_hook_status(repo) != PrePushHookStatus::Unmanaged && pre_commit_hook_status(repo) == PrePushHookStatus::Unmanaged {
+                anyhow::bail!(
+                    "refusing to remove pre-commit hook at {}: not managed by git-mq",
+                    pre_commit_hook_path(repo).display()
+                );
+            }
             let rep = uninstall_pre_push_hook(repo)?;
-            emit(&rep, json, || format!("pre-push hook {}: {}", rep.status, rep.path))?;
+            let pre_commit = uninstall_pre_commit_hook(repo)?;
+            let out = serde_json::json!({
+                "status": rep.status,
+                "path": rep.path,
+                "pre_commit_status": pre_commit.status,
+                "pre_commit_path": pre_commit.path,
+            });
+            emit(&out, json, || {
+                format!(
+                    "pre-push hook {}: {}; pre-commit hook {}: {}",
+                    rep.status, rep.path, pre_commit.status, pre_commit.path
+                )
+            })?;
             Ok(0)
         }
         HookAction::PrePush { remote, url } => {
@@ -809,6 +851,13 @@ fn cmd_hook(repo: &GitRepo, paths: &MqPaths, action: HookAction, json: bool) -> 
                 }
             }
         }
+        HookAction::PreCommit => match evaluate_pre_commit(repo)? {
+            PrePushDecision::Allow => Ok(0),
+            PrePushDecision::Block(msg) => {
+                eprintln!("{msg}");
+                Ok(1)
+            }
+        },
     }
 }
 
