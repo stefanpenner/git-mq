@@ -32,9 +32,11 @@
   <text x="524" y="24" text-anchor="middle" class="sans eyebrow">2. Local Host (git-mq · Warm Runner)</text>
   <text x="949" y="24" text-anchor="middle" class="sans eyebrow">3. Remote Services</text>
 
-  <!-- ==================== LEFT ZONE: AGENT WORKTREES (x=20..196, y=124..414) ==================== -->
-  <rect x="20" y="124" width="176" height="290" rx="12" fill="#161b22" stroke="#30363d"/>
-  <text x="34" y="146" class="sans eyebrow-sm" style="fill:#6e7681;">Parallel or Stacked</text>
+  <!-- ==================== LEFT ZONE: AGENT WORKTREES (x=20..196, y=112..414) ==================== -->
+  <rect x="20" y="112" width="176" height="302" rx="12" fill="#161b22" stroke="#30363d"/>
+  <g transform="translate(33,122) scale(0.88)"><path d="M2.2 4.2a1.4 1.4 0 0 1 1.4-1.4h3l1.3 1.5h4.5a1.4 1.4 0 0 1 1.4 1.4v5.8a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4Z" fill="none" stroke="#e6edf3" stroke-width="1.4" stroke-linejoin="round"/></g>
+  <text x="51" y="134" class="sans eyebrow-sm" style="fill:#e6edf3;">Worktrees</text>
+  <text x="34" y="149" class="sans small" style="fill:#6e7681;">parallel or stacked</text>
 
   <!-- Stacked worktree pills (y=158, 200, 242) -->
   <rect x="32" y="158" width="152" height="30" rx="6" fill="#0d1117" stroke="#30363d"/>

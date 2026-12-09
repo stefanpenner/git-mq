@@ -132,7 +132,7 @@ mod linux_agent {
     fn decode_hex(s: &str) -> Vec<u8> {
         let bytes = s.as_bytes();
         let mut out = Vec::with_capacity(bytes.len() / 2);
-        for pair in bytes.chunks_exact(2) {
+        for pair in bytes.as_chunks::<2>().0 {
             if let Ok(hex_str) = std::str::from_utf8(pair) {
                 if let Ok(b) = u8::from_str_radix(hex_str, 16) {
                     out.push(b);
