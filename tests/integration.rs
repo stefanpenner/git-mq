@@ -3788,3 +3788,62 @@ summary_format = "bazel_bep"
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
+
+#[test]
+fn t44_auto_drain_honors_coalesce_secs_and_batches_burst_submits() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+auto_drain = true
+coalesce_secs = 3
+
+[[gates]]
+name = "ok"
+run = "true"
+"#,
+    );
+
+    f.commit_branch("burst-a", &[("a.txt", "1\n")]);
+    f.commit_branch("burst-b", &[("b.txt", "1\n")]);
+    f.commit_branch("explicit-c", &[("c.txt", "1\n")]);
+
+    let s1 = f.mq_json(&["submit", "--branch", "burst-a", "--name", "burst-a"]);
+    assert_eq!(s1["auto_drain_spawned"], true, "{s1}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let _ = f.mq_json(&["submit", "--branch", "burst-b", "--name", "burst-b"]);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut landed_both = false;
+    while std::time::Instant::now() < deadline {
+        let st = f.mq_json(&["status"]);
+        if st["counts"]["landed"] == 2 {
+            landed_both = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(landed_both, "auto_drain with coalesce_secs did not land both items in time");
+
+    let stats = f.mq_json(&["stats"]);
+    assert_eq!(stats["history"]["batches"], 1, "expected 1 coalesced batch: {stats}");
+    assert_eq!(stats["history"]["landed"], 2, "{stats}");
+    assert!(stats["history"]["coalesce_waits"].as_u64().unwrap() >= 1, "{stats}");
+    assert!(stats["history"]["coalesce_hits"].as_u64().unwrap() >= 1, "{stats}");
+
+    // Verify manual `drain --once` still dispatches immediately without sleeping `coalesce_secs = 3`.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = f.mq_json(&["pause"]);
+    let _ = f.mq_json(&["submit", "--branch", "explicit-c", "--name", "explicit-c"]);
+    let _ = f.mq_json(&["resume"]);
+    let t0 = std::time::Instant::now();
+    let r = f.mq_json(&["drain", "--once"]);
+    assert_eq!(r["landed"].as_array().unwrap().len(), 1, "{r}");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(2000),
+        "manual `drain --once` unexpectedly slept coalesce_secs: {:?}",
+        t0.elapsed()
+    );
+}

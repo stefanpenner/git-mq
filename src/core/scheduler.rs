@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::core::state::{ItemState, QueueItem};
+use crate::core::state::{ItemState, Priority, QueueItem};
 use crate::engine::impact::{ImpactMode, ItemImpact};
 
 /// Result of inspecting the queue for the next runnable batch.
@@ -50,6 +50,72 @@ pub fn adaptive_batch_size(configured: usize, adaptive: bool, consecutive_failur
     }
     let shift = consecutive_failures.min(16);
     (base >> shift).max(1)
+}
+
+/// Decision on whether a single-item ready batch should pause briefly to coalesce incoming submits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoalesceDecision {
+    DispatchNow,
+    WaitSecs(u64),
+}
+
+/// Evaluate whether to sleep before dispatching a single-item batch.
+///
+/// Never sleeps when `High`/`Urgent` work is selected, when other ready items are already queued,
+/// when `eff_batch <= 1`, or when `allow_coalesce` / `coalesce_secs` disables waiting.
+pub fn decide_coalesce(
+    allow_coalesce: bool,
+    already_coalesced: bool,
+    coalesce_secs: u64,
+    eff_batch: usize,
+    plan: &SchedulePlan,
+    items: &[QueueItem],
+    now_secs: u64,
+) -> CoalesceDecision {
+    if !allow_coalesce
+        || already_coalesced
+        || coalesce_secs == 0
+        || eff_batch <= 1
+        || plan.batch.len() != 1
+        || plan.ready_count > 1
+    {
+        return CoalesceDecision::DispatchNow;
+    }
+    let Some(it) = items.iter().find(|i| i.id == plan.batch[0]) else {
+        return CoalesceDecision::DispatchNow;
+    };
+    if it.priority > Priority::Normal {
+        return CoalesceDecision::DispatchNow;
+    }
+    let age = now_secs.saturating_sub(it.submitted_at);
+    if age >= coalesce_secs {
+        CoalesceDecision::DispatchNow
+    } else {
+        CoalesceDecision::WaitSecs((coalesce_secs - age).min(coalesce_secs))
+    }
+}
+
+/// Return true if an active coalesce sleep should wake early (paused, queue empty, batch full,
+/// or a `High`/`Urgent` item became runnable).
+pub fn coalesce_should_wake_early(
+    paused: bool,
+    eff_batch: usize,
+    items: &[QueueItem],
+    leases: &LeaseDepContext,
+) -> bool {
+    if paused {
+        return true;
+    }
+    let plan = select_batch_with_leases(items, eff_batch.max(1), leases);
+    if plan.batch.is_empty() || plan.ready_count >= eff_batch.max(1) {
+        return true;
+    }
+    plan.batch.iter().any(|id| {
+        items
+            .iter()
+            .find(|it| &it.id == id)
+            .is_some_and(|it| it.priority > Priority::Normal)
+    })
 }
 
 /// Resolution context mapping workspace/lease names in `after` to live queue items or lease states.
@@ -1033,5 +1099,60 @@ mod tests {
         let policy = ImpactSchedulePolicy::default();
         let plan = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
         assert_eq!(plan.batch, vec!["upstream", "downstream"]);
+    }
+
+    #[test]
+    fn coalesce_decision_and_early_wakeup_behave_cleanly() {
+        let solo = vec![mk("s1", Priority::Normal, 100, &[], ItemState::Queued)];
+        let plan_solo = select_batch(&solo, 4);
+        assert_eq!(
+            decide_coalesce(true, false, 10, 4, &plan_solo, &solo, 103),
+            CoalesceDecision::WaitSecs(7)
+        );
+        assert_eq!(
+            decide_coalesce(false, false, 10, 4, &plan_solo, &solo, 103),
+            CoalesceDecision::DispatchNow
+        );
+        assert_eq!(
+            decide_coalesce(true, true, 10, 4, &plan_solo, &solo, 103),
+            CoalesceDecision::DispatchNow
+        );
+        assert_eq!(
+            decide_coalesce(true, false, 10, 1, &plan_solo, &solo, 103),
+            CoalesceDecision::DispatchNow
+        );
+        assert_eq!(
+            decide_coalesce(true, false, 10, 4, &plan_solo, &solo, 110),
+            CoalesceDecision::DispatchNow
+        );
+
+        let high = vec![mk("h1", Priority::High, 100, &[], ItemState::Queued)];
+        let plan_high = select_batch(&high, 4);
+        assert_eq!(
+            decide_coalesce(true, false, 10, 4, &plan_high, &high, 100),
+            CoalesceDecision::DispatchNow
+        );
+
+        let two = vec![
+            mk("s1", Priority::Normal, 100, &[], ItemState::Queued),
+            mk("s2", Priority::Normal, 101, &[], ItemState::Queued),
+        ];
+        let leases = LeaseDepContext::default();
+        assert!(!coalesce_should_wake_early(false, 4, &two, &leases));
+        assert!(coalesce_should_wake_early(true, 4, &two, &leases));
+
+        let four = vec![
+            mk("s1", Priority::Normal, 100, &[], ItemState::Queued),
+            mk("s2", Priority::Normal, 101, &[], ItemState::Queued),
+            mk("s3", Priority::Normal, 102, &[], ItemState::Queued),
+            mk("s4", Priority::Normal, 103, &[], ItemState::Queued),
+        ];
+        assert!(coalesce_should_wake_early(false, 4, &four, &leases));
+
+        let with_high = vec![
+            mk("s1", Priority::Normal, 100, &[], ItemState::Queued),
+            mk("h1", Priority::Urgent, 102, &[], ItemState::Queued),
+        ];
+        assert!(coalesce_should_wake_early(false, 4, &with_high, &leases));
     }
 }

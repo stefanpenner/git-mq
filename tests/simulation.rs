@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use git_mq::core::bisect::{run_bisect_with_plan, BatchCheck, BisectDecision, BisectMode};
 use git_mq::core::scheduler::{
-    select_batch_with_impact, select_batch_with_leases, ImpactSchedulePolicy, LeaseDepContext,
+    coalesce_should_wake_early, decide_coalesce, select_batch_with_impact,
+    select_batch_with_leases, CoalesceDecision, ImpactSchedulePolicy, LeaseDepContext,
 };
 use git_mq::core::state::{ItemState, Priority, QuarantineReason, QueueItem};
 use git_mq::engine::impact::{BarrierClass, ImpactMode, ItemImpact};
@@ -45,6 +46,10 @@ struct SimMetrics {
     barrier_batches: usize,
     scoped_batches: usize,
     makespan_secs: u64,
+    coalesce_waits: usize,
+    coalesce_hits: usize,
+    total_coalesce_secs: u64,
+    avg_batch_size: f64,
 }
 
 impl SimMetrics {
@@ -101,12 +106,29 @@ fn mk_item(spec: &SimSpec) -> QueueItem {
     }
 }
 
+struct SimConfig {
+    max_batch: usize,
+    policy: Option<ImpactSchedulePolicy>,
+    coalesce_secs: u64,
+    allow_coalesce: bool,
+    initial_now: Option<u64>,
+}
+
 fn run_simulation(
     specs: &[SimSpec],
     max_batch: usize,
     policy: Option<ImpactSchedulePolicy>,
 ) -> SimMetrics {
-    run_simulation_from(specs, max_batch, policy, None)
+    run_simulation_with_config(
+        specs,
+        &SimConfig {
+            max_batch,
+            policy,
+            coalesce_secs: 0,
+            allow_coalesce: false,
+            initial_now: None,
+        },
+    )
 }
 
 fn run_simulation_from(
@@ -115,6 +137,20 @@ fn run_simulation_from(
     policy: Option<ImpactSchedulePolicy>,
     initial_now: Option<u64>,
 ) -> SimMetrics {
+    run_simulation_with_config(
+        specs,
+        &SimConfig {
+            max_batch,
+            policy,
+            coalesce_secs: 0,
+            allow_coalesce: false,
+            initial_now,
+        },
+    )
+}
+
+fn run_simulation_with_config(specs: &[SimSpec], sim_cfg: &SimConfig) -> SimMetrics {
+    let max_batch = sim_cfg.max_batch;
     let spec_by_id: HashMap<&str, &SimSpec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
     let mut impacts: HashMap<String, ItemImpact> = HashMap::new();
     for s in specs {
@@ -126,12 +162,18 @@ fn run_simulation_from(
     let mut active_items: Vec<QueueItem> = Vec::new();
     let mut arrival_idx = 0usize;
 
-    let mut now_secs: u64 = initial_now
+    let mut now_secs: u64 = sim_cfg
+        .initial_now
         .unwrap_or_else(|| pending_arrivals.first().map(|s| s.submitted_at).unwrap_or(0));
     let mut total_compute_secs = 0.0f64;
     let mut total_verify_calls = 0usize;
     let mut barrier_batches = 0usize;
     let mut scoped_batches = 0usize;
+    let mut total_batches = 0usize;
+    let mut total_items_batched = 0usize;
+    let mut coalesce_waits = 0usize;
+    let mut coalesce_hits = 0usize;
+    let mut total_coalesce_secs = 0u64;
     let mut landed_order: Vec<String> = Vec::new();
     let mut landed_at: HashMap<String, u64> = HashMap::new();
     let mut quarantined: HashSet<String> = HashSet::new();
@@ -145,17 +187,11 @@ fn run_simulation_from(
         }
 
         let leases = LeaseDepContext::default();
-        let plan = match policy {
-            Some(ref pol) => select_batch_with_impact(
-                &active_items,
-                max_batch,
-                &leases,
-                &impacts,
-                pol,
-                now_secs,
-            ),
-            None => select_batch_with_leases(&active_items, max_batch, &leases),
+        let select_now = |items: &[QueueItem], t: u64| match sim_cfg.policy {
+            Some(ref pol) => select_batch_with_impact(items, max_batch, &leases, &impacts, pol, t),
+            None => select_batch_with_leases(items, max_batch, &leases),
         };
+        let mut plan = select_now(&active_items, now_secs);
 
         if plan.batch.is_empty() {
             if arrival_idx < pending_arrivals.len() {
@@ -163,6 +199,43 @@ fn run_simulation_from(
                 continue;
             }
             break;
+        }
+
+        let mut waited_here = false;
+        if let CoalesceDecision::WaitSecs(wait_secs) = decide_coalesce(
+            sim_cfg.allow_coalesce,
+            false,
+            sim_cfg.coalesce_secs,
+            max_batch,
+            &plan,
+            &active_items,
+            now_secs,
+        ) {
+            waited_here = true;
+            coalesce_waits += 1;
+            let target_t = now_secs + wait_secs;
+            while now_secs < target_t {
+                now_secs += 1;
+                total_coalesce_secs += 1;
+                while arrival_idx < pending_arrivals.len()
+                    && pending_arrivals[arrival_idx].submitted_at <= now_secs
+                {
+                    active_items.push(mk_item(&pending_arrivals[arrival_idx]));
+                    arrival_idx += 1;
+                }
+                if coalesce_should_wake_early(false, max_batch, &active_items, &leases) {
+                    break;
+                }
+            }
+            plan = select_now(&active_items, now_secs);
+            if plan.batch.is_empty() {
+                continue;
+            }
+        }
+        total_batches += 1;
+        total_items_batched += plan.batch.len();
+        if waited_here && plan.batch.len() > 1 {
+            coalesce_hits += 1;
         }
 
         let batch_items: Vec<QueueItem> = plan
@@ -373,6 +446,10 @@ fn run_simulation_from(
         barrier_batches,
         scoped_batches,
         makespan_secs: now_secs,
+        coalesce_waits,
+        coalesce_hits,
+        total_coalesce_secs,
+        avg_batch_size: total_items_batched as f64 / total_batches.max(1) as f64,
     }
 }
 
@@ -606,5 +683,308 @@ fn sim5_stochastic_50_commit_mixed_workload_with_stacks_and_failures() {
         "mixed workload compute regressed: fifo={}s vs auto={}s",
         fifo.total_compute_secs,
         auto.total_compute_secs
+    );
+}
+
+#[test]
+fn sim6_auto_drain_coalesce_batches_burst_and_cuts_rbe_compute() {
+    let heavy: Vec<String> = (0..20).map(|t| format!("//heavy:t{t}")).collect();
+    let mut specs = Vec::new();
+    // 3 bursts of 4 commits spaced 2s apart inside each burst, 300s between bursts.
+    for burst in 0..3 {
+        let base_t = (burst as u64) * 300;
+        for j in 0..4 {
+            specs.push(SimSpec {
+                id: format!("b{burst}-c{j}"),
+                priority: Priority::Normal,
+                after: Vec::new(),
+                submitted_at: base_t + (j as u64) * 2,
+                impact: ItemImpact {
+                    mode: ImpactMode::Scoped,
+                    barrier_class: BarrierClass::None,
+                    reason: None,
+                    affected: heavy.clone(),
+                    verify: heavy.clone(),
+                },
+                fail_targets: Vec::new(),
+            });
+        }
+    }
+
+    let no_coalesce = run_simulation_with_config(
+        &specs,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 0,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+    let with_coalesce = run_simulation_with_config(
+        &specs,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 10,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+
+    assert_eq!(no_coalesce.coalesce_hits, 0);
+    assert!(with_coalesce.coalesce_hits >= 3, "hits={}", with_coalesce.coalesce_hits);
+    assert!(
+        with_coalesce.avg_batch_size >= 3.0 && with_coalesce.avg_batch_size > no_coalesce.avg_batch_size,
+        "avg_batch_size: no={} with={}",
+        no_coalesce.avg_batch_size,
+        with_coalesce.avg_batch_size
+    );
+    assert!(
+        with_coalesce.total_compute_secs <= no_coalesce.total_compute_secs * 0.70,
+        "compute: no={}s vs with={}s",
+        no_coalesce.total_compute_secs,
+        with_coalesce.total_compute_secs
+    );
+    assert!(with_coalesce.makespan_secs <= no_coalesce.makespan_secs);
+}
+
+#[test]
+fn sim7_coalesce_enables_fast_lane_jump_ahead_of_just_submitted_barrier() {
+    let specs = vec![
+        SimSpec {
+            id: "barrier".into(),
+            priority: Priority::Normal,
+            after: Vec::new(),
+            submitted_at: 0,
+            impact: barrier(),
+            fail_targets: Vec::new(),
+        },
+        SimSpec {
+            id: "site".into(),
+            priority: Priority::Normal,
+            after: Vec::new(),
+            submitted_at: 4,
+            impact: scoped(&["//site:smoke"]),
+            fail_targets: Vec::new(),
+        },
+    ];
+
+    let no_coalesce = run_simulation_with_config(
+        &specs,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 0,
+            allow_coalesce: false,
+            initial_now: None,
+        },
+    );
+    let with_coalesce = run_simulation_with_config(
+        &specs,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 10,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+
+    let site_wait_no = no_coalesce.landed_at["site"] - 4;
+    let site_wait_with = with_coalesce.landed_at["site"] - 4;
+    assert!(site_wait_no >= 170, "expected site stuck behind barrier: {site_wait_no}s");
+    assert!(
+        site_wait_with <= 25 && site_wait_with * 6 <= site_wait_no,
+        "expected fast-lane jump via coalesce: no={site_wait_no}s vs with={site_wait_with}s"
+    );
+    assert_eq!(with_coalesce.landed_order, vec!["site", "barrier"]);
+}
+
+#[test]
+fn sim8_coalesce_early_wakeup_and_priority_bypass() {
+    // (a) Solo High priority skips coalesce wait completely.
+    let solo_high = vec![SimSpec {
+        id: "urgent".into(),
+        priority: Priority::High,
+        after: Vec::new(),
+        submitted_at: 0,
+        impact: scoped(&["//site:smoke"]),
+        fail_targets: Vec::new(),
+    }];
+    let m_high = run_simulation_with_config(
+        &solo_high,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 10,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+    assert_eq!(m_high.coalesce_waits, 0);
+    assert_eq!(m_high.total_coalesce_secs, 0);
+
+    // (b) 4 Normal commits fill batch by t=3 -> early wakeup before full 10s wait.
+    let burst_4: Vec<SimSpec> = (0..4)
+        .map(|i| SimSpec {
+            id: format!("n-{i}"),
+            priority: Priority::Normal,
+            after: Vec::new(),
+            submitted_at: i as u64,
+            impact: scoped(&["//site:smoke"]),
+            fail_targets: Vec::new(),
+        })
+        .collect();
+    let m_full = run_simulation_with_config(
+        &burst_4,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 10,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+    assert_eq!(m_full.coalesce_hits, 1);
+    assert!(
+        m_full.total_coalesce_secs <= 4,
+        "expected early wakeup once batch full: slept {}s",
+        m_full.total_coalesce_secs
+    );
+
+    // (c) High commit arriving at t=2 wakes Normal commit early.
+    let preempt = vec![
+        SimSpec {
+            id: "n0".into(),
+            priority: Priority::Normal,
+            after: Vec::new(),
+            submitted_at: 0,
+            impact: scoped(&["//site:smoke"]),
+            fail_targets: Vec::new(),
+        },
+        SimSpec {
+            id: "h1".into(),
+            priority: Priority::High,
+            after: Vec::new(),
+            submitted_at: 2,
+            impact: scoped(&["//site:smoke"]),
+            fail_targets: Vec::new(),
+        },
+    ];
+    let m_preempt = run_simulation_with_config(
+        &preempt,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 10,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+    assert!(
+        m_preempt.total_coalesce_secs <= 3,
+        "expected early wakeup on High arrival: slept {}s",
+        m_preempt.total_coalesce_secs
+    );
+    assert_eq!(m_preempt.landed_order.len(), 2);
+}
+
+#[test]
+fn sim9_coalesce_mixed_sc_rs_burst_workload_with_failures() {
+    let mut rng = XorShift64(0xC0A1_E5CE_5C25_2026);
+    let mut specs: Vec<SimSpec> = Vec::with_capacity(30);
+
+    let scoped_pools = [
+        vec!["//site:smoke"],
+        vec!["//docs:lint", "//docs:links"],
+        vec!["//app:ui", "//app:audio"],
+        vec!["//core:mmu", "//core:jit", "//core:host", "//core:gpu"],
+    ];
+
+    let mut cur_t = 0u64;
+    let mut idx = 0usize;
+    while idx < 30 {
+        let burst_sz = (1 + rng.next_usize(4)).min(30 - idx);
+        for _ in 0..burst_sz {
+            let after = if idx > 0 && rng.next_usize(5) == 0 {
+                let p = rng.next_usize(idx);
+                vec![format!("sc-{p}")]
+            } else {
+                Vec::new()
+            };
+            let roll = rng.next_usize(100);
+            let impact = if roll < 10 {
+                barrier()
+            } else if roll < 25 {
+                scoped(&["//site:smoke"])
+            } else {
+                let pool = &scoped_pools[rng.next_usize(scoped_pools.len())];
+                scoped(pool)
+            };
+            let fail_targets = if rng.next_usize(10) == 0 {
+                match impact.mode {
+                    ImpactMode::Barrier => vec!["BARRIER".into()],
+                    ImpactMode::Scoped => vec![impact.verify[0].clone()],
+                }
+            } else {
+                Vec::new()
+            };
+            specs.push(SimSpec {
+                id: format!("sc-{idx}"),
+                priority: Priority::Normal,
+                after,
+                submitted_at: cur_t,
+                impact,
+                fail_targets,
+            });
+            idx += 1;
+            cur_t += 2 + (rng.next_usize(5) as u64);
+        }
+        cur_t += 120;
+    }
+
+    let no_c = run_simulation_with_config(
+        &specs,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 0,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+    let with_c = run_simulation_with_config(
+        &specs,
+        &SimConfig {
+            max_batch: 4,
+            policy: Some(ImpactSchedulePolicy::default()),
+            coalesce_secs: 10,
+            allow_coalesce: true,
+            initial_now: None,
+        },
+    );
+
+    assert_eq!(with_c.quarantined, no_c.quarantined);
+    assert_eq!(with_c.held, no_c.held);
+    assert_eq!(with_c.landed_order.len(), no_c.landed_order.len());
+    assert!(with_c.coalesce_hits > 0, "expected coalesce_hits > 0");
+    assert!(
+        with_c.avg_batch_size > no_c.avg_batch_size,
+        "expected larger batches: no={} vs with={}",
+        no_c.avg_batch_size,
+        with_c.avg_batch_size
+    );
+    assert!(
+        with_c.total_verify_calls <= no_c.total_verify_calls,
+        "verify calls: no={} vs with={}",
+        no_c.total_verify_calls,
+        with_c.total_verify_calls
+    );
+    assert!(
+        with_c.total_compute_secs <= no_c.total_compute_secs,
+        "compute secs: no={} vs with={}",
+        no_c.total_compute_secs,
+        with_c.total_compute_secs
     );
 }

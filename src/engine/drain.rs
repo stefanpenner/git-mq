@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use crate::core::bisect::{run_bisect_with_plan, BatchCheck, BisectDecision};
 use crate::core::scheduler::{
-    adaptive_batch_size, select_batch_with_impact, select_batch_with_leases, ImpactSchedulePolicy,
-    LeaseDepContext,
+    adaptive_batch_size, coalesce_should_wake_early, decide_coalesce, select_batch_with_impact,
+    select_batch_with_leases, CoalesceDecision, ImpactSchedulePolicy, LeaseDepContext,
 };
 use crate::core::state::{
     ActiveBatch, BisectNode, GateProgress, ItemState, Priority, QuarantineReason, QueueItem,
@@ -27,6 +27,7 @@ use crate::engine::wt;
 #[derive(Debug, Clone, Default)]
 pub struct DrainOptions {
     pub once: bool,
+    pub allow_coalesce: bool,
     pub push: bool,
     pub batch_size: Option<usize>,
     pub verify_cmd: Option<String>,
@@ -105,7 +106,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
     let mut coalesce_slept_secs = 0.0f64;
     let mut max_logs = boot_cfg.queue.max_logs;
 
-    for _attempt in 0..4 {
+    let mut push_attempts = 0usize;
+    while push_attempts < 4 {
         let mut base_sha = match remote.as_deref() {
             Some(rem) => repo.fetch_queue_and_target(
                 rem,
@@ -183,7 +185,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         // reconcile external queue refs, select the next batch, and mark ONLY selected items Testing.
         enum Phase1 {
             Paused(u64, String),
-            Coalesce(u64),
+            Coalesce { wait_secs: u64, eff_batch: usize },
             Empty,
             Batch { batch_number: u64, batch_items: Vec<QueueItem> },
         }
@@ -269,20 +271,20 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 return Ok(Phase1::Empty);
             }
 
-            if !opts.once
-                && !coalesced
-                && cfg.queue.coalesce_secs > 0
-                && plan.batch.len() == 1
-                && plan.ready_count <= 1
-            {
-                if let Some(it) = state.items.iter().find(|i| i.id == plan.batch[0]) {
-                    let age = now_unix().saturating_sub(it.submitted_at);
-                    if age < cfg.queue.coalesce_secs {
-                        let wait_secs = (cfg.queue.coalesce_secs - age).min(cfg.queue.coalesce_secs);
-                        state.active_batch = None;
-                        return Ok(Phase1::Coalesce(wait_secs));
-                    }
-                }
+            if let CoalesceDecision::WaitSecs(wait_secs) = decide_coalesce(
+                opts.allow_coalesce,
+                coalesced,
+                cfg.queue.coalesce_secs,
+                eff_batch,
+                &plan,
+                &state.items,
+                now_unix(),
+            ) {
+                state.active_batch = None;
+                return Ok(Phase1::Coalesce {
+                    wait_secs,
+                    eff_batch,
+                });
             }
 
             state.batch_counter += 1;
@@ -346,10 +348,23 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     next_action,
                 });
             }
-            Phase1::Coalesce(wait_secs) => {
+            Phase1::Coalesce {
+                wait_secs,
+                eff_batch,
+            } => {
                 coalesced = true;
                 let cw = std::time::Instant::now();
-                std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+                let deadline = cw + std::time::Duration::from_secs(wait_secs);
+                while std::time::Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    std::thread::sleep(rem.min(std::time::Duration::from_millis(250)));
+                    let snap = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
+                    let snap_leases = wt::build_lease_dep_context(paths, &snap.items);
+                    if coalesce_should_wake_early(snap.paused, eff_batch, &snap.items, &snap_leases)
+                    {
+                        break;
+                    }
+                }
                 coalesce_slept_secs += cw.elapsed().as_secs_f64();
                 continue;
             }
@@ -665,6 +680,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         coalesce_slept_secs = 0.0;
 
         if stale_lease_hit {
+            push_attempts += 1;
             continue;
         }
         break;

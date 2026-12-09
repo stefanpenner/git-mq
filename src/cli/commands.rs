@@ -322,6 +322,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
 fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Result<i32> {
     let opts = DrainOptions {
         once: args.once,
+        allow_coalesce: !args.once || args.until_empty,
         push: args.push,
         batch_size: args.batch_size,
         verify_cmd: args.verify_cmd,
