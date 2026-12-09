@@ -4,6 +4,12 @@ target_branch = "main"
 batch_size = 4
 adaptive_batch = true
 push_policy = "auto"
+auto_drain = true
+poll_secs = 10
+
+[worktrees]
+dir = ".worktrees"
+default_ttl_secs = 1800
 
 [[gates]]
 name = "clippy"
