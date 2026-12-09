@@ -1,8 +1,8 @@
 use anyhow::{bail, Result};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
-use crate::core::bisect::{run_bisect, BatchCheck};
+use crate::core::bisect::{run_bisect_with_plan, BatchCheck, BisectDecision};
 use crate::core::scheduler::{adaptive_batch_size, select_batch_with_leases, LeaseDepContext};
 use crate::core::state::{
     ActiveBatch, BisectNode, GateProgress, ItemState, Priority, QuarantineReason, QueueItem,
@@ -11,8 +11,9 @@ use crate::core::state::{
 use crate::engine::config::{load_trusted_config, MqConfig};
 use crate::engine::daemon::{load_state, now_unix, quarantine_item, record_landed, update_state};
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
+use crate::engine::impact::{analyze_batch, are_independent, ImpactMode, ItemImpact};
 use crate::engine::lock::{DrainLock, MqPaths};
-use crate::engine::runner::run_gates;
+use crate::engine::runner::{run_gates_with_context, GateRunContext};
 use crate::engine::wt;
 
 /// Options for `git mq drain`.
@@ -50,6 +51,8 @@ pub struct BatchFailDetail {
     pub tail: String,
     pub log_path: String,
     pub base_sha: String,
+    pub failed_targets: Vec<String>,
+    pub passed_targets: Vec<String>,
 }
 
 /// Resolve whether remote sync should be used for the target branch (`origin/main`).
@@ -271,10 +274,37 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         let allow_push = cfg.queue.push_policy != "approve" || opts.push;
         let mut quarantined_in_bisect: HashSet<String> = HashSet::new();
 
+        let (item_paths_map, batch_impact_map) = if let Some(ref impact_cfg) = cfg.impact {
+            let _ = repo.prepare_warm_worktree(&wt_path, &base_sha);
+            let mut pmap: HashMap<String, Vec<String>> = HashMap::with_capacity(batch_items.len());
+            let mut changes: Vec<(String, Vec<String>)> = Vec::with_capacity(batch_items.len());
+            for it in &batch_items {
+                let paths_changed = item_changed_paths(repo, &wt_path, &base_sha, it);
+                pmap.insert(it.id.clone(), paths_changed.clone());
+                changes.push((it.id.clone(), paths_changed));
+            }
+            let imap = analyze_batch(impact_cfg, &wt_path, &base_sha, &changes);
+            let _ = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
+                for (id, imp) in &imap {
+                    if let Some(rec) = state.items.iter_mut().find(|i| &i.id == id) {
+                        rec.impact = Some(imp.summary());
+                    }
+                }
+                Ok(())
+            });
+            (pmap, imap)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
+        let bisect_lease_ctx = wt::build_lease_dep_context(
+            paths,
+            &load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size).items,
+        );
+
         // Phase 2 (NO StateLock held across slow git/build/test/push I/O!):
         // Concurrent submits, pause/resume, and cancels proceed in milliseconds.
         let batch_started = std::time::Instant::now();
-        let outcome = run_bisect(
+        let outcome = run_bisect_with_plan(
             &batch_items,
             cfg.queue.bisect_mode(),
             &|it| it.id.clone(),
@@ -327,6 +357,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                                 tail: stderr,
                                 log_path: String::new(),
                                 base_sha: base_sha.clone(),
+                                failed_targets: Vec::new(),
+                                passed_targets: Vec::new(),
                             });
                         }
                         Err(e) => {
@@ -336,7 +368,21 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 }
 
                 let changed = repo.changed_paths(&wt_path, &base_sha, &candidate_sha).unwrap_or_default();
-                let dag = match run_gates(&trusted_cfg.gates, &wt_path, &paths.logs_dir, &paths.current_log, batch_number, &changed) {
+                let (verify_mode, scoped_targets_vec, full_targets_vec) =
+                    resolve_sub_gate_scope(sub, trusted_cfg.impact.as_ref(), &batch_impact_map);
+                let dag = match run_gates_with_context(
+                    &trusted_cfg.gates,
+                    &wt_path,
+                    &paths.logs_dir,
+                    &paths.current_log,
+                    &GateRunContext {
+                        batch_number,
+                        changed_paths: &changed,
+                        verify_mode,
+                        scoped_targets: scoped_targets_vec.as_deref(),
+                        full_targets: full_targets_vec.as_deref(),
+                    },
+                ) {
                     Ok(d) => d,
                     Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", e.to_string(), &base_sha),
                 };
@@ -370,6 +416,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                         tail: fg.tail,
                         log_path: fg.log_path.display().to_string(),
                         base_sha: base_sha.clone(),
+                        failed_targets: fg.failed_targets,
+                        passed_targets: fg.passed_targets,
                     });
                 }
 
@@ -413,6 +461,15 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     }
                     Err(e) => fail_simple(QuarantineReason::Unknown, "push", e.to_string(), &base_sha),
                 }
+            },
+            &mut |sub: &[QueueItem], fail: &BatchFailDetail| {
+                advise_split_by_impact(
+                    sub,
+                    fail,
+                    &item_paths_map,
+                    &batch_impact_map,
+                    &bisect_lease_ctx,
+                )
             },
         );
 
@@ -509,7 +566,160 @@ fn fail_simple(reason: QuarantineReason, gate: &str, summary: String, base_sha: 
         tail: String::new(),
         log_path: String::new(),
         base_sha: base_sha.to_string(),
+        failed_targets: Vec::new(),
+        passed_targets: Vec::new(),
     })
+}
+
+fn item_changed_paths(repo: &GitRepo, wt_path: &std::path::Path, target_base_sha: &str, item: &QueueItem) -> Vec<String> {
+    if let Some(ref b) = item.base_sha {
+        if let Ok(p) = repo.changed_paths(wt_path, b, &item.sha) {
+            return p;
+        }
+    }
+    let spec = format!("{target_base_sha}...{}", item.sha);
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args(["diff", "--name-only", &spec])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            return String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_sub_gate_scope(
+    sub: &[QueueItem],
+    impact_cfg: Option<&crate::engine::config::ImpactConfig>,
+    batch_impact_map: &HashMap<String, ItemImpact>,
+) -> (&'static str, Option<Vec<String>>, Option<Vec<String>>) {
+    let Some(cfg) = impact_cfg else {
+        return ("full", None, None);
+    };
+    let full_targets = Some(cfg.effective_universe());
+    if batch_impact_map.is_empty() || sub.is_empty() {
+        return ("full", None, full_targets);
+    }
+    let mut union = BTreeSet::new();
+    for item in sub {
+        let Some(imp) = batch_impact_map.get(&item.id) else {
+            return ("full", None, full_targets);
+        };
+        if imp.mode == ImpactMode::Barrier {
+            return ("full", None, full_targets);
+        }
+        for t in &imp.verify {
+            union.insert(t.clone());
+        }
+    }
+    ("scoped", Some(union.into_iter().collect()), full_targets)
+}
+
+fn advise_split_by_impact(
+    sub: &[QueueItem],
+    fail: &BatchFailDetail,
+    item_paths: &HashMap<String, Vec<String>>,
+    impact_map: &HashMap<String, ItemImpact>,
+    lease_ctx: &LeaseDepContext,
+) -> BisectDecision<QueueItem, BatchFailDetail> {
+    if sub.len() <= 1 || fail.failed_targets.is_empty() || impact_map.is_empty() {
+        return BisectDecision::Default;
+    }
+
+    let failed_set: HashSet<&str> = fail.failed_targets.iter().map(String::as_str).collect();
+    let mut suspects: HashSet<String> = HashSet::new();
+
+    for item in sub {
+        let Some(imp) = impact_map.get(&item.id) else {
+            return BisectDecision::Default;
+        };
+        if imp.mode == ImpactMode::Barrier
+            || imp.affected.iter().any(|t| failed_set.contains(t.as_str()))
+            || imp.verify.iter().any(|t| failed_set.contains(t.as_str()))
+        {
+            suspects.insert(item.id.clone());
+        }
+    }
+
+    // Expand suspects transitively across shared paths and `--after` dependency chains.
+    loop {
+        let mut changed = false;
+        let suspect_paths: HashSet<&str> = sub
+            .iter()
+            .filter(|i| suspects.contains(&i.id))
+            .flat_map(|i| item_paths.get(&i.id).into_iter().flatten())
+            .map(String::as_str)
+            .collect();
+
+        for item in sub {
+            if suspects.contains(&item.id) {
+                continue;
+            }
+            let shares_path = item_paths
+                .get(&item.id)
+                .is_some_and(|ps| ps.iter().any(|p| suspect_paths.contains(p.as_str())));
+            let depends_on_suspect = item
+                .after
+                .iter()
+                .any(|d| suspects.contains(lease_ctx.resolve_id(d)));
+            let suspect_depends_on_me = sub.iter().any(|other| {
+                suspects.contains(&other.id)
+                    && other
+                        .after
+                        .iter()
+                        .any(|d| lease_ctx.resolve_id(d) == item.id)
+            });
+            if shares_path || depends_on_suspect || suspect_depends_on_me {
+                suspects.insert(item.id.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut innocent = Vec::new();
+    let mut culprit_list = Vec::new();
+    for item in sub {
+        if suspects.contains(&item.id) {
+            culprit_list.push(item.clone());
+        } else {
+            innocent.push(item.clone());
+        }
+    }
+
+    if innocent.is_empty() || culprit_list.is_empty() {
+        return BisectDecision::Default;
+    }
+
+    if culprit_list.len() == 1 {
+        let culprit = &culprit_list[0];
+        if let (Some(c_imp), Some(c_paths)) = (impact_map.get(&culprit.id), item_paths.get(&culprit.id)) {
+            let all_disjoint = innocent.iter().all(|inn| {
+                match (impact_map.get(&inn.id), item_paths.get(&inn.id)) {
+                    (Some(i_imp), Some(i_paths)) => are_independent(i_paths, i_imp, c_paths, c_imp),
+                    _ => false,
+                }
+            });
+            if all_disjoint {
+                return BisectDecision::QuarantineAndTestRest {
+                    quarantined: vec![(culprit.clone(), fail.clone())],
+                    rest: innocent,
+                };
+            }
+        }
+    }
+
+    BisectDecision::Split(innocent, culprit_list)
 }
 
 fn check_dep_respect(
@@ -544,6 +754,8 @@ fn check_dep_respect(
                     tail: String::new(),
                     log_path: String::new(),
                     base_sha: base_sha.to_string(),
+                    failed_targets: Vec::new(),
+                    passed_targets: Vec::new(),
                 });
             }
         }
@@ -582,6 +794,8 @@ fn quarantine_dep_issues(
                 tail: String::new(),
                 log_path: String::new(),
                 base_sha: base_sha.to_string(),
+                failed_targets: Vec::new(),
+                passed_targets: Vec::new(),
             },
         )?;
         out.push(id.clone());
@@ -633,6 +847,7 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
                 base_sha: None,
                 lease_id: None,
                 title: None,
+                impact: None,
             });
         }
     }

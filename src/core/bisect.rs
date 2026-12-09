@@ -40,6 +40,20 @@ pub struct BisectOutcome<T, F> {
     pub tree: BisectNode,
 }
 
+/// Optional batch-partition decision returned by a scope-guided advisor on batch failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BisectDecision<T, F> {
+    /// Fall back to standard Binary/Linear/None splitting.
+    Default,
+    /// Split into explicit `(left, right)` sub-batches (lands `left` before verifying `right`).
+    Split(Vec<T>, Vec<T>),
+    /// Quarantine independent sole culprit(s) directly while still verifying & landing `rest`.
+    QuarantineAndTestRest {
+        quarantined: Vec<(T, F)>,
+        rest: Vec<T>,
+    },
+}
+
 /// Pure recursive bisect mirroring `formal/lean/MergeQueue.lean` (`GitMq.bisect`).
 ///
 /// Crucially, when a batch fails and splits into `left` and `right`, `left` is
@@ -56,6 +70,25 @@ where
     T: Clone,
     LabelFn: Fn(&T) -> String,
     CheckFn: FnMut(&[T]) -> BatchCheck<F>,
+{
+    run_bisect_with_plan(batch, mode, label, check_and_land, &mut |_, _| {
+        BisectDecision::Default
+    })
+}
+
+/// Recursive bisect with an optional scope-guided failure-partition advisor.
+pub fn run_bisect_with_plan<T, F, LabelFn, CheckFn, AdviseFn>(
+    batch: &[T],
+    mode: BisectMode,
+    label: &LabelFn,
+    check_and_land: &mut CheckFn,
+    advise_split: &mut AdviseFn,
+) -> BisectOutcome<T, F>
+where
+    T: Clone,
+    LabelFn: Fn(&T) -> String,
+    CheckFn: FnMut(&[T]) -> BatchCheck<F>,
+    AdviseFn: FnMut(&[T], &F) -> BisectDecision<T, F>,
 {
     let labels: Vec<String> = batch.iter().map(label).collect();
     if batch.is_empty() {
@@ -124,18 +157,55 @@ where
                 };
             }
 
-            let split_idx = match mode {
-                BisectMode::Binary => batch.len() / 2,
-                BisectMode::Linear => 1,
-                BisectMode::None => unreachable!(),
+            let (left, right) = match advise_split(batch, &fail) {
+                BisectDecision::QuarantineAndTestRest {
+                    mut quarantined,
+                    rest,
+                } => {
+                    let rest_res = run_bisect_with_plan(
+                        &rest,
+                        mode,
+                        label,
+                        check_and_land,
+                        advise_split,
+                    );
+                    let q_labels: Vec<String> = quarantined.iter().map(|(it, _)| label(it)).collect();
+                    let q_node = BisectNode {
+                        items: q_labels,
+                        outcome: "scope_quarantined".into(),
+                        children: Vec::new(),
+                    };
+                    quarantined.extend(rest_res.quarantined);
+                    return BisectOutcome {
+                        landed: rest_res.landed,
+                        quarantined,
+                        remaining: rest_res.remaining,
+                        verify_calls: 1 + rest_res.verify_calls,
+                        tree: BisectNode {
+                            items: labels,
+                            outcome: "scope_partitioned".into(),
+                            children: vec![q_node, rest_res.tree],
+                        },
+                    };
+                }
+                BisectDecision::Split(l, r) if !l.is_empty() && !r.is_empty() => (l, r),
+                _ => {
+                    let split_idx = match mode {
+                        BisectMode::Binary => batch.len() / 2,
+                        BisectMode::Linear => 1,
+                        BisectMode::None => unreachable!(),
+                    };
+                    let (l, r) = batch.split_at(split_idx);
+                    (l.to_vec(), r.to_vec())
+                }
             };
 
-            let (left, right) = batch.split_at(split_idx);
-            let left_res = run_bisect(left, mode, label, check_and_land);
+            let left_res =
+                run_bisect_with_plan(&left, mode, label, check_and_land, advise_split);
 
             if !left_res.remaining.is_empty() {
                 let mut remaining = left_res.remaining;
-                remaining.extend_from_slice(right);
+                remaining.extend(right);
                 return BisectOutcome {
                     landed: left_res.landed,
                     quarantined: left_res.quarantined,
@@ -150,7 +220,8 @@ where
             }
 
             // Right half runs on the updated base (including everything landed from left!).
-            let right_res = run_bisect(right, mode, label, check_and_land);
+            let right_res =
+                run_bisect_with_plan(&right, mode, label, check_and_land, advise_split);
 
             let mut landed = left_res.landed;
             landed.extend(right_res.landed);
@@ -222,5 +293,69 @@ mod tests {
         assert_eq!(res.quarantined, vec![("B", "semantic_conflict")]);
         assert_eq!(base, vec!["A"]);
         assert_eq!(res.verify_calls, 3);
+    }
+
+    #[test]
+    fn scope_guided_quarantine_isolates_independent_culprit_in_two_calls() {
+        let batch = vec!["site", "audio", "poison"];
+        let res = run_bisect_with_plan(
+            &batch,
+            BisectMode::Binary,
+            &|s| (*s).to_string(),
+            &mut |sub| {
+                if sub.contains(&"poison") {
+                    BatchCheck::Failed("bad_target")
+                } else {
+                    BatchCheck::PassedAndLanded
+                }
+            },
+            &mut |sub, _fail| {
+                if sub.len() == 3 && sub.contains(&"poison") {
+                    BisectDecision::QuarantineAndTestRest {
+                        quarantined: vec![("poison", "bad_target")],
+                        rest: vec!["site", "audio"],
+                    }
+                } else {
+                    BisectDecision::Default
+                }
+            },
+        );
+        assert_eq!(res.landed, vec!["site", "audio"]);
+        assert_eq!(res.quarantined, vec![("poison", "bad_target")]);
+        assert_eq!(res.verify_calls, 2);
+        assert_eq!(res.tree.outcome, "scope_partitioned");
+    }
+
+    #[test]
+    fn scope_guided_split_preserves_target_green_on_semantic_conflict() {
+        let mut base: Vec<&str> = Vec::new();
+        let batch = vec!["innocent", "s1", "s2"];
+        let res = run_bisect_with_plan(
+            &batch,
+            BisectMode::Binary,
+            &|s| (*s).to_string(),
+            &mut |sub| {
+                let mut combined = base.clone();
+                combined.extend_from_slice(sub);
+                // s1 passes alone, s2 breaks against s1.
+                let ok = !(combined.contains(&"s1") && combined.contains(&"s2"));
+                if ok {
+                    base = combined;
+                    BatchCheck::PassedAndLanded
+                } else {
+                    BatchCheck::Failed("s_target")
+                }
+            },
+            &mut |sub, _| {
+                if sub.len() == 3 {
+                    BisectDecision::Split(vec!["innocent"], vec!["s1", "s2"])
+                } else {
+                    BisectDecision::Default
+                }
+            },
+        );
+        assert_eq!(res.landed, vec!["innocent", "s1"]);
+        assert_eq!(res.quarantined, vec![("s2", "s_target")]);
+        assert_eq!(base, vec!["innocent", "s1"]);
     }
 }

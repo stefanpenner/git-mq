@@ -4,6 +4,7 @@ pub mod drain;
 pub mod fixer;
 pub mod git;
 pub mod hook;
+pub mod impact;
 pub mod lock;
 pub mod metrics;
 pub mod runner;

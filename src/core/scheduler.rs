@@ -270,6 +270,7 @@ mod tests {
             base_sha: None,
             lease_id: None,
             title: None,
+            impact: None,
         }
     }
 

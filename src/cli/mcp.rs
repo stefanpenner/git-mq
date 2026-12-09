@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-use crate::cli::commands::build_status_json;
+use crate::cli::commands::{build_impact_json, build_status_json};
 use crate::core::state::{ItemState, Priority};
 use crate::engine::config::{load_trusted_config, load_trusted_target_config};
 use crate::engine::daemon::{
@@ -247,6 +247,19 @@ fn tool_definitions() -> Value {
                     "force": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "mq_impact",
+            "description": "Analyze build-graph impact (`affected` and `verify` targets) and pairwise independence for one or two refs.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ref_a"],
+                "properties": {
+                    "ref_a": { "type": "string" },
+                    "ref_b": { "type": "string" },
+                    "local_only": { "type": "boolean" }
+                }
+            }
         }
     ])
 }
@@ -471,6 +484,15 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
             let archive = args.get("archive").and_then(|v| v.as_bool()).unwrap_or(false);
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             Ok(serde_json::to_value(wt_rm(repo, paths, wt_name, archive, force)?)?)
+        }
+        "mq_impact" => {
+            let ref_a = args
+                .get("ref_a")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument 'ref_a'"))?;
+            let ref_b = args.get("ref_b").and_then(|v| v.as_str());
+            let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(build_impact_json(repo, paths, ref_a, ref_b, local_only)?)
         }
         _ => anyhow::bail!("unknown tool '{name}'"),
     }

@@ -39,6 +39,7 @@ From any worktree or branch:
 git mq submit --wait          # enqueue + wait passively (exit 0 = landed, exit 1 = <=2 KB failure card)
 git mq submit                 # non-blocking enqueue (~50 ms); follow with `git mq watch <id>` for stacks
 git mq drain --once --push    # manual drain: tests the batch, bisects failures, pushes green main
+git mq impact <refA> [refB]   # check affected/verify targets and whether two refs are independent
 git mq ui                     # live dashboard
 ```
 
@@ -57,11 +58,11 @@ Every command outputs compact JSON when stdout is not a TTY. Add this to `AGENTS
 6. Run `git mq claim --next --owner <agent>` to grab an unwatched/orphaned error card, then `git mq submit --replaces <id> --wait` or `git mq discard <id>`.
 ```
 
-For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp`.
+For MCP clients (Codex, Claude Code, VS Code), run `git mq mcp` (includes `mq_submit`, `mq_status`, `mq_impact`, `mq_claim`, and `mq_wt_*`).
 
 ## When a batch fails
 
-1. `git-mq` bisects the batch, lands every passing branch onto `main`, and isolates the single commit that broke.
+1. `git-mq` bisects the batch, lands every passing branch onto `main`, and isolates the single commit that broke. With `[impact]` and `failed_targets` (or `summary_format = "bazel_bep"`), it partitions `(innocent, suspects)` and fast-quarantines independent sole culprits while still verifying every innocent commit before landing.
 2. The failing commit moves to `refs/mq/failed/<id>` with a `<= 2 KB` JSON card so the fixer never reads megabytes of CI logs:
 
 ```json
@@ -102,6 +103,7 @@ target_branch = "auto"
 batch_size = 4
 adaptive_batch = true
 auto_drain = true       # git mq init default; set false when running a separate `git mq drain` daemon
+coalesce_secs = 10      # optional: wait briefly when idle so burst submits batch together
 direct_push = "block"   # enforced by `git mq hook install` ("block", "block_during_drain", "allow")
 
 [[gates]]
@@ -109,8 +111,27 @@ name = "test"
 run = "cargo test"
 paths = ["src/**", "tests/**", "Cargo.toml"]
 retry_exit_codes = [34, 36, 75]   # retry transient build-farm blips instead of bisecting
+retry_patterns = ["Operation timed out", "UNAVAILABLE"]   # also retry matching transient log lines
 max_retries = 2
 ```
+
+### Graph-aware scoping (`[impact]`)
+
+For monorepos or multi-target builds (such as Bazel), add an `[impact]` analyzer so `git-mq` verifies only affected targets and uses `failed_targets` for scope-guided blame:
+
+```toml
+[impact]
+driver = "bazel"                           # built-in Bazel driver, OR `cmd = "..."` (stdin/stdout JSON v1)
+universe = ["//...", "//rbe:verify_matrix"]
+
+[[gates]]
+name = "verify"
+run = 'bazel test --config=rbe-verify --build_event_json_file="$MQ_SUMMARY_JSON" --target_pattern_file="$MQ_VERIFY_TARGETS_FILE"'
+scope = "impact"                           # sets MQ_VERIFY_MODE=scoped|full and MQ_VERIFY_TARGETS_FILE
+summary_format = "bazel_bep"               # harvests failed_targets/passed_targets natively from Bazel BEP
+```
+
+The built-in `bazel` driver reads Bazel tags directly (`mq-barrier`, `mq-always-verify`, `mq-ignore-affected`), resolves `.bzl` loads via `rbuildfiles(...)`, scans `MODULE.bazel` inputs, and fails closed to `barrier` (`MQ_VERIFY_MODE=full`) on any graph edit, error, or timeout. Custom build systems can set `cmd` instead (reads `{schema_version, base_sha, changes}` on stdin, returns `{schema_version, results}` on stdout).
 
 Gates are plain shell commands, so pointing one at Bazel RBE, Buck2, or a remote test cluster verifies whole batches in parallel while keeping the local runner's analysis cache warm.
 

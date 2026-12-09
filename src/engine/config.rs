@@ -9,6 +9,8 @@ use crate::engine::git::GitRepo;
 pub struct MqConfig {
     #[serde(default)]
     pub queue: QueueConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactConfig>,
     #[serde(default)]
     pub gates: Vec<GateConfig>,
     #[serde(default)]
@@ -19,6 +21,84 @@ pub struct MqConfig {
     pub hooks: HooksConfig,
     #[serde(default)]
     pub fixer: FixerConfig,
+}
+
+/// Optional dependency-graph analyzer configuration (`[impact]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImpactConfig {
+    /// Built-in graph driver (e.g. `"bazel"`).
+    pub driver: Option<String>,
+    /// External analyzer command reading stdin JSON v1 and writing stdout JSON v1.
+    pub cmd: Option<String>,
+    /// Bazel query universe patterns (defaults to `["//..."]`).
+    pub universe: Vec<String>,
+    /// Override path/name for the `bazel` binary (defaults to `"bazel"`).
+    pub bazel_bin: Option<String>,
+    /// Extra path globs that force `barrier` mode.
+    pub barrier_paths: Vec<String>,
+    /// Extra target IDs included in every scoped `verify` set.
+    pub always_verify: Vec<String>,
+    /// Extra target IDs excluded from pairwise `affected` intersection checks.
+    pub exclude_affected: Vec<String>,
+    /// Per-analyzer invocation timeout in seconds (fail-closed to `barrier`).
+    pub timeout_secs: u64,
+    /// Failure fallback policy (`"barrier"`).
+    pub on_error: String,
+}
+
+impl Default for ImpactConfig {
+    fn default() -> Self {
+        Self {
+            driver: None,
+            cmd: None,
+            universe: Vec::new(),
+            bazel_bin: None,
+            barrier_paths: Vec::new(),
+            always_verify: Vec::new(),
+            exclude_affected: Vec::new(),
+            timeout_secs: 60,
+            on_error: "barrier".into(),
+        }
+    }
+}
+
+impl ImpactConfig {
+    /// Return configured universe patterns, defaulting to `["//..."]`.
+    pub fn effective_universe(&self) -> Vec<String> {
+        if self.universe.is_empty() {
+            vec!["//...".to_string()]
+        } else {
+            self.universe.clone()
+        }
+    }
+
+    /// Return the configured Bazel binary name/path.
+    pub fn effective_bazel_bin(&self) -> &str {
+        self.bazel_bin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("bazel")
+    }
+}
+
+/// Target selection scope for a gate (`full` vs `impact`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateScope {
+    #[default]
+    Full,
+    Impact,
+}
+
+/// Summary file format written by a gate at `MQ_SUMMARY_JSON`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryFormat {
+    #[default]
+    Json,
+    BazelBep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -141,6 +221,10 @@ pub struct GateConfig {
     pub needs: Vec<String>,
     #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub scope: GateScope,
+    #[serde(default)]
+    pub summary_format: SummaryFormat,
     #[serde(default = "default_workers")]
     pub workers: usize,
     #[serde(default = "default_timeout_secs")]
@@ -149,6 +233,8 @@ pub struct GateConfig {
     pub summary_env: Option<String>,
     #[serde(default)]
     pub retry_exit_codes: Vec<i32>,
+    #[serde(default)]
+    pub retry_patterns: Vec<String>,
     #[serde(default)]
     pub max_retries: u32,
 }
@@ -276,10 +362,13 @@ pub fn load_trusted_config(
             run: cmd.to_string(),
             needs: Vec::new(),
             paths: Vec::new(),
+            scope: GateScope::Full,
+            summary_format: SummaryFormat::Json,
             workers: 1,
             timeout_secs: default_timeout_secs(),
             summary_env: None,
             retry_exit_codes: Vec::new(),
+            retry_patterns: Vec::new(),
             max_retries: 0,
         }];
     }

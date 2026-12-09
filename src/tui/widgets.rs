@@ -784,6 +784,7 @@ mod tests {
             submitted_by: Some("agent-1".into()),
             session: None,
             title: Some("feat(api): add rate limiting".into()),
+            impact: None,
         });
         queue.items.push(QueueItem {
             id: "bad-2".into(),
@@ -805,6 +806,7 @@ mod tests {
             submitted_by: None,
             session: None,
             title: Some("fix(auth): broken token check".into()),
+            impact: None,
         });
         AppState {
             queue,
@@ -920,6 +922,7 @@ mod tests {
             submitted_by: None,
             session: None,
             title: Some("chore: superseded".into()),
+            impact: None,
         });
         let rows = app.selectable_rows();
         let item_ids: Vec<&str> = rows

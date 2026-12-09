@@ -20,7 +20,8 @@ use crate::engine::hook::{
     pre_commit_hook_status, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
     uninstall_pre_commit_hook, uninstall_pre_push_hook, PrePushDecision, PrePushHookStatus,
 };
-use crate::engine::lock::MqPaths;
+use crate::engine::impact::{analyze_batch, overlap_detail, ItemImpact};
+use crate::engine::lock::{DrainLock, MqPaths};
 use crate::engine::metrics::{self, MetricsEvent};
 use crate::engine::wt::{
     self, format_dag_human, wt_adopt_scan, wt_adopt_single, wt_dag, wt_new, wt_renew, wt_rm,
@@ -117,6 +118,15 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             Ok(0)
         }
         Command::Doctor => cmd_doctor(&repo, &paths, json),
+        Command::Impact {
+            ref_a,
+            ref_b,
+            local_only,
+        } => {
+            let val = build_impact_json(&repo, &paths, &ref_a, ref_b.as_deref(), local_only)?;
+            emit(&val, json, || format_impact_human(&val))?;
+            Ok(0)
+        }
         Command::Hook { action } => cmd_hook(&repo, &paths, action, json),
         Command::Worktree { action } => cmd_wt(&repo, &paths, action, json),
         Command::Mcp => {
@@ -1020,4 +1030,147 @@ fn emit<T: Serialize, F: FnOnce() -> String>(val: &T, json: bool, human: F) -> R
         println!("{}", human());
     }
     Ok(())
+}
+
+/// Evaluate configured `[impact]` for one or two Git refs against the trusted target branch.
+pub fn build_impact_json(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    ref_a: &str,
+    ref_b: Option<&str>,
+    local_only: bool,
+) -> Result<serde_json::Value> {
+    let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, local_only)?;
+    let impact_cfg = cfg
+        .impact
+        .as_ref()
+        .ok_or_else(|| anyhow!("no [impact] section configured in .mq.toml"))?;
+    let base_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
+    if base_sha.is_empty() {
+        bail!("cannot resolve target branch '{target_branch}'");
+    }
+
+    let Some(_drain_lock) = DrainLock::try_acquire(paths)? else {
+        bail!("drain is currently active and holds the MQ worktree lock; retry after current batch finishes");
+    };
+
+    let wt_path = if cfg.worktree.path.trim().is_empty() {
+        paths.default_worktree.clone()
+    } else {
+        std::path::PathBuf::from(&cfg.worktree.path)
+    };
+    repo.prepare_warm_worktree(&wt_path, &base_sha)?;
+
+    let diff_against_base = |sha: &str| -> Vec<String> {
+        let spec = format!("{base_sha}...{sha}");
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["diff", "--name-only", &spec])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let sha_a = repo.rev_parse(ref_a)?;
+    let paths_a = diff_against_base(&sha_a);
+    let mut changes = vec![("a".to_string(), paths_a.clone())];
+
+    let b_info = if let Some(rb) = ref_b {
+        let sha_b = repo.rev_parse(rb)?;
+        let paths_b = diff_against_base(&sha_b);
+        changes.push(("b".to_string(), paths_b.clone()));
+        Some((rb.to_string(), sha_b, paths_b))
+    } else {
+        None
+    };
+
+    let map = analyze_batch(impact_cfg, &wt_path, &base_sha, &changes);
+    let imp_a = map
+        .get("a")
+        .cloned()
+        .unwrap_or_else(|| ItemImpact::barrier("missing impact result"));
+
+    if let Some((rb_label, sha_b, paths_b)) = b_info {
+        let imp_b = map
+            .get("b")
+            .cloned()
+            .unwrap_or_else(|| ItemImpact::barrier("missing impact result"));
+        let overlap = overlap_detail(&paths_a, &imp_a, &paths_b, &imp_b);
+        Ok(serde_json::json!({
+            "target_branch": target_branch,
+            "base_sha": base_sha,
+            "a": { "ref": ref_a, "sha": sha_a, "paths": paths_a, "impact": imp_a },
+            "b": { "ref": rb_label, "sha": sha_b, "paths": paths_b, "impact": imp_b },
+            "independent": overlap.independent,
+            "barrier_involved": overlap.barrier_involved,
+            "overlapping_paths": overlap.overlapping_paths,
+            "overlapping_affected": overlap.overlapping_affected,
+        }))
+    } else {
+        Ok(serde_json::json!({
+            "target_branch": target_branch,
+            "base_sha": base_sha,
+            "a": { "ref": ref_a, "sha": sha_a, "paths": paths_a, "impact": imp_a },
+        }))
+    }
+}
+
+fn format_impact_human(val: &serde_json::Value) -> String {
+    let mut lines = Vec::new();
+    let branch = val["target_branch"].as_str().unwrap_or("main");
+    let base = val["base_sha"].as_str().unwrap_or("");
+    let short_base = &base[..8.min(base.len())];
+
+    for key in ["a", "b"] {
+        let entry = &val[key];
+        if entry.is_null() {
+            continue;
+        }
+        let r = entry["ref"].as_str().unwrap_or(key);
+        let sha = entry["sha"].as_str().unwrap_or("");
+        let short_sha = &sha[..8.min(sha.len())];
+        let imp = &entry["impact"];
+        let mode = imp["mode"].as_str().unwrap_or("barrier");
+        let aff = imp["affected"].as_array().map_or(0, Vec::len);
+        let ver = imp["verify"].as_array().map_or(0, Vec::len);
+        let reason = imp["reason"]
+            .as_str()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{r} ({short_sha} vs {branch}@{short_base}): mode={mode}{reason} affected={aff} verify={ver}"
+        ));
+    }
+
+    if let Some(indep) = val.get("independent").and_then(|v| v.as_bool()) {
+        if indep {
+            lines.push("independent: YES (0 overlapping paths, 0 overlapping affected targets)".into());
+        } else {
+            let op: Vec<&str> = val["overlapping_paths"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            let oa: Vec<&str> = val["overlapping_affected"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            let bar = val["barrier_involved"].as_bool().unwrap_or(false);
+            lines.push(format!(
+                "independent: NO (barrier={bar}, overlapping_paths={}, overlapping_affected={})",
+                op.len(),
+                oa.len()
+            ));
+        }
+    }
+    lines.join("\n")
 }

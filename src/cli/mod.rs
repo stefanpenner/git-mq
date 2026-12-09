@@ -117,6 +117,13 @@ pub enum Command {
     Resume,
     /// Check repository, config, git, and worktree health.
     Doctor,
+    /// Analyze build-graph impact and pairwise independence for one or two refs.
+    Impact {
+        ref_a: String,
+        ref_b: Option<String>,
+        #[arg(long)]
+        local_only: bool,
+    },
     /// Manage the single-writer pre-push guard hook.
     Hook {
         #[command(subcommand)]

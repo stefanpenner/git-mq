@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 
+use crate::engine::impact::ImpactSummary;
+
 /// Priority level for queue scheduling. Higher priority items drain first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +141,8 @@ pub struct QueueItem {
     pub lease_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ImpactSummary>,
 }
 
 /// Live gate execution snapshot for the active batch.
@@ -553,6 +557,7 @@ mod tests {
             base_sha: None,
             lease_id: None,
             title: None,
+            impact: None,
         }
     }
 

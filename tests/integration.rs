@@ -2883,3 +2883,186 @@ run = "test ! -f fail.flag"
         "lifetime failure_rate must reflect replaced failure: {st}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn t39_impact_scoping_fast_quarantine_bep_barrier_and_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let impact_script = r#"#!/usr/bin/env sh
+set -eu
+python3 -c '
+import json, sys
+req = json.load(sys.stdin)
+res = {}
+for ch in req["changes"]:
+    cid = ch["id"]
+    paths = ch["paths"]
+    if any(p.endswith("BARRIER") for p in paths):
+        res[cid] = {"mode": "barrier", "reason": "barrier file", "affected": [], "verify": []}
+    elif any(p.startswith("shared/") or p.startswith("app/") for p in paths):
+        res[cid] = {"mode": "scoped", "affected": ["//app:app_test"], "verify": ["//app:app_test"]}
+    elif any(p.startswith("site/") for p in paths):
+        res[cid] = {"mode": "scoped", "affected": ["//site:site_test"], "verify": ["//site:site_test"]}
+    elif any(p.startswith("bad/") for p in paths):
+        res[cid] = {"mode": "scoped", "affected": ["//bad:bad_test"], "verify": ["//bad:bad_test"]}
+    else:
+        res[cid] = {"mode": "scoped", "affected": [], "verify": ["//audit:legal_test"]}
+print(json.dumps({"schema_version": 1, "results": res}))
+'
+"#;
+
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 4
+
+[impact]
+cmd = "sh ./mock_impact.sh"
+universe = ["//..."]
+timeout_secs = 30
+
+[[gates]]
+name = "verify"
+run = "sh ./mock_gate.sh"
+scope = "impact"
+summary_format = "bazel_bep"
+retry_patterns = ["transient network flake"]
+max_retries = 1
+"#,
+    );
+
+    fs::write(f.work.join("mock_impact.sh"), impact_script).unwrap();
+    let gate_script = r#"#!/usr/bin/env sh
+set -eu
+count_file="$(git rev-parse --git-common-dir)/mock_gate_calls.txt"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+echo "${MQ_VERIFY_MODE}:$(tr '\n' ',' < "$MQ_VERIFY_TARGETS_FILE")" >> "$(git rev-parse --git-common-dir)/mock_gate_modes.txt"
+if [ -f bad/fail.txt ] && [ ! -f mock_flaked ]; then
+  :
+fi
+if [ -f bad/fail.txt ]; then
+  printf '{"id":{"testSummary":{"label":"//bad:bad_test"}},"testSummary":{"overallStatus":"FAILED"}}\n' > "$MQ_SUMMARY_JSON"
+  exit 1
+fi
+printf '{"id":{"testSummary":{"label":"//site:site_test"}},"testSummary":{"overallStatus":"PASSED"}}\n' > "$MQ_SUMMARY_JSON"
+"#;
+    fs::write(f.work.join("mock_gate.sh"), gate_script).unwrap();
+    for p in ["mock_impact.sh", "mock_gate.sh"] {
+        let fp = f.work.join(p);
+        let mut perms = fs::metadata(&fp).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fp, perms).unwrap();
+    }
+    git(&f.work, &["add", "mock_impact.sh", "mock_gate.sh"]);
+    git(&f.work, &["commit", "-m", "add mock impact and gate scripts"]);
+    git(&f.work, &["push", "origin", "main"]);
+
+    // Part 1: Independent batch [site-ok, docs-ok, bad-fail] -> fast quarantine `bad-fail` in 2 verify calls!
+    let wt_site = f.mq_json(&["wt", "new", "site-ok", "--owner", "a"]);
+    let p_site = PathBuf::from(wt_site["lease"]["path"].as_str().unwrap());
+    fs::create_dir_all(p_site.join("site")).unwrap();
+    fs::write(p_site.join("site/page.html"), "<p>ok</p>\n").unwrap();
+    git(&p_site, &["add", "-A"]);
+    git(&p_site, &["commit", "-m", "site ok"]);
+    let sub_site = serde_json::from_str::<Value>(&mq_in(&p_site, &["--json", "submit"]).1).unwrap();
+
+    let wt_doc = f.mq_json(&["wt", "new", "doc-ok", "--owner", "b"]);
+    let p_doc = PathBuf::from(wt_doc["lease"]["path"].as_str().unwrap());
+    fs::write(p_doc.join("NOTES.md"), "hello\n").unwrap();
+    git(&p_doc, &["add", "-A"]);
+    git(&p_doc, &["commit", "-m", "doc ok"]);
+    let sub_doc = serde_json::from_str::<Value>(&mq_in(&p_doc, &["--json", "submit"]).1).unwrap();
+
+    let wt_bad = f.mq_json(&["wt", "new", "bad-fail", "--owner", "c"]);
+    let p_bad = PathBuf::from(wt_bad["lease"]["path"].as_str().unwrap());
+    fs::create_dir_all(p_bad.join("bad")).unwrap();
+    fs::write(p_bad.join("bad/fail.txt"), "boom\n").unwrap();
+    git(&p_bad, &["add", "-A"]);
+    git(&p_bad, &["commit", "-m", "bad fail"]);
+    let sub_bad = serde_json::from_str::<Value>(&mq_in(&p_bad, &["--json", "submit"]).1).unwrap();
+
+    // Verify `git mq impact` CLI on two independent branches before draining!
+    let imp = f.mq_json(&["impact", sub_site["ref_name"].as_str().unwrap(), sub_bad["ref_name"].as_str().unwrap()]);
+    assert_eq!(imp["independent"], true, "imp={imp}");
+
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 2, "dr={dr}");
+    assert_eq!(dr["quarantined"].as_array().unwrap(), &vec![Value::String(sub_bad["id"].as_str().unwrap().to_string())]);
+    // Must only invoke the gate twice (initial batch failure -> quarantine bad directly -> verify [site, doc]).
+    assert_eq!(dr["verify_calls"], 2, "expected 2 verify calls (fast quarantine): {dr}");
+    let _ = sub_doc;
+
+    let modes = fs::read_to_string(f.work.join(".git/mock_gate_modes.txt")).unwrap();
+    assert!(modes.lines().next().unwrap().starts_with("scoped:"), "modes={modes}");
+    assert!(modes.lines().nth(1).unwrap().starts_with("scoped://audit:legal_test,//site:site_test"), "modes={modes}");
+
+    // Part 2: Barrier file falls back to `MQ_VERIFY_MODE=full` with universe targets.
+    let wt_bar = f.mq_json(&["wt", "new", "bar-change", "--owner", "d"]);
+    let p_bar = PathBuf::from(wt_bar["lease"]["path"].as_str().unwrap());
+    fs::write(p_bar.join("BARRIER"), "1\n").unwrap();
+    git(&p_bar, &["add", "-A"]);
+    git(&p_bar, &["commit", "-m", "barrier edit"]);
+    let _ = serde_json::from_str::<Value>(&mq_in(&p_bar, &["--json", "submit"]).1).unwrap();
+    let dr_bar = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr_bar["landed"].as_array().unwrap().len(), 1, "dr_bar={dr_bar}");
+    let modes2 = fs::read_to_string(f.work.join(".git/mock_gate_modes.txt")).unwrap();
+    assert!(modes2.lines().last().unwrap() == "full://...,", "expected full universe fallback: {modes2}");
+
+    // Part 3: Coupled failure (two items share `//app:app_test`) falls back to normal binary bisect (3 calls).
+    let gate_script_coupled = r#"#!/usr/bin/env sh
+set -eu
+echo "${MQ_VERIFY_MODE}:$(tr '\n' ',' < "$MQ_VERIFY_TARGETS_FILE")" >> "$(git rev-parse --git-common-dir)/mock_gate_modes.txt"
+if [ -f app/fail.txt ]; then
+  printf '{"id":{"testSummary":{"label":"//app:app_test"}},"testSummary":{"overallStatus":"FAILED"}}\n' > "$MQ_SUMMARY_JSON"
+  exit 1
+fi
+printf '{"id":{"testSummary":{"label":"//app:app_test"}},"testSummary":{"overallStatus":"PASSED"}}\n' > "$MQ_SUMMARY_JSON"
+"#;
+    let wt_g = f.mq_json(&["wt", "new", "update-gate", "--owner", "g"]);
+    let p_g = PathBuf::from(wt_g["lease"]["path"].as_str().unwrap());
+    fs::write(p_g.join("mock_gate.sh"), gate_script_coupled).unwrap();
+    git(&p_g, &["add", "mock_gate.sh"]);
+    git(&p_g, &["commit", "-m", "update gate for coupled check"]);
+    let _ = serde_json::from_str::<Value>(&mq_in(&p_g, &["--json", "submit"]).1).unwrap();
+    let _ = f.mq_json(&["drain", "--once"]);
+
+    let wt_c1 = f.mq_json(&["wt", "new", "coupled-good", "--owner", "c1"]);
+    let p_c1 = PathBuf::from(wt_c1["lease"]["path"].as_str().unwrap());
+    fs::create_dir_all(p_c1.join("shared")).unwrap();
+    fs::write(p_c1.join("shared/ok.txt"), "ok\n").unwrap();
+    git(&p_c1, &["add", "-A"]);
+    git(&p_c1, &["commit", "-m", "shared good"]);
+    let sub_c1 = serde_json::from_str::<Value>(&mq_in(&p_c1, &["--json", "submit"]).1).unwrap();
+
+    let wt_c2 = f.mq_json(&["wt", "new", "coupled-bad", "--owner", "c2"]);
+    let p_c2 = PathBuf::from(wt_c2["lease"]["path"].as_str().unwrap());
+    fs::create_dir_all(p_c2.join("app")).unwrap();
+    fs::write(p_c2.join("app/fail.txt"), "bad\n").unwrap();
+    git(&p_c2, &["add", "-A"]);
+    git(&p_c2, &["commit", "-m", "app fail"]);
+    let sub_c2 = serde_json::from_str::<Value>(&mq_in(&p_c2, &["--json", "submit"]).1).unwrap();
+
+    let imp_coupled = f.mq_json(&[
+        "impact",
+        sub_c1["ref_name"].as_str().unwrap(),
+        sub_c2["ref_name"].as_str().unwrap(),
+    ]);
+    assert_eq!(imp_coupled["independent"], false, "imp_coupled={imp_coupled}");
+    assert_eq!(
+        imp_coupled["overlapping_affected"],
+        serde_json::json!(["//app:app_test"]),
+        "imp_coupled={imp_coupled}"
+    );
+
+    let dr_coupled = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr_coupled["landed"].as_array().unwrap(), &vec![Value::String(sub_c1["id"].as_str().unwrap().to_string())]);
+    assert_eq!(dr_coupled["quarantined"].as_array().unwrap(), &vec![Value::String(sub_c2["id"].as_str().unwrap().to_string())]);
+    // Both share //app:app_test => suspects=[c1, c2] => normal binary bisect takes 3 verify calls (not 2!).
+    assert_eq!(dr_coupled["verify_calls"], 3, "expected binary bisect fallback (3 calls): {dr_coupled}");
+}
