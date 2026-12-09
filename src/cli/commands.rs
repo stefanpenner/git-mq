@@ -13,6 +13,7 @@ use crate::engine::daemon::{
     sync_worktree, PreflightConflictError, SubmitOptions,
 };
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
+use crate::engine::fixer::{run_fix, FixOptions};
 use crate::engine::git::GitRepo;
 use crate::engine::hook::{
     install_pre_push_hook, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
@@ -37,6 +38,12 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         Command::Status => cmd_status(&repo, &paths, json),
         Command::Sync { local_only } => cmd_sync(&repo, local_only, json),
         Command::Stats { global } => cmd_stats(&repo, &paths, global, json),
+        Command::Fix {
+            item,
+            background,
+            dry_run,
+            local_only,
+        } => cmd_fix(&repo, &paths, item, background, dry_run, local_only, json),
         Command::Failures { latest, id, all } => {
             cmd_failures(&repo, &paths, latest, id.as_deref(), all, json)
         }
@@ -529,6 +536,38 @@ fn cmd_claim(
             )
         }
         _ => format!("{}: {}", rep.status, rep.next_action),
+    })?;
+    Ok(code)
+}
+
+fn cmd_fix(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    item_id: Option<String>,
+    background: bool,
+    dry_run: bool,
+    local_only: bool,
+    json: bool,
+) -> Result<i32> {
+    let rep = run_fix(
+        repo,
+        paths,
+        &FixOptions {
+            item_id,
+            background,
+            dry_run,
+            local_only,
+        },
+    )?;
+    let code = if rep.status == "failed" { 1 } else { 0 };
+    emit(&rep, json, || {
+        format!(
+            "fix [{}] item={} attempt={} {}",
+            rep.status,
+            rep.item_id.as_deref().unwrap_or("-"),
+            rep.attempt,
+            rep.next_action
+        )
     })?;
     Ok(code)
 }

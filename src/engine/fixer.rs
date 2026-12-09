@@ -1,0 +1,354 @@
+//! Bounded autonomous failure dispatcher (`git mq fix`) driven by `[fixer]` in `.mq.toml`.
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::core::failure::FailureReport;
+use crate::engine::config::load_trusted_target_config;
+use crate::engine::daemon::claim_failure;
+use crate::engine::git::GitRepo;
+use crate::engine::lock::MqPaths;
+use crate::engine::wt::{wt_new, WtNewOptions};
+
+#[derive(Debug, Clone, Default)]
+pub struct FixOptions {
+    pub item_id: Option<String>,
+    pub background: bool,
+    pub dry_run: bool,
+    pub local_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FixReport {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    pub next_action: String,
+}
+
+pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<FixReport> {
+    let (cfg, _, _, target_branch) = load_trusted_target_config(repo, opts.local_only)?;
+    if cfg.fixer.command.trim().is_empty() {
+        return Ok(FixReport {
+            status: "disabled".into(),
+            item_id: opts.item_id.clone(),
+            attempt: 0,
+            worktree: None,
+            pid: None,
+            prompt: None,
+            next_action: "Set `[fixer] command = \"...\"` in .mq.toml to enable `git mq fix`.".into(),
+        });
+    }
+
+    let fixers_dir = paths.root.join("fixers");
+    let active = prune_and_count_active(&fixers_dir);
+    if cfg.fixer.max_concurrent > 0 && active >= cfg.fixer.max_concurrent {
+        return Ok(FixReport {
+            status: "at_capacity".into(),
+            item_id: opts.item_id.clone(),
+            attempt: 0,
+            worktree: None,
+            pid: None,
+            prompt: None,
+            next_action: format!(
+                "{active}/{} fixer(s) already running; skipping dispatch.",
+                cfg.fixer.max_concurrent
+            ),
+        });
+    }
+
+    let claim = claim_failure(
+        repo,
+        paths,
+        opts.item_id.as_deref(),
+        "git-mq-fix",
+        None,
+        cfg.fixer.ttl_secs,
+        opts.local_only,
+    )?;
+    if claim.status != "claimed" {
+        return Ok(FixReport {
+            status: claim.status,
+            item_id: opts.item_id.clone(),
+            attempt: 0,
+            worktree: None,
+            pid: None,
+            prompt: None,
+            next_action: claim.next_action,
+        });
+    }
+
+    let item_id = claim
+        .lease
+        .as_ref()
+        .map(|l| l.item_id.clone())
+        .or_else(|| opts.item_id.clone())
+        .unwrap_or_default();
+
+    let attempts_path = paths.root.join("fix-attempts.json");
+    let attempt = next_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts);
+    let Some(attempt) = attempt else {
+        return Ok(FixReport {
+            status: "max_attempts_reached".into(),
+            item_id: Some(item_id),
+            attempt: cfg.fixer.max_attempts,
+            worktree: None,
+            pid: None,
+            prompt: None,
+            next_action: "Max auto-fix attempts reached; leaving card for human review.".into(),
+        });
+    };
+
+    let worktree = resolve_fixer_worktree(repo, paths, &item_id, claim.worktree_path.as_deref(), cfg.fixer.ttl_secs)?;
+    let failure_json = claim
+        .failure
+        .as_ref()
+        .map(FailureReport::to_bounded_json)
+        .unwrap_or_else(|| "{}".into());
+    let prompt = build_fixer_prompt(&item_id, &target_branch, &worktree, &failure_json);
+
+    if opts.dry_run {
+        return Ok(FixReport {
+            status: "dry_run".into(),
+            item_id: Some(item_id),
+            attempt,
+            worktree: Some(worktree.display().to_string()),
+            pid: None,
+            prompt: Some(prompt),
+            next_action: "Dry run only; no agent spawned.".into(),
+        });
+    }
+
+    spawn_fixer(
+        &cfg.fixer.command,
+        &worktree,
+        &fixers_dir,
+        &item_id,
+        &failure_json,
+        &prompt,
+        attempt,
+        opts.background,
+    )
+}
+
+fn resolve_fixer_worktree(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    item_id: &str,
+    existing: Option<&str>,
+    ttl_secs: u64,
+) -> Result<PathBuf> {
+    if let Some(p) = existing {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+    }
+    let slug: String = item_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+        .take(28)
+        .collect();
+    let wt_name = format!("fix-{}", slug.trim_matches('-'));
+    let rep = wt_new(
+        repo,
+        paths,
+        &WtNewOptions {
+            name: wt_name,
+            from: Vec::new(),
+            after: Vec::new(),
+            path: None,
+            owner: Some("git-mq-fix".into()),
+            session: None,
+            ttl: Some(ttl_secs),
+            pid: None,
+        },
+    )?;
+    Ok(PathBuf::from(rep.lease.path))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fixer(
+    command: &str,
+    worktree: &Path,
+    fixers_dir: &Path,
+    item_id: &str,
+    failure_json: &str,
+    prompt: &str,
+    attempt: u32,
+    background: bool,
+) -> Result<FixReport> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(worktree)
+        .env("MQ_ITEM_ID", item_id)
+        .env("MQ_FAILURE_JSON", failure_json)
+        .env("MQ_WORKTREE_PATH", worktree)
+        .stdin(Stdio::piped());
+
+    if background {
+        let _ = fs::create_dir_all(fixers_dir);
+        let log_file = fixers_dir.join(format!("{item_id}.log"));
+        let log = fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
+        let log_err = log.try_clone()?;
+        cmd.stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+        let mut child = cmd.spawn().with_context(|| format!("spawn fixer `{command}`"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(prompt.as_bytes());
+        }
+        let pid = child.id();
+        let _ = fs::write(fixers_dir.join(format!("{item_id}.pid")), pid.to_string());
+        return Ok(FixReport {
+            status: "spawned".into(),
+            item_id: Some(item_id.into()),
+            attempt,
+            worktree: Some(worktree.display().to_string()),
+            pid: Some(pid),
+            prompt: None,
+            next_action: format!("Fixer spawned (pid {pid}); log at {}", log_file.display()),
+        });
+    }
+
+    let mut child = cmd.spawn().with_context(|| format!("spawn fixer `{command}`"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+    let pid = child.id();
+    let _ = fs::create_dir_all(fixers_dir);
+    let pid_file = fixers_dir.join(format!("{item_id}.pid"));
+    let _ = fs::write(&pid_file, pid.to_string());
+    let status = child.wait()?;
+    let _ = fs::remove_file(&pid_file);
+
+    Ok(FixReport {
+        status: if status.success() { "completed".into() } else { "failed".into() },
+        item_id: Some(item_id.into()),
+        attempt,
+        worktree: Some(worktree.display().to_string()),
+        pid: Some(pid),
+        prompt: None,
+        next_action: format!("Fixer exited with {status}"),
+    })
+}
+
+pub fn build_fixer_prompt(item_id: &str, target_branch: &str, worktree: &Path, failure_json: &str) -> String {
+    format!(
+        "You are fixing a quarantined git-mq item `{item_id}` in isolated worktree `{}` (target branch `{target_branch}`).\n\
+        Failure card (<=2 KB JSON):\n\
+        {failure_json}\n\n\
+        You MUST take exactly one of these 3 exits:\n\
+        1. Fix & resubmit: run `retry_command` (or resolve the conflict/error), commit cleanly, and run `git mq submit --replaces {item_id}`.\n\
+        2. Discard if obsolete: if already fixed or superseded on `{target_branch}`, run `git mq discard {item_id}`.\n\
+        3. Escalate if blocked: explain what blocks it and exit non-zero (never force-push or bypass gates).\n",
+        worktree.display()
+    )
+}
+
+fn next_attempt(path: &Path, item_id: &str, max_attempts: u32) -> Option<u32> {
+    let mut map: BTreeMap<String, u32> = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let count = map.get(item_id).copied().unwrap_or(0);
+    if max_attempts > 0 && count >= max_attempts {
+        return None;
+    }
+    let next = count + 1;
+    map.insert(item_id.to_string(), next);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&map) {
+        let _ = fs::write(path, json);
+    }
+    Some(next)
+}
+
+fn prune_and_count_active(fixers_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(fixers_dir) else {
+        return 0;
+    };
+    let mut alive = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("pid") {
+            continue;
+        }
+        let pid_opt = fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if pid_opt.is_some_and(is_pid_alive) {
+            alive += 1;
+        } else {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    alive
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn prompt_contains_three_way_exit_and_card() {
+        let p = build_fixer_prompt("api-123", "main", Path::new("/tmp/wt"), r#"{"gate":"test"}"#);
+        assert!(p.contains("git mq submit --replaces api-123"));
+        assert!(p.contains("git mq discard api-123"));
+        assert!(p.contains("Escalate if blocked"));
+        assert!(p.contains(r#"{"gate":"test"}"#));
+    }
+
+    #[test]
+    fn attempt_guard_stops_at_max_attempts() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("fix-attempts.json");
+        assert_eq!(next_attempt(&path, "item-1", 2), Some(1));
+        assert_eq!(next_attempt(&path, "item-1", 2), Some(2));
+        assert_eq!(next_attempt(&path, "item-1", 2), None);
+        // Independent item still gets its own budget.
+        assert_eq!(next_attempt(&path, "item-2", 2), Some(1));
+    }
+
+    #[test]
+    fn prune_removes_dead_pid_files_and_counts_self() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("dead.pid"), "999999").unwrap();
+        fs::write(dir.path().join("alive.pid"), std::process::id().to_string()).unwrap();
+        assert_eq!(prune_and_count_active(dir.path()), 1);
+        assert!(!dir.path().join("dead.pid").exists());
+    }
+}

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod daemon;
 pub mod drain;
+pub mod fixer;
 pub mod git;
 pub mod hook;
 pub mod lock;

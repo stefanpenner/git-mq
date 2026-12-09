@@ -17,6 +17,8 @@ pub struct MqConfig {
     pub worktrees: WorktreesConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub fixer: FixerConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -191,6 +193,26 @@ pub struct HooksConfig {
     pub on_fail: String,
     pub on_prune: String,
     pub on_abandon: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FixerConfig {
+    pub command: String,
+    pub max_concurrent: usize,
+    pub max_attempts: u32,
+    pub ttl_secs: u64,
+}
+
+impl Default for FixerConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            max_concurrent: 2,
+            max_attempts: 2,
+            ttl_secs: 1800,
+        }
+    }
 }
 
 /// Source from which the active configuration was loaded.

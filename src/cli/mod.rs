@@ -68,6 +68,18 @@ pub enum Command {
         #[arg(long)]
         local_only: bool,
     },
+    /// Claim a failure card and dispatch the configured `[fixer]` agent with a 3-way exit contract.
+    Fix {
+        /// Specific failure or lease ID to fix (defaults to oldest unclaimed card).
+        #[arg(long)]
+        item: Option<String>,
+        #[arg(long)]
+        background: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        local_only: bool,
+    },
     /// Re-enqueue a quarantined item.
     Retry {
         id: String,
