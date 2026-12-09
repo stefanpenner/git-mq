@@ -91,7 +91,8 @@ mod unix_impl {
             Path::new(&req.worktree),
             req.base_sha.as_deref(),
             req.candidate_sha.as_deref(),
-        );
+        )
+        .context("compute git diff patch for Firecracker guest")?;
         let entropy_seed_hex = if cfg.reseed_entropy {
             Some(generate_entropy_seed_hex())
         } else {
@@ -140,6 +141,12 @@ mod unix_impl {
             .context("write Firecracker vsock control request")?;
         let ctrl_resp: VsockControlResponse =
             read_framed_json(&mut stream).context("read Firecracker vsock control response")?;
+        if ctrl_resp.schema_version != 1 {
+            bail!(
+                "unsupported VsockControlResponse schema_version {} (expected 1)",
+                ctrl_resp.schema_version
+            );
+        }
 
         let ac_write_blocked = guard.ac_write_blocked();
         let vm_id = guard.vm_id.clone();
@@ -165,20 +172,33 @@ mod unix_impl {
         worktree: &Path,
         base_sha: Option<&str>,
         candidate_sha: Option<&str>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>> {
         let (Some(base), Some(cand)) = (base_sha, candidate_sha) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if base == cand {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        Command::new("git")
-            .args(["-C", &worktree.display().to_string(), "diff", "--binary", base, cand])
+        let out = Command::new("git")
+            .args([
+                "-C",
+                &worktree.display().to_string(),
+                "diff",
+                "--binary",
+                base,
+                cand,
+            ])
             .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout)
-            .unwrap_or_default()
+            .with_context(|| format!("failed to spawn git diff {base}..{cand}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "git diff --binary {base} {cand} failed ({}): {}",
+                out.status,
+                stderr.trim()
+            );
+        }
+        Ok(out.stdout)
     }
 
     fn generate_entropy_seed_hex() -> String {

@@ -74,6 +74,18 @@ mod unix_tests {
         let dir = short_tmp();
         let uds = dir.path().join("v.sock");
         let listener = UnixListener::bind(&uds).unwrap();
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        git(&repo_dir, &["init"]);
+        git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        git(&repo_dir, &["config", "user.name", "Test"]);
+        fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
+        git(&repo_dir, &["add", "a.txt"]);
+        git(&repo_dir, &["commit", "-m", "base"]);
+        let base_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+        fs::write(repo_dir.join("a.txt"), "two\n").unwrap();
+        git(&repo_dir, &["commit", "-am", "cand"]);
+        let cand_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
 
         let server = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
@@ -85,6 +97,7 @@ mod unix_tests {
             let req: VsockControlRequest = read_framed_json(&mut conn).unwrap();
             assert_eq!(req.verify_mode, "scoped");
             assert_eq!(req.verify_targets, vec!["//site:smoke_test"]);
+            assert!(!req.patch_diff.is_empty());
             assert!(req.entropy_seed_hex.as_ref().is_some_and(|s| s.len() == 64));
 
             let resp = VsockControlResponse {
@@ -111,9 +124,9 @@ mod unix_tests {
             .execute(&GateExecRequest {
                 gate_name: "verify",
                 cmd: "echo hi",
-                worktree: dir.path(),
-                base_sha: Some("base1"),
-                candidate_sha: Some("cand2"),
+                worktree: &repo_dir,
+                base_sha: Some(&base_sha),
+                candidate_sha: Some(&cand_sha),
                 timeout_secs: 10,
                 summary_env_key: "MQ_SUMMARY_JSON",
                 summary_path: &summary_path,
@@ -138,7 +151,7 @@ mod unix_tests {
         let att = out.attestation.unwrap();
         assert_eq!(att.executor, "firecracker_vsock");
         assert_eq!(att.trust_tier, TrustTier::Speculative);
-        assert_eq!(att.base_sha.as_deref(), Some("base1"));
+        assert_eq!(att.base_sha.as_deref(), Some(base_sha.as_str()));
     }
 
     #[test]
@@ -547,5 +560,192 @@ summary_format = "bazel_bep"
 
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn rbe_vsock_proxy_blocks_multi_chunk_and_split_ac_updates_on_speculative() {
+        let dir = short_tmp();
+        let uds = dir.path().join("v.sock");
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+        let upstream_saw_ac_update = Arc::new(AtomicUsize::new(0));
+        let upstream_flag = Arc::clone(&upstream_saw_ac_update);
+        let stop_up = Arc::new(AtomicBool::new(false));
+        let stop_up_c = Arc::clone(&stop_up);
+
+        let up_thread = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_up_c.load(Ordering::Relaxed) {
+                match upstream.accept() {
+                    Ok((mut s, _)) => {
+                        let flag = Arc::clone(&upstream_flag);
+                        conns.push(std::thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut head = [0u8; 1024];
+                            let n = s.read(&mut head).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let _ = s.write_all(b"A");
+                            let _ = s.flush();
+                            let mut rest = Vec::new();
+                            let _ = s.read_to_end(&mut rest);
+                            let mut full = head[..n].to_vec();
+                            full.extend_from_slice(&rest);
+                            if payload_contains_ac_update(&full) {
+                                flag.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = s.write_all(b"OK");
+                            let _ = s.flush();
+                        }));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let proxy = RbeVsockProxy::start(
+            &uds,
+            5201,
+            Some(up_addr.to_string()),
+            TrustTier::Speculative,
+            AcWritePolicy::Block,
+        )
+        .unwrap();
+        let proxy_sock = dir.path().join("v.sock_5201");
+
+        // 1. Multi-chunk: HTTP/2 preface in chunk 1 (ACKed by upstream), ActionCache write in chunk 2.
+        let mut s1 = UnixStream::connect(&proxy_sock).unwrap();
+        s1.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+        let mut ack1 = [0u8; 1];
+        s1.read_exact(&mut ack1).unwrap();
+        assert_eq!(&ack1, b"A");
+        let _ = s1.write_all(
+            b"POST /build.bazel.remote.execution.v2.ActionCache/UpdateActionResult HTTP/2\r\n",
+        );
+        let _ = s1.shutdown(Shutdown::Write);
+        let mut r1 = Vec::new();
+        let _ = s1.read_to_end(&mut r1);
+        assert!(r1.is_empty(), "blocked stream must not receive OK: {r1:?}");
+
+        // 2. Split right across the needle boundary ("ActionCache/Upd" + "ateActionResult").
+        let mut s2 = UnixStream::connect(&proxy_sock).unwrap();
+        s2.write_all(b"POST /build.bazel.remote.execution.v2.ActionCache/Upd")
+            .unwrap();
+        let mut ack2 = [0u8; 1];
+        s2.read_exact(&mut ack2).unwrap();
+        assert_eq!(&ack2, b"A");
+        let _ = s2.write_all(b"ateActionResult HTTP/2\r\n");
+        let _ = s2.shutdown(Shutdown::Write);
+        let mut r2 = Vec::new();
+        let _ = s2.read_to_end(&mut r2);
+        assert!(r2.is_empty(), "split blocked stream must not receive OK: {r2:?}");
+
+        assert_eq!(proxy.blocked_ac_writes(), 2);
+        drop(proxy);
+
+        // 3. TrustedMain allows the exact same multi-chunk stream.
+        let trusted_uds = dir.path().join("v_trusted.sock");
+        let trusted_proxy = RbeVsockProxy::start(
+            &trusted_uds,
+            5201,
+            Some(up_addr.to_string()),
+            TrustTier::TrustedMain,
+            AcWritePolicy::Block,
+        )
+        .unwrap();
+        let mut s3 = UnixStream::connect(dir.path().join("v_trusted.sock_5201")).unwrap();
+        s3.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+        let mut ack3 = [0u8; 1];
+        s3.read_exact(&mut ack3).unwrap();
+        assert_eq!(&ack3, b"A");
+        s3.write_all(
+            b"POST /build.bazel.remote.execution.v2.ActionCache/UpdateActionResult HTTP/2\r\n",
+        )
+        .unwrap();
+        let _ = s3.shutdown(Shutdown::Write);
+        let mut r3 = Vec::new();
+        s3.read_to_end(&mut r3).unwrap();
+        assert_eq!(r3, b"OK");
+        assert_eq!(trusted_proxy.blocked_ac_writes(), 0);
+        drop(trusted_proxy);
+
+        stop_up.store(true, Ordering::Relaxed);
+        up_thread.join().unwrap();
+        assert_eq!(upstream_saw_ac_update.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn guest_large_output_does_not_deadlock_pipes() {
+        let dir = short_tmp();
+        let req = VsockControlRequest {
+            schema_version: 1,
+            vm_id: "fc-large-out".into(),
+            gate_name: "verify".into(),
+            // Emit >256 KiB across stdout + stderr (well beyond the 64 KiB OS pipe buffer).
+            cmd: "python3 -c 'import sys; chunk=\"x\"*150000; print(chunk); print(chunk, file=sys.stderr)'".into(),
+            timeout_secs: 10,
+            workers: 1,
+            batch_number: 99,
+            verify_mode: "full".into(),
+            verify_targets: Vec::new(),
+            summary_env_key: "MQ_SUMMARY_JSON".into(),
+            guest_workspace: "/workspace".into(),
+            base_sha: None,
+            candidate_sha: None,
+            patch_diff: Vec::new(),
+            entropy_seed_hex: None,
+            wall_clock_unix_secs: 0,
+            rbe_proxy_port: None,
+        };
+        let resp = execute_guest_control_request(&req, dir.path());
+        assert_eq!(resp.exit_code, Some(0), "output={}", resp.output);
+        assert!(!resp.timed_out);
+        assert!(resp.output.len() >= 300_000, "len={}", resp.output.len());
+    }
+
+    #[test]
+    fn firecracker_executor_fails_closed_on_bad_git_diff() {
+        let dir = short_tmp();
+        git(dir.path(), &["init"]);
+        let uds = dir.path().join("v.sock");
+        let cfg = FirecrackerConfig {
+            vsock_uds_path: Some(uds.display().to_string()),
+            ..FirecrackerConfig::default()
+        };
+        let exec = FirecrackerVsockExecutor::new(cfg);
+        let summary = dir.path().join("summary.json");
+        let err = exec
+            .execute(&GateExecRequest {
+                gate_name: "verify",
+                cmd: "true",
+                worktree: dir.path(),
+                base_sha: Some("0000000000000000000000000000000000000001"),
+                candidate_sha: Some("0000000000000000000000000000000000000002"),
+                timeout_secs: 5,
+                summary_env_key: "MQ_SUMMARY_JSON",
+                summary_path: &summary,
+                workers: 1,
+                batch_number: 1,
+                verify_mode: "full",
+                targets_file: None,
+                verify_targets: &[],
+                changed_paths: &[],
+                trust_tier: TrustTier::Speculative,
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("compute git diff patch")
+                || format!("{err:#}").contains("git diff --binary"),
+            "{err:#}"
+        );
     }
 }

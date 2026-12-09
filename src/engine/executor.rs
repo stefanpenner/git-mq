@@ -178,6 +178,28 @@ pub struct CommandExecutor {
     cmd: String,
 }
 
+const MAX_EXECUTOR_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        bail!(
+            "{label} exceeded {} byte limit (got {} bytes)",
+            max_bytes,
+            meta.len()
+        );
+    }
+    Ok(fs::read(path)?)
+}
+
 impl CommandExecutor {
     pub fn new(cmd: impl Into<String>) -> Self {
         Self { cmd: cmd.into() }
@@ -193,6 +215,8 @@ impl GateExecutor for CommandExecutor {
         let payload = serde_json::to_vec(&ExecutorRequestV1::from_gate_request(req))?;
         let out_path = req.summary_path.with_extension("exec.out");
         let err_path = req.summary_path.with_extension("exec.err");
+        let _out_guard = TempFileGuard(out_path.clone());
+        let _err_guard = TempFileGuard(err_path.clone());
         let out_file = File::create(&out_path)?;
         let err_file = File::create(&err_path)?;
 
@@ -251,10 +275,10 @@ impl GateExecutor for CommandExecutor {
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        let stdout_bytes = fs::read(&out_path).unwrap_or_default();
-        let stderr_bytes = fs::read(&err_path).unwrap_or_default();
-        let _ = fs::remove_file(&out_path);
-        let _ = fs::remove_file(&err_path);
+        let stdout_bytes = read_bounded(&out_path, MAX_EXECUTOR_RESPONSE_BYTES, "executor stdout")?;
+        let stderr_bytes =
+            read_bounded(&err_path, MAX_EXECUTOR_RESPONSE_BYTES, "executor stderr")
+                .unwrap_or_default();
 
         if outer_timed_out {
             let err_s = String::from_utf8_lossy(&stderr_bytes);
@@ -292,6 +316,38 @@ impl GateExecutor for CommandExecutor {
                 "unsupported ExecutorResponseV1 schema_version {} (expected 1)",
                 resp.schema_version
             );
+        }
+        if let Some(ref att) = resp.attestation {
+            if let (Some(req_base), Some(att_base)) = (req.base_sha, att.base_sha.as_deref()) {
+                if req_base != att_base {
+                    bail!(
+                        "executor '{}' attested base_sha '{}' != requested '{}'",
+                        self.cmd,
+                        att_base,
+                        req_base
+                    );
+                }
+            }
+            if let (Some(req_cand), Some(att_cand)) =
+                (req.candidate_sha, att.candidate_sha.as_deref())
+            {
+                if req_cand != att_cand {
+                    bail!(
+                        "executor '{}' attested candidate_sha '{}' != requested '{}'",
+                        self.cmd,
+                        att_cand,
+                        req_cand
+                    );
+                }
+            }
+            if att.trust_tier != req.trust_tier {
+                bail!(
+                    "executor '{}' attested trust_tier {:?} != requested {:?}",
+                    self.cmd,
+                    att.trust_tier,
+                    req.trust_tier
+                );
+            }
         }
 
         Ok(GateExecOutput {
@@ -507,5 +563,69 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.to_string().contains("boom"), "{err:#}");
+
+        // Reject bad schema_version, mismatched candidate_sha / base_sha, and wrong trust_tier.
+        let make_req = || GateExecRequest {
+            gate_name: "verify",
+            cmd: "echo hi",
+            worktree: dir.path(),
+            base_sha: Some("base1"),
+            candidate_sha: Some("cand2"),
+            timeout_secs: 5,
+            summary_env_key: "MQ_SUMMARY_JSON",
+            summary_path: &summary_path,
+            workers: 1,
+            batch_number: 1,
+            verify_mode: "full",
+            targets_file: None,
+            verify_targets: &[],
+            changed_paths: &[],
+            trust_tier: TrustTier::Speculative,
+        };
+
+        let bad_schema = CommandExecutor::new(
+            r#"printf '{"schema_version":2,"exit_code":0,"timed_out":false,"output":""}'"#,
+        );
+        assert!(bad_schema
+            .execute(&make_req())
+            .unwrap_err()
+            .to_string()
+            .contains("schema_version 2"));
+
+        let bad_cand = CommandExecutor::new(
+            r#"printf '{"schema_version":1,"exit_code":0,"timed_out":false,"output":"","attestation":{"executor":"x","base_sha":"base1","candidate_sha":"wrong","trust_tier":"speculative","ac_write_blocked":false}}'"#,
+        );
+        assert!(bad_cand
+            .execute(&make_req())
+            .unwrap_err()
+            .to_string()
+            .contains("candidate_sha"));
+
+        let bad_base = CommandExecutor::new(
+            r#"printf '{"schema_version":1,"exit_code":0,"timed_out":false,"output":"","attestation":{"executor":"x","base_sha":"stale","candidate_sha":"cand2","trust_tier":"speculative","ac_write_blocked":false}}'"#,
+        );
+        assert!(bad_base
+            .execute(&make_req())
+            .unwrap_err()
+            .to_string()
+            .contains("base_sha"));
+
+        let bad_tier = CommandExecutor::new(
+            r#"printf '{"schema_version":1,"exit_code":0,"timed_out":false,"output":"","attestation":{"executor":"x","base_sha":"base1","candidate_sha":"cand2","trust_tier":"trusted_main","ac_write_blocked":false}}'"#,
+        );
+        assert!(bad_tier
+            .execute(&make_req())
+            .unwrap_err()
+            .to_string()
+            .contains("trust_tier"));
+
+        // Timed out responses with exit_code=0 preserve timed_out=true and never clean-leak temp files.
+        let timed_out_zero = CommandExecutor::new(
+            r#"printf '{"schema_version":1,"exit_code":0,"timed_out":true,"output":"partial"}'"#,
+        );
+        let to_out = timed_out_zero.execute(&make_req()).unwrap();
+        assert!(to_out.timed_out);
+        assert!(!summary_path.with_extension("exec.out").exists());
+        assert!(!summary_path.with_extension("exec.err").exists());
     }
 }

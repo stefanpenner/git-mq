@@ -176,6 +176,15 @@ pub fn prepare_vm(
     }
     let _ = fs::remove_file(&uds_path);
 
+    let mut guard = FirecrackerVmGuard {
+        child: None,
+        vm_dir: Some(vm_dir.clone()),
+        proxy: None,
+        vsock_uds_path: uds_path.clone(),
+        cleanup_vsock_uds: custom_uds.is_some(),
+        vm_id: vm_id.clone(),
+    };
+
     if let (Some(base), Some(clone_cmd)) = (
         cfg.rootfs_base_path.as_deref().filter(|s| !s.is_empty()),
         cfg.cow_clone_cmd.as_deref().filter(|s| !s.is_empty()),
@@ -202,6 +211,8 @@ pub fn prepare_vm(
         }
     }
 
+    guard.proxy = start_proxy_if_configured(cfg, &uds_path, trust_tier)?;
+
     let mut cmd = if let Some(ref jailer) = cfg.jailer_bin.as_ref().filter(|s| !s.is_empty()) {
         let mut c = Command::new(jailer);
         c.args(["--id", &vm_id, "--exec-file", &cfg.firecracker_bin]);
@@ -223,16 +234,7 @@ pub fn prepare_vm(
     let child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn Firecracker binary '{}'", cfg.firecracker_bin))?;
-
-    let proxy = start_proxy_if_configured(cfg, &uds_path, trust_tier)?;
-    let guard = FirecrackerVmGuard {
-        child: Some(child),
-        vm_dir: Some(vm_dir),
-        proxy,
-        vsock_uds_path: uds_path,
-        cleanup_vsock_uds: custom_uds.is_some(),
-        vm_id,
-    };
+    guard.child = Some(child);
 
     let deadline = Instant::now() + Duration::from_secs(cfg.connect_timeout_secs.max(1));
     while !api_sock.exists() {

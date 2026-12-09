@@ -1,6 +1,6 @@
 # Firecracker KVM Sandbox Example (`git-mq-firecracker`)
 
-Runs `git-mq` gates inside ephemeral Firecracker microVMs over host-local `AF_VSOCK` via [`[executor] kind = "cmd"`](../../README.md#sandboxed-execution-executor).
+Runs `git-mq` gates inside ephemeral Firecracker microVMs over host-local `AF_VSOCK` via [`[executor] kind = "cmd"`](../../docs/executor-protocol.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/firecracker-dark.svg">

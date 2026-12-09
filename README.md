@@ -182,7 +182,7 @@ kind = "cmd"
 cmd = "mq-fc-executor --config firecracker.toml"
 ```
 
-See [`examples/firecracker-kvm/`](examples/firecracker-kvm/) for the Firecracker microVM runner (`mq-fc-executor`), Linux guest `/sbin/init` daemon (`mq-guest-agent`), sample config, and live [`test-firecracker-kvm.sh`](examples/firecracker-kvm/scripts/test-firecracker-kvm.sh) harness.
+See [`docs/executor-protocol.md`](docs/executor-protocol.md) for the complete JSON v1 wire schema, timeout nesting, and attestation guarantees, and [`examples/firecracker-kvm/`](examples/firecracker-kvm/) for the Firecracker microVM runner (`mq-fc-executor`), Linux guest `/sbin/init` daemon (`mq-guest-agent`), sample config, and live [`test-firecracker-kvm.sh`](examples/firecracker-kvm/scripts/test-firecracker-kvm.sh) harness.
 
 - `git mq hook install` blocks direct pushes to `main` across worktrees while allowing `drain`, feature branches, and `refs/mq/*` (`GIT_MQ_ALLOW_DIRECT_PUSH=1` or `GIT_MQ_FORCE_DIRECT_PUSH=1` overrides).
 - `queue_sync = "remote"` (experimental, default `"local"`) syncs queue/failure/claim refs through `origin` (~300–800 ms submit latency; cards stay local). See [PR #1](https://github.com/stefanpenner/git-mq/pull/1).
@@ -191,7 +191,7 @@ See [`examples/firecracker-kvm/`](examples/firecracker-kvm/) for the Firecracker
 ## Formal verification
 
 - **Lean 4** (`formal/lean/MergeQueue.lean`, zero `sorry`): bisect, conservation, and truncation proofs.
-- **TLA+** (`formal/tla/`): model-checked specs for `StackOwnership`, `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, `WorktreeLease`, `FixerDispatch`, and `CancelReplacePrune`.
+- **TLA+** (`formal/tla/`): model-checked specs for `StackOwnership`, `MergeQueue`, `ClaimLease`, `StateLock`, `PrePushGuard`, `WorktreeLease`, `FixerDispatch`, `CancelReplacePrune`, and `ExecutorProtocol`.
 
 Run `./formal/verify.sh` to check both.
 

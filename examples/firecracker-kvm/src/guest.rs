@@ -1,10 +1,27 @@
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{VsockControlRequest, VsockControlResponse};
+
+#[cfg(unix)]
+fn kill_guest_process_group(child: &mut Child) {
+    let pgid = child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_guest_process_group(child: &mut Child) {
+    let _ = child.kill();
+}
 
 /// Reusable in-process guest handler: applies `patch_diff` without `.git/`, exports `MQ_*` env,
 /// executes `req.cmd`, and returns stdout+stderr plus optional `MQ_SUMMARY_JSON` payload.
@@ -12,6 +29,20 @@ pub fn execute_guest_control_request(
     req: &VsockControlRequest,
     workdir: &Path,
 ) -> VsockControlResponse {
+    if req.schema_version != 1 {
+        return VsockControlResponse {
+            schema_version: 1,
+            exit_code: Some(1),
+            timed_out: false,
+            output: format!(
+                "unsupported VsockControlRequest schema_version {} (expected 1)",
+                req.schema_version
+            ),
+            summary_json: None,
+            reseeded_entropy: req.entropy_seed_hex.is_some(),
+        };
+    }
+
     let mut combined_out = String::new();
     if !req.patch_diff.is_empty() {
         let apply_res = Command::new("git")
@@ -57,6 +88,25 @@ pub fn execute_guest_control_request(
     let _ = fs::create_dir_all(&tmp_base);
     let summary_path = tmp_base.join("summary.json");
     let targets_path = tmp_base.join("targets.txt");
+    let capture_path = tmp_base.join("gate.out");
+
+    let (stdout_cfg, stderr_cfg) = match File::create(&capture_path).and_then(|f| {
+        let f2 = f.try_clone()?;
+        Ok((f, f2))
+    }) {
+        Ok((f1, f2)) => (Stdio::from(f1), Stdio::from(f2)),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_base);
+            return VsockControlResponse {
+                schema_version: 1,
+                exit_code: Some(1),
+                timed_out: false,
+                output: format!("failed creating guest output capture file: {e}"),
+                summary_json: None,
+                reseeded_entropy: req.entropy_seed_hex.is_some(),
+            };
+        }
+    };
 
     let mut command = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -75,8 +125,8 @@ pub fn execute_guest_control_request(
         .env("MQ_VERIFY_MODE", &req.verify_mode)
         .env("MQ_GUEST_WORKSPACE", &req.guest_workspace)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
 
     if !req.verify_targets.is_empty() {
         let _ = fs::write(&targets_path, format!("{}\n", req.verify_targets.join("\n")));
@@ -90,6 +140,17 @@ pub fn execute_guest_control_request(
         command.env("MQ_RBE_PROXY_ADDR", format!("127.0.0.1:{port}"));
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
     let timeout = Duration::from_secs(req.timeout_secs.max(1));
     let deadline = Instant::now() + timeout;
     let resp = match command.spawn() {
@@ -100,7 +161,7 @@ pub fn execute_guest_control_request(
                     Ok(Some(st)) => break st.code(),
                     Ok(None) if Instant::now() >= deadline => {
                         timed_out = true;
-                        let _ = child.kill();
+                        kill_guest_process_group(&mut child);
                         let _ = child.wait();
                         break None;
                     }
@@ -111,15 +172,8 @@ pub fn execute_guest_control_request(
                     }
                 }
             };
-            if let Some(mut out) = child.stdout.take() {
-                let mut s = String::new();
-                let _ = out.read_to_string(&mut s);
-                combined_out.push_str(&s);
-            }
-            if let Some(mut err) = child.stderr.take() {
-                let mut s = String::new();
-                let _ = err.read_to_string(&mut s);
-                combined_out.push_str(&s);
+            if let Ok(captured) = fs::read(&capture_path) {
+                combined_out.push_str(&String::from_utf8_lossy(&captured));
             }
             let summary_json = fs::read_to_string(&summary_path).ok();
             VsockControlResponse {

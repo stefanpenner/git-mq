@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const AC_UPDATE_NEEDLE: &[u8] = b"ActionCache/UpdateActionResult";
+pub const AC_UPDATE_NEEDLE_LEN: usize = AC_UPDATE_NEEDLE.len();
 
 /// Control request sent from host coordinator to Firecracker guest agent over `AF_VSOCK`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
