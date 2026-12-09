@@ -4,5 +4,6 @@ pub mod drain;
 pub mod git;
 pub mod hook;
 pub mod lock;
+pub mod metrics;
 pub mod runner;
 pub mod wt;

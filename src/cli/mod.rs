@@ -38,8 +38,12 @@ pub enum Command {
         #[arg(long)]
         local_only: bool,
     },
-    /// Show latency, failure-rate, conflict-rate, and throughput metrics.
-    Stats,
+    /// Show SRE Golden Signals (latency, traffic, errors, saturation) and worktree telemetry.
+    Stats {
+        /// Aggregate metrics across all local repositories from ~/.local/state/git-mq/metrics.jsonl.
+        #[arg(long)]
+        global: bool,
+    },
     /// Print <=2 KB failure cards for quarantined items (hides actively claimed unless --all).
     Failures {
         #[arg(long)]

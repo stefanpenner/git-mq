@@ -640,6 +640,14 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         "Work in {}, commit changes, and run `git mq submit`.",
         lease.path
     );
+    crate::engine::metrics::record(
+        &crate::engine::metrics::repo_metrics_path(&paths.root),
+        &crate::engine::metrics::MetricsEvent::Worktree {
+            ts: crate::engine::metrics::now_unix(),
+            repo: repo.repo_name(),
+            action: if opts.from.is_empty() { "new" } else { "stacked_new" }.into(),
+        },
+    );
     Ok(WtNewReport {
         lease,
         base_sha,
@@ -1340,6 +1348,14 @@ pub fn wt_rm(
         },
     );
 
+    crate::engine::metrics::record(
+        &crate::engine::metrics::repo_metrics_path(&paths.root),
+        &crate::engine::metrics::MetricsEvent::Worktree {
+            ts: crate::engine::metrics::now_unix(),
+            repo: repo.repo_name(),
+            action: if outcome == "archived" { "archive" } else { "prune" }.into(),
+        },
+    );
     Ok(WtRmReport {
         name: name.to_string(),
         outcome: outcome.into(),
@@ -1705,6 +1721,14 @@ pub fn on_item_settled(
 
         if safe_to_reap {
             remove_worktree_and_refs(repo, paths, &main_root, &lease);
+            crate::engine::metrics::record(
+                &crate::engine::metrics::repo_metrics_path(&paths.root),
+                &crate::engine::metrics::MetricsEvent::Worktree {
+                    ts: crate::engine::metrics::now_unix(),
+                    repo: repo.repo_name(),
+                    action: "prune".into(),
+                },
+            );
             {
                 let _lock = StateLock::acquire_blocking(paths)?;
                 if let Some(mut cur) = read_lease_unlocked(paths, lease_name) {

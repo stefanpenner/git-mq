@@ -512,6 +512,8 @@ run = "test -f '{}'"
     // Stats & status check.
     let stats = repo.mq_json(&["stats"]);
     assert_eq!(stats["landed"], 1);
+    assert!(stats["golden_signals"]["latency"]["verify_secs"]["p99_secs"].is_number());
+    assert!(stats["history"]["batches"].as_u64().unwrap() >= 1);
     let status = repo.mq_json(&["status"]);
     assert!(status["next_action"].as_str().is_some());
 

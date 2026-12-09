@@ -253,6 +253,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
 
         // Phase 2 (NO StateLock held across slow git/build/test/push I/O!):
         // Concurrent submits, pause/resume, and cancels proceed in milliseconds.
+        let batch_started = std::time::Instant::now();
         let outcome = run_bisect(
             &batch_items,
             cfg.queue.bisect_mode(),
@@ -424,6 +425,26 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         for (it, _) in &outcome.quarantined {
             let _ = wt::on_item_settled(repo, paths, &cfg, it, false, Some(&it.id), &base_sha);
         }
+
+        let conflicts = outcome
+            .quarantined
+            .iter()
+            .filter(|(_, detail)| matches!(detail.reason, QuarantineReason::RebaseConflict))
+            .count();
+        crate::engine::metrics::record(
+            &crate::engine::metrics::repo_metrics_path(&paths.root),
+            &crate::engine::metrics::MetricsEvent::Batch {
+                ts: crate::engine::metrics::now_unix(),
+                repo: repo.repo_name(),
+                batch_number,
+                batch_size: batch_items.len(),
+                landed: outcome.landed.len(),
+                quarantined: outcome.quarantined.len(),
+                conflicts,
+                bisects: usize::from(outcome.verify_calls > 1),
+                verify_secs: batch_started.elapsed().as_secs_f64(),
+            },
+        );
 
         if stale_lease_hit {
             continue;

@@ -19,6 +19,7 @@ use crate::engine::hook::{
     uninstall_pre_push_hook, PrePushDecision,
 };
 use crate::engine::lock::MqPaths;
+use crate::engine::metrics::{self, MetricsEvent};
 use crate::engine::wt::{
     self, format_dag_human, wt_adopt_scan, wt_adopt_single, wt_dag, wt_new, wt_renew, wt_rm,
     WtNewOptions,
@@ -35,7 +36,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         Command::Drain(args) => cmd_drain(&repo, &paths, args, json),
         Command::Status => cmd_status(&repo, &paths, json),
         Command::Sync { local_only } => cmd_sync(&repo, local_only, json),
-        Command::Stats => cmd_stats(&repo, &paths, json),
+        Command::Stats { global } => cmd_stats(&repo, &paths, global, json),
         Command::Failures { latest, id, all } => {
             cmd_failures(&repo, &paths, latest, id.as_deref(), all, json)
         }
@@ -203,6 +204,14 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
     if let Some(ref lid) = item.lease_id {
         payload["lease_id"] = serde_json::json!(lid);
     }
+    metrics::record(
+        &metrics::repo_metrics_path(&paths.root),
+        &MetricsEvent::Submit {
+            ts: metrics::now_unix(),
+            repo: repo.repo_name(),
+            stacked: !item.after.is_empty(),
+        },
+    );
     emit(&payload, json, || {
         format!("submitted {} ({}) -> {}", item.id, &item.sha[..8.min(item.sha.len())], item.ref_name)
     })?;
@@ -362,21 +371,121 @@ fn cmd_status(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn cmd_stats(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
+fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Result<i32> {
+    if global {
+        let rollup = metrics::global_metrics_path()
+            .map(|p| metrics::summarize_log(&p))
+            .unwrap_or_default();
+        let resolved = rollup.landed + rollup.quarantined;
+        let fail_rate = if resolved > 0 { rollup.quarantined as f64 / resolved as f64 * 100.0 } else { 0.0 };
+        let conflict_rate = if resolved > 0 { rollup.conflicts as f64 / resolved as f64 * 100.0 } else { 0.0 };
+        let avg_batch = if rollup.batches > 0 { resolved as f64 / rollup.batches as f64 } else { 0.0 };
+        emit(&rollup, json, || {
+            format!(
+                "Global ({} repos)\nTraffic     submits={} (stacked={})  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr\nLatency     verify: min={:.1}s p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (quarantined={} conflict={} [{:.1}%])  bisects={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
+                rollup.repos_count,
+                rollup.submits,
+                rollup.stacked_submits,
+                rollup.landed,
+                rollup.batches,
+                avg_batch,
+                rollup.peak_1h_landed,
+                rollup.verify_latency.min_secs,
+                rollup.verify_latency.p50_secs,
+                rollup.verify_latency.p95_secs,
+                rollup.verify_latency.p99_secs,
+                rollup.verify_latency.max_secs,
+                fail_rate,
+                rollup.quarantined,
+                rollup.conflicts,
+                conflict_rate,
+                rollup.bisects,
+                rollup.wt_created,
+                rollup.wt_stacked,
+                rollup.wt_pruned,
+                rollup.wt_archived,
+                rollup.claims,
+            )
+        })?;
+        return Ok(0);
+    }
+
     let (cfg, _, _, target_branch) = load_trusted_target_config(repo, false)?;
     let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
     let stats = state.compute_stats();
-    emit(&stats, json, || {
+    let history = metrics::summarize_log(&metrics::repo_metrics_path(&paths.root));
+    let mut payload = serde_json::to_value(&stats)?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "golden_signals".into(),
+            serde_json::json!({
+                "traffic": {
+                    "total_submitted": stats.total_submitted,
+                    "landed": stats.landed,
+                    "batches": stats.batches_total,
+                    "avg_batch_size": stats.avg_batch_size,
+                    "peak_1h_landed": stats.peak_1h_landed,
+                    "active_landed_per_hr": stats.active_landed_per_hr,
+                    "landed_per_hr": stats.landed_per_hr,
+                },
+                "latency": {
+                    "verify_secs": stats.verify_latency,
+                    "queue_wait_secs": stats.wait_latency,
+                },
+                "errors": {
+                    "failure_rate": stats.failure_rate,
+                    "quarantined": stats.quarantined,
+                    "gate_failure_count": stats.gate_failure_count,
+                    "gate_failure_rate": stats.gate_failure_rate,
+                    "conflict_count": stats.conflict_count,
+                    "conflict_rate": stats.conflict_rate,
+                    "bisects": history.bisects,
+                },
+                "saturation": {
+                    "queue_depth": stats.queue_depth,
+                    "queued": stats.queued,
+                    "testing": stats.testing,
+                    "effective_batch_size": stats.effective_batch_size,
+                    "consecutive_failures": stats.consecutive_failures,
+                },
+            }),
+        );
+        obj.insert("history".into(), serde_json::to_value(&history)?);
+    }
+    emit(&payload, json, || {
         format!(
-            "submitted={} landed={} quarantined={} avg_wait={:.1}s avg_verify={:.1}s fail_rate={:.1}% conflict_rate={:.1}% landed/hr={:.1}",
+            "Traffic     submitted={}  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr  active={:.1}/hr  overall={:.1}/hr\nLatency     verify: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s | wait: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (gate={} [{:.1}%]  conflict={} [{:.1}%])  bisects={}\nSaturation  queue_depth={} (queued={} testing={})  batch_size={}  consecutive_failures={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}",
             stats.total_submitted,
             stats.landed,
-            stats.quarantined,
-            stats.avg_queue_wait_secs,
-            stats.avg_verify_secs,
+            stats.batches_total,
+            stats.avg_batch_size,
+            stats.peak_1h_landed,
+            stats.active_landed_per_hr,
+            stats.landed_per_hr,
+            stats.verify_latency.p50_secs,
+            stats.verify_latency.p95_secs,
+            stats.verify_latency.p99_secs,
+            stats.verify_latency.max_secs,
+            stats.wait_latency.p50_secs,
+            stats.wait_latency.p95_secs,
+            stats.wait_latency.p99_secs,
+            stats.wait_latency.max_secs,
             stats.failure_rate * 100.0,
+            stats.gate_failure_count,
+            stats.gate_failure_rate * 100.0,
+            stats.conflict_count,
             stats.conflict_rate * 100.0,
-            stats.landed_per_hr
+            history.bisects,
+            stats.queue_depth,
+            stats.queued,
+            stats.testing,
+            stats.effective_batch_size,
+            stats.consecutive_failures,
+            history.wt_created,
+            history.wt_stacked,
+            history.wt_pruned,
+            history.wt_archived,
+            history.claims,
         )
     })?;
     Ok(0)
@@ -394,7 +503,18 @@ fn cmd_claim(
     json: bool,
 ) -> Result<i32> {
     let rep = claim_failure(repo, paths, id, owner, session, ttl_secs, local_only)?;
-    let code = if rep.status == "claimed" { 0 } else { 1 };
+    let code = if rep.status == "claimed" {
+        metrics::record(
+            &metrics::repo_metrics_path(&paths.root),
+            &MetricsEvent::Claim {
+                ts: metrics::now_unix(),
+                repo: repo.repo_name(),
+            },
+        );
+        0
+    } else {
+        1
+    };
     emit(&rep, json, || match rep.status.as_str() {
         "claimed" => {
             let lid = rep.lease.as_ref().map(|l| l.item_id.as_str()).unwrap_or("");
