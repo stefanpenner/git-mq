@@ -15,6 +15,14 @@ categories = ["command-line-utilities", "development-tools"]
 default = ["tui"]
 tui = ["dep:ratatui", "dep:crossterm"]
 
+[[bin]]
+name = "git-mq"
+path = "src/main.rs"
+
+[[bin]]
+name = "mq-guest-agent"
+path = "src/bin/mq_guest_agent.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }

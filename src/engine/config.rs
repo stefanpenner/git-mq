@@ -64,6 +64,10 @@ pub struct FirecrackerConfig {
     pub jailer_bin: Option<String>,
     pub snapshot_path: String,
     pub mem_file_path: String,
+    /// Exact vsock UDS path recorded inside `snapshot_path` when restoring without `jailer`.
+    pub snapshot_vsock_uds_path: Option<String>,
+    /// Exact rootfs block path recorded inside `snapshot_path` (destination for `cow_clone_cmd`).
+    pub snapshot_rootfs_path: Option<String>,
     pub rootfs_base_path: Option<String>,
     pub cow_clone_cmd: Option<String>,
     pub runtime_dir: String,
@@ -86,6 +90,8 @@ impl Default for FirecrackerConfig {
             jailer_bin: None,
             snapshot_path: String::new(),
             mem_file_path: String::new(),
+            snapshot_vsock_uds_path: None,
+            snapshot_rootfs_path: None,
             rootfs_base_path: None,
             cow_clone_cmd: None,
             runtime_dir: "/tmp/git-mq-fc".into(),
@@ -732,6 +738,8 @@ kind = "firecracker_vsock"
 [executor.firecracker]
 snapshot_path = "/var/lib/mq/main.snap"
 mem_file_path = "/var/lib/mq/main.mem"
+snapshot_vsock_uds_path = "/tmp/git-mq-fc/v.sock"
+snapshot_rootfs_path = "/var/lib/mq/root.ext4"
 rbe_upstream_addr = "127.0.0.1:8980"
 speculative_ac_policy = "block"
 control_port = 5200
@@ -744,6 +752,8 @@ rbe_proxy_port = 5201
         assert_eq!(fc.firecracker_bin, "firecracker");
         assert_eq!(fc.snapshot_path, "/var/lib/mq/main.snap");
         assert_eq!(fc.mem_file_path, "/var/lib/mq/main.mem");
+        assert_eq!(fc.snapshot_vsock_uds_path.as_deref(), Some("/tmp/git-mq-fc/v.sock"));
+        assert_eq!(fc.snapshot_rootfs_path.as_deref(), Some("/var/lib/mq/root.ext4"));
         assert_eq!(fc.rbe_upstream_addr.as_deref(), Some("127.0.0.1:8980"));
         assert_eq!(fc.speculative_ac_policy, AcWritePolicy::Block);
         assert!(fc.reseed_entropy);

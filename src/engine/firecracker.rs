@@ -126,7 +126,7 @@ pub fn execute_guest_control_request(req: &VsockControlRequest, workdir: &Path) 
     let mut combined_out = String::new();
     if !req.patch_diff.is_empty() {
         let apply_res = Command::new("git")
-            .args(["apply", "--allow-empty", "-"])
+            .args(["apply", "-"])
             .current_dir(workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -198,6 +198,7 @@ pub fn execute_guest_control_request(req: &VsockControlRequest, workdir: &Path) 
     }
     if let Some(port) = req.rbe_proxy_port {
         command.env("MQ_RBE_VSOCK_PORT", port.to_string());
+        command.env("MQ_RBE_PROXY_ADDR", format!("127.0.0.1:{port}"));
     }
 
     let timeout = Duration::from_secs(req.timeout_secs.max(1));
@@ -262,60 +263,108 @@ mod unix_impl {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::CommandExt;
 
-    /// Connect to Firecracker's host-side vsock UDS and issue `CONNECT <port>\n` -> `OK ...\n`.
+    /// Connect to Firecracker's host-side vsock UDS and issue `CONNECT <port>\n` -> `OK ...\n`,
+    /// retrying transient post-snapshot re-activation EOFs/resets until `timeout`.
     pub fn connect_firecracker_vsock(
         uds_path: &Path,
         port: u32,
         timeout: Duration,
     ) -> Result<UnixStream> {
         let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
-        let mut stream = loop {
-            match UnixStream::connect(uds_path) {
-                Ok(s) => break s,
+        loop {
+            let mut stream = match UnixStream::connect(uds_path) {
+                Ok(s) => s,
                 Err(e)
                     if matches!(
                         e.kind(),
-                        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::WouldBlock
+                        ErrorKind::NotFound
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::WouldBlock
+                            | ErrorKind::ConnectionReset
                     ) && Instant::now() < deadline =>
                 {
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
                 }
                 Err(e) => {
                     return Err(e).with_context(|| {
                         format!("failed to connect to Firecracker vsock UDS {}", uds_path.display())
                     });
                 }
+            };
+
+            let rw_timeout = timeout.max(Duration::from_secs(1));
+            stream.set_read_timeout(Some(rw_timeout))?;
+            stream.set_write_timeout(Some(rw_timeout))?;
+
+            let handshake = format!("CONNECT {port}\n");
+            if let Err(e) = stream.write_all(handshake.as_bytes()).and_then(|()| stream.flush()) {
+                if Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                return Err(e).with_context(|| {
+                    format!("failed writing Firecracker vsock CONNECT {port} handshake")
+                });
             }
-        };
 
-        stream.set_read_timeout(Some(timeout.max(Duration::from_secs(1))))?;
-        stream.set_write_timeout(Some(timeout.max(Duration::from_secs(1))))?;
+            // Read single handshake line byte-by-byte so we never over-read the framed payload.
+            let mut line = Vec::with_capacity(64);
+            let mut byte = [0u8; 1];
+            let mut transient_eof = false;
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) => {
+                        transient_eof = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        line.push(byte[0]);
+                        if line.len() > 256 {
+                            bail!("Firecracker vsock handshake line exceeded 256 bytes");
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock
+                                | ErrorKind::TimedOut
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        transient_eof = true;
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("failed reading Firecracker vsock CONNECT {port} ack")
+                        });
+                    }
+                }
+            }
 
-        let handshake = format!("CONNECT {port}\n");
-        stream.write_all(handshake.as_bytes())?;
-        stream.flush()?;
-
-        // Read single handshake line byte-by-byte so we never over-read the framed payload.
-        let mut line = Vec::with_capacity(64);
-        let mut byte = [0u8; 1];
-        loop {
-            let n = stream.read(&mut byte)?;
-            if n == 0 {
+            if transient_eof {
+                if Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
                 bail!("EOF waiting for Firecracker vsock CONNECT OK on port {port}");
             }
-            if byte[0] == b'\n' {
-                break;
+
+            let ack = String::from_utf8_lossy(&line);
+            if !ack.starts_with("OK ") {
+                if Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                bail!("Firecracker vsock CONNECT {port} rejected: '{ack}'");
             }
-            line.push(byte[0]);
-            if line.len() > 256 {
-                bail!("Firecracker vsock handshake line exceeded 256 bytes");
-            }
+            return Ok(stream);
         }
-        let ack = String::from_utf8_lossy(&line);
-        if !ack.starts_with("OK ") {
-            bail!("Firecracker vsock CONNECT {port} rejected: '{ack}'");
-        }
-        Ok(stream)
     }
 
     /// Host-side guest->host vsock RBE proxy enforcing speculative ActionCache write policy.
@@ -445,27 +494,78 @@ mod unix_impl {
         });
     }
 
-    /// Issue a minimal HTTP/1.1 PUT against Firecracker's local API Unix domain socket.
+    /// Issue a minimal HTTP/1.1 PUT against Firecracker's local API Unix domain socket
+    /// without waiting for EOF on keep-alive responses.
     pub fn firecracker_put_unix(api_sock: &Path, path: &str, json_body: &str) -> Result<()> {
         let mut sock = UnixStream::connect(api_sock).with_context(|| {
             format!("failed to connect to Firecracker API socket {}", api_sock.display())
         })?;
-        sock.set_read_timeout(Some(Duration::from_secs(10)))?;
-        sock.set_write_timeout(Some(Duration::from_secs(10)))?;
+        sock.set_read_timeout(Some(Duration::from_secs(15)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(15)))?;
 
         let req = format!(
             "PUT {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             json_body.len(),
             json_body
         );
-        sock.write_all(req.as_bytes())?;
-        sock.flush()?;
+        sock.write_all(req.as_bytes())
+            .and_then(|()| sock.flush())
+            .with_context(|| format!("failed writing Firecracker PUT {path}"))?;
 
-        let mut resp = String::new();
-        sock.read_to_string(&mut resp)?;
-        let status_line = resp.lines().next().unwrap_or("");
+        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if buf.len() >= 64 * 1024 {
+                bail!("Firecracker PUT {path} headers exceeded 64 KiB");
+            }
+            let n = sock
+                .read(&mut chunk)
+                .with_context(|| format!("failed reading Firecracker PUT {path} headers"))?;
+            if n == 0 {
+                bail!(
+                    "unexpected EOF reading Firecracker PUT {path} headers: {}",
+                    String::from_utf8_lossy(&buf)
+                );
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+
+        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let status_line = headers.lines().next().unwrap_or("");
+        if status_line.contains(" 204 ") {
+            return Ok(());
+        }
+
+        let content_length = headers
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let body_start = header_end + 4;
+        while buf.len() - body_start < content_length {
+            let n = sock
+                .read(&mut chunk)
+                .with_context(|| format!("failed reading Firecracker PUT {path} body"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        let body = String::from_utf8_lossy(&buf[body_start..]);
         if !status_line.contains(" 200 ") && !status_line.contains(" 204 ") {
-            bail!("Firecracker PUT {path} failed: '{status_line}' body={resp}");
+            bail!("Firecracker PUT {path} failed: '{status_line}' body={body}");
         }
         Ok(())
     }
@@ -476,6 +576,7 @@ mod unix_impl {
         pub(super) vm_dir: Option<PathBuf>,
         pub(super) proxy: Option<RbeVsockProxy>,
         pub(super) vsock_uds_path: PathBuf,
+        pub(super) cleanup_vsock_uds: bool,
         pub(super) vm_id: String,
     }
 
@@ -501,6 +602,9 @@ mod unix_impl {
                 let _ = child.wait();
             }
             drop(self.proxy.take());
+            if self.cleanup_vsock_uds {
+                let _ = fs::remove_file(&self.vsock_uds_path);
+            }
             if let Some(dir) = self.vm_dir.take() {
                 let _ = fs::remove_dir_all(&dir);
             }
@@ -526,6 +630,7 @@ mod unix_impl {
                 vm_dir: None,
                 proxy,
                 vsock_uds_path: uds_path,
+                cleanup_vsock_uds: false,
                 vm_id,
             });
         }
@@ -533,13 +638,33 @@ mod unix_impl {
         let vm_dir = PathBuf::from(&cfg.runtime_dir).join(&vm_id);
         fs::create_dir_all(&vm_dir)?;
         let api_sock = vm_dir.join("a.sock");
-        let uds_path = vm_dir.join("v.sock");
+        let custom_uds = cfg
+            .snapshot_vsock_uds_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let uds_path = custom_uds
+            .map(PathBuf::from)
+            .unwrap_or_else(|| vm_dir.join("v.sock"));
+        if let Some(parent) = uds_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let _ = fs::remove_file(&uds_path);
 
         if let (Some(base), Some(clone_cmd)) = (
             cfg.rootfs_base_path.as_deref().filter(|s| !s.is_empty()),
             cfg.cow_clone_cmd.as_deref().filter(|s| !s.is_empty()),
         ) {
-            let dest = vm_dir.join("root.ext4");
+            let dest = cfg
+                .snapshot_rootfs_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| vm_dir.join("root.ext4"));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
             let rendered = clone_cmd
                 .replace("{base}", base)
                 .replace("{dest}", &dest.display().to_string());
@@ -581,6 +706,7 @@ mod unix_impl {
             vm_dir: Some(vm_dir),
             proxy,
             vsock_uds_path: uds_path.clone(),
+            cleanup_vsock_uds: custom_uds.is_some(),
             vm_id,
         };
 
@@ -594,7 +720,10 @@ mod unix_impl {
 
         let load_body = serde_json::json!({
             "snapshot_path": cfg.snapshot_path,
-            "mem_file_path": cfg.mem_file_path,
+            "mem_backend": {
+                "backend_path": cfg.mem_file_path,
+                "backend_type": "File",
+            },
             "enable_diff_snapshots": false,
             "resume_vm": true,
         })
@@ -641,7 +770,7 @@ mod unix_impl {
         cfg: &FirecrackerConfig,
         req: &GateExecRequest<'_>,
     ) -> Result<GateExecOutput> {
-        let guard = prepare_vm(cfg, req)?;
+        let guard = prepare_vm(cfg, req).context("prepare Firecracker microVM")?;
         let patch_diff = compute_git_patch(req.worktree, req.base_sha, req.candidate_sha);
         let entropy_seed_hex = if cfg.reseed_entropy {
             Some(generate_entropy_seed_hex())
@@ -678,10 +807,17 @@ mod unix_impl {
                 .max(cfg.connect_timeout_secs)
                 .saturating_add(5),
         );
-        let mut stream =
-            connect_firecracker_vsock(&guard.vsock_uds_path, cfg.control_port, timeout)?;
-        write_framed_json(&mut stream, &ctrl_req)?;
-        let ctrl_resp: VsockControlResponse = read_framed_json(&mut stream)?;
+        let mut stream = connect_firecracker_vsock(&guard.vsock_uds_path, cfg.control_port, timeout)
+            .with_context(|| {
+                format!(
+                    "connect Firecracker vsock {}:{}",
+                    guard.vsock_uds_path.display(),
+                    cfg.control_port
+                )
+            })?;
+        write_framed_json(&mut stream, &ctrl_req).context("write Firecracker vsock control request")?;
+        let ctrl_resp: VsockControlResponse =
+            read_framed_json(&mut stream).context("read Firecracker vsock control response")?;
 
         let ac_write_blocked = guard.ac_write_blocked();
         let vm_id = guard.vm_id.clone();
@@ -930,6 +1066,7 @@ mod tests {
         let dir = short_tmp();
         let api_sock = dir.path().join("a.sock");
         let listener = UnixListener::bind(&api_sock).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
         let srv = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
@@ -939,18 +1076,26 @@ mod tests {
             assert!(req.starts_with("PUT /snapshot/load HTTP/1.1\r\n"), "{req}");
             assert!(req.contains(r#""resume_vm":true"#), "{req}");
             assert!(req.contains(r#""snapshot_path":"/snap""#), "{req}");
-            conn.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            assert!(req.contains(r#""backend_path":"/mem""#), "{req}");
+            assert!(req.contains(r#""backend_type":"File""#), "{req}");
+            conn.write_all(b"HTTP/1.1 204 No Content\r\nServer: Firecracker\r\n\r\n")
                 .unwrap();
+            // Intentionally keep the keep-alive connection open until client returns.
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let body = serde_json::json!({
             "snapshot_path": "/snap",
-            "mem_file_path": "/mem",
+            "mem_backend": {
+                "backend_path": "/mem",
+                "backend_type": "File"
+            },
             "enable_diff_snapshots": false,
             "resume_vm": true
         })
         .to_string();
         firecracker_put_unix(&api_sock, "/snapshot/load", &body).unwrap();
+        let _ = done_tx.send(());
         srv.join().unwrap();
 
         // Verify RAII guard removes ephemeral runtime dir cleanly on drop.
@@ -962,6 +1107,7 @@ mod tests {
                 vm_dir: Some(owned_dir.clone()),
                 proxy: None,
                 vsock_uds_path: owned_dir.join("v.sock"),
+                cleanup_vsock_uds: false,
                 vm_id: "vm-cleanup".into(),
             };
             assert!(owned_dir.exists());

@@ -515,7 +515,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                             .sum::<usize>();
                         d
                     }
-                    Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", e.to_string(), &base_sha),
+                    Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", format!("{e:#}"), &base_sha),
                 };
 
                 let gate_progress: Vec<GateProgress> = dag
