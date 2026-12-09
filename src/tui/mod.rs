@@ -26,7 +26,10 @@ pub struct AppState {
     pub queue: QueueState,
     pub selected: usize,
     pub overlay: OverlayMode,
+    pub search_mode: bool,
+    pub search_query: String,
     pub status_msg: String,
+    pub inspected_id: Option<String>,
     pub diff_cache: String,
     pub failure_cache: String,
     pub log_cache: String,
@@ -34,25 +37,38 @@ pub struct AppState {
 
 impl AppState {
     pub fn selectable_items(&self) -> Vec<&QueueItem> {
+        let query = self.search_query.trim().to_lowercase();
+        let matches_query = |i: &&QueueItem| {
+            query.is_empty()
+                || i.id.to_lowercase().contains(&query)
+                || i.branch.to_lowercase().contains(&query)
+                || i.failure_summary
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(&query))
+        };
+
         let mut out: Vec<&QueueItem> = self
             .queue
             .items
             .iter()
             .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
+            .filter(matches_query)
             .collect();
         out.extend(
             self.queue
                 .items
                 .iter()
-                .filter(|i| matches!(i.state, ItemState::Quarantined(_))),
+                .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
+                .filter(matches_query),
         );
         out.extend(
             self.queue
                 .items
                 .iter()
                 .filter(|i| matches!(i.state, ItemState::Landed))
+                .filter(matches_query)
                 .rev()
-                .take(10),
+                .take(15),
         );
         out
     }
@@ -82,6 +98,31 @@ pub fn run_tui(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
     res
 }
 
+fn sync_inspector_cache(app: &mut AppState, repo: &GitRepo, paths: &MqPaths) {
+    let curr = app.current_item();
+    let curr_id = curr.as_ref().map(|i| i.id.clone());
+    if curr_id == app.inspected_id {
+        return;
+    }
+    app.inspected_id = curr_id;
+    match curr {
+        Some(it) => {
+            app.failure_cache = if matches!(it.state, ItemState::Quarantined(_)) {
+                inspect::read_failure_card(paths, Some(&it))
+            } else {
+                String::new()
+            };
+            app.diff_cache = repo
+                .show_diff_summary(&it.sha)
+                .unwrap_or_else(|e| format!("unable to load diff: {e}"));
+        }
+        None => {
+            app.failure_cache.clear();
+            app.diff_cache.clear();
+        }
+    }
+}
+
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     repo: &GitRepo,
@@ -93,7 +134,10 @@ fn run_loop(
         queue: load_state(paths, repo, &target_branch, "", cfg.queue.batch_size),
         selected: 0,
         overlay: OverlayMode::None,
-        status_msg: "Ready".into(),
+        search_mode: false,
+        search_query: String::new(),
+        status_msg: String::new(),
+        inspected_id: None,
         diff_cache: String::new(),
         failure_cache: String::new(),
         log_cache: String::new(),
@@ -111,6 +155,7 @@ fn run_loop(
             if max_len > 0 && app.selected >= max_len {
                 app.selected = max_len - 1;
             }
+            sync_inspector_cache(&mut app, repo, paths);
             last_refresh = Instant::now();
         }
 
@@ -121,9 +166,44 @@ fn run_loop(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                if app.search_mode {
+                    match key.code {
+                        KeyCode::Esc => {
+                            app.search_mode = false;
+                            app.search_query.clear();
+                            app.selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            app.search_mode = false;
+                        }
+                        KeyCode::Backspace => {
+                            app.search_query.pop();
+                            app.selected = 0;
+                        }
+                        KeyCode::Char(c) => {
+                            app.search_query.push(c);
+                            app.selected = 0;
+                        }
+                        _ => {}
+                    }
+                    sync_inspector_cache(&mut app, repo, paths);
+                    continue;
+                }
+
                 match key.code {
                     KeyCode::Char('q') => break,
-                    KeyCode::Esc => app.overlay = OverlayMode::None,
+                    KeyCode::Esc => {
+                        if app.overlay != OverlayMode::None {
+                            app.overlay = OverlayMode::None;
+                        } else if !app.search_query.is_empty() {
+                            app.search_query.clear();
+                            app.selected = 0;
+                        }
+                    }
+                    KeyCode::Char('/') => {
+                        app.search_mode = true;
+                        app.overlay = OverlayMode::None;
+                    }
                     KeyCode::Up | KeyCode::Char('k') => {
                         app.selected = app.selected.saturating_sub(1);
                     }
@@ -224,6 +304,7 @@ fn run_loop(
                     }
                     _ => {}
                 }
+                sync_inspector_cache(&mut app, repo, paths);
             }
         }
     }

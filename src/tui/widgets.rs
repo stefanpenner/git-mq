@@ -4,28 +4,40 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::core::state::{BisectNode, ItemState, Priority};
+use crate::core::state::{BisectNode, ItemState, Priority, QueueItem};
 use crate::engine::daemon::now_unix;
 use crate::tui::inspect::OverlayMode;
 use crate::tui::AppState;
 
+// Tokyo Night inspired palette (matching otel-explorer).
+const BLUE: Color = Color::Rgb(122, 162, 247);
+const PURPLE: Color = Color::Rgb(187, 154, 247);
+const GREEN: Color = Color::Rgb(158, 206, 106);
+const RED: Color = Color::Rgb(247, 118, 142);
+const YELLOW: Color = Color::Rgb(224, 175, 104);
+const WHITE: Color = Color::Rgb(192, 202, 245);
+const OFF_WHITE: Color = Color::Rgb(169, 177, 214);
+const GRAY: Color = Color::Rgb(86, 95, 137);
+const BORDER: Color = Color::Rgb(59, 66, 97);
+const SURFACE_0: Color = Color::Rgb(26, 27, 38);
+const SELECTION_BG: Color = Color::Rgb(40, 52, 87);
+
 pub fn render(f: &mut Frame<'_>, app: &AppState) {
+    let batch_height = if app.queue.active_batch.is_some() { 3 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(6),
-            Constraint::Min(7),
-            Constraint::Length(6),
-            Constraint::Length(3),
+            Constraint::Length(2),
+            Constraint::Length(batch_height),
+            Constraint::Min(8),
+            Constraint::Length(2),
         ])
         .split(f.area());
 
     render_header(f, chunks[0], app);
     render_active_batch(f, chunks[1], app);
-    render_middle(f, chunks[2], app);
-    render_quarantined(f, chunks[3], app);
-    render_footer(f, chunks[4], app);
+    render_split_body(f, chunks[2], app);
+    render_footer(f, chunks[3], app);
 
     if app.overlay != OverlayMode::None {
         render_overlay(f, app);
@@ -33,178 +45,367 @@ pub fn render(f: &mut Frame<'_>, app: &AppState) {
 }
 
 fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+
     let stats = app.queue.compute_stats();
     let short_sha = &app.queue.target_sha[..8.min(app.queue.target_sha.len())];
-    let daemon = if app.queue.paused {
-        "PAUSED".to_string()
+    let (daemon_label, daemon_color) = if app.queue.paused {
+        ("⏸ PAUSED", YELLOW)
     } else if let Some(pid) = app.queue.daemon_pid {
-        format!("RUNNING (pid {pid})")
+        let _ = pid;
+        ("● RUNNING", GREEN)
     } else {
-        "IDLE".to_string()
+        ("○ IDLE", GRAY)
     };
-    let line = Line::from(vec![
+
+    let header = Line::from(vec![
+        Span::styled(" git-mq ", Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
+        Span::styled("· ", Style::default().fg(GRAY)),
+        Span::styled(app.queue.repo_name.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!(" git-mq · {} ", app.queue.repo_name),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            format!(" ({} @ {})  ", app.queue.target_branch, short_sha),
+            Style::default().fg(GRAY),
         ),
-        Span::raw(format!("({} @ {})  ", app.queue.target_branch, short_sha)),
+        Span::styled(daemon_label, Style::default().fg(daemon_color).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("daemon: {daemon}  "),
-            Style::default().fg(if app.queue.paused {
-                Color::Yellow
-            } else {
-                Color::Green
-            }),
+            format!(
+                "   peak {}/hr · p50 {:.0}s · p99 {:.0}s · fail {:.1}%",
+                stats.peak_1h_landed,
+                stats.verify_latency.p50_secs,
+                stats.verify_latency.p99_secs,
+                stats.failure_rate * 100.0
+            ),
+            Style::default().fg(OFF_WHITE),
         ),
-        Span::raw(format!("{:.1} landed/hr", stats.landed_per_hr)),
     ]);
-    let block = Block::default().borders(Borders::ALL).title("Status");
-    f.render_widget(Paragraph::new(line).block(block), area);
+    f.render_widget(Paragraph::new(header), rows[0]);
+    render_rule(f, rows[1]);
 }
 
 fn render_active_batch(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let block = Block::default().borders(Borders::ALL).title("Active Batch");
     if let Some(batch) = &app.queue.active_batch {
-        let inner = block.inner(area);
-        f.render_widget(block, area);
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
 
         let elapsed = now_unix().saturating_sub(batch.started_at);
-        let passed = batch.gates.iter().filter(|g| g.status == "passed" || g.status == "skipped").count();
+        let passed = batch
+            .gates
+            .iter()
+            .filter(|g| g.status == "passed" || g.status == "skipped")
+            .count();
         let total = batch.gates.len().max(1);
         let ratio = (passed as f64 / total as f64).clamp(0.0, 1.0);
         let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(Color::Green))
+            .gauge_style(Style::default().fg(BLUE).bg(SURFACE_0))
             .ratio(ratio)
             .label(format!(
-                "Batch #{} ({} item(s)) · elapsed {}s · {passed}/{total} gates",
+                "Batch #{} ({} items) · {}s · {passed}/{total} gates",
                 batch.batch_number,
                 batch.items.len(),
                 elapsed
             ));
         f.render_widget(gauge, rows[0]);
 
-        let gates_line = batch
-            .gates
-            .iter()
-            .map(|g| format!("[{}: {} ({}s)]", g.name, g.status, g.elapsed_secs))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let body = format!("items: {}\n{gates_line}", batch.items.join(", "));
-        f.render_widget(Paragraph::new(body), rows[1]);
+        let mut spans = vec![Span::styled(" gates: ", Style::default().fg(GRAY))];
+        for g in &batch.gates {
+            let (sym, col) = match g.status.as_str() {
+                "passed" | "skipped" => ("✓", GREEN),
+                "failed" => ("✗", RED),
+                _ => ("●", BLUE),
+            };
+            spans.push(Span::styled(format!("{sym} {} ", g.name), Style::default().fg(col)));
+            spans.push(Span::styled(format!("({}s)  ", g.elapsed_secs), Style::default().fg(GRAY)));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), rows[1]);
+        render_rule(f, rows[2]);
     } else {
-        let msg = format!("Idle · {}", app.queue.next_action());
-        f.render_widget(Paragraph::new(msg).block(block), area);
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area);
+        let line = Line::from(vec![
+            Span::styled(" ○ ", Style::default().fg(GRAY)),
+            Span::styled(app.queue.next_action(), Style::default().fg(OFF_WHITE)),
+        ]);
+        f.render_widget(Paragraph::new(line), rows[0]);
+        render_rule(f, rows[1]);
     }
 }
 
-fn render_middle(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+fn render_split_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([
+            Constraint::Percentage(52),
+            Constraint::Length(1),
+            Constraint::Percentage(48),
+        ])
         .split(area);
 
-    let selected_id = app.current_item().map(|i| i.id);
-
-    let queued_items: Vec<ListItem<'_>> = app
-        .queue
-        .items
-        .iter()
-        .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
-        .map(|i| {
-            let badge = match i.priority {
-                Priority::Urgent => "▲▲ [URGENT] ",
-                Priority::High => "▲  [HIGH]   ",
-                Priority::Normal => "·           ",
-                Priority::Low => "▽  [LOW]    ",
-            };
-            let after = if i.after.is_empty() {
-                String::new()
-            } else {
-                format!(" (after:{})", i.after.join(","))
-            };
-            let mut style = Style::default();
-            if selected_id.as_deref() == Some(i.id.as_str()) {
-                style = style.bg(Color::DarkGray).add_modifier(Modifier::BOLD);
-            }
-            ListItem::new(format!("{badge}{}{after}", i.id)).style(style)
-        })
-        .collect();
-
-    let queued_list = List::new(queued_items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("Queued ({})", app.queue.items.iter().filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing)).count())),
-    );
-    f.render_widget(queued_list, cols[0]);
-
-    let landed_items: Vec<ListItem<'_>> = app
-        .queue
-        .items
-        .iter()
-        .filter(|i| matches!(i.state, ItemState::Landed))
-        .rev()
-        .take(10)
-        .map(|i| {
-            let sha = i.landed_sha.as_deref().unwrap_or(&i.sha);
-            let short = &sha[..8.min(sha.len())];
-            let secs = i.verify_secs.map(|s| format!(" ({s:.1}s)")).unwrap_or_default();
-            ListItem::new(format!("✓ {short}  {}{secs}", i.id))
-                .style(Style::default().fg(Color::Green))
-        })
-        .collect();
-
-    let landed_list = List::new(landed_items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Recent Landed"),
-    );
-    f.render_widget(landed_list, cols[1]);
+    render_queue_tree(f, cols[0], app);
+    render_vrule(f, cols[1]);
+    render_inspector(f, cols[2], app);
 }
 
-fn render_quarantined(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let selectable = app.selectable_items();
     let selected_id = app.current_item().map(|i| i.id);
-    let failed: Vec<ListItem<'_>> = app
-        .queue
-        .items
+
+    let mut rows: Vec<ListItem<'_>> = Vec::new();
+    let queued: Vec<&QueueItem> = selectable
         .iter()
+        .copied()
+        .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
+        .collect();
+    let quarantined: Vec<&QueueItem> = selectable
+        .iter()
+        .copied()
         .filter(|i| matches!(i.state, ItemState::Quarantined(_)))
-        .map(|i| {
-            let reason = match i.state {
-                ItemState::Quarantined(r) => r.to_string(),
-                _ => String::new(),
-            };
-            let summary = i.failure_summary.as_deref().unwrap_or("");
-            let mut style = Style::default().fg(Color::Red);
-            if selected_id.as_deref() == Some(i.id.as_str()) {
-                style = style.bg(Color::DarkGray).add_modifier(Modifier::BOLD);
-            }
-            ListItem::new(format!("✗ {}  [{reason}]  {summary}", i.id)).style(style)
-        })
+        .collect();
+    let landed: Vec<&QueueItem> = selectable
+        .iter()
+        .copied()
+        .filter(|i| matches!(i.state, ItemState::Landed))
         .collect();
 
-    let list = List::new(failed).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Quarantined / Failed"),
-    );
-    f.render_widget(list, area);
+    push_section(&mut rows, "QUEUED / ACTIVE", queued.len(), BLUE);
+    for item in queued {
+        rows.push(render_item_row(item, selected_id.as_deref()));
+    }
+
+    push_section(&mut rows, "QUARANTINED", quarantined.len(), RED);
+    for item in quarantined {
+        rows.push(render_item_row(item, selected_id.as_deref()));
+    }
+
+    push_section(&mut rows, "RECENT LANDED", landed.len(), GREEN);
+    for item in landed {
+        rows.push(render_item_row(item, selected_id.as_deref()));
+    }
+
+    if rows.len() == 3 {
+        rows.push(ListItem::new(Line::from(Span::styled(
+            "  No items match.",
+            Style::default().fg(GRAY),
+        ))));
+    }
+
+    f.render_widget(List::new(rows), area);
+}
+
+fn push_section<'a>(rows: &mut Vec<ListItem<'a>>, title: &str, count: usize, color: Color) {
+    rows.push(ListItem::new(Line::from(vec![
+        Span::styled(
+            format!(" {title} "),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("({count})"), Style::default().fg(GRAY)),
+    ])));
+}
+
+fn render_item_row<'a>(item: &QueueItem, selected_id: Option<&str>) -> ListItem<'a> {
+    let is_selected = selected_id == Some(item.id.as_str());
+    let (glyph, glyph_color) = match item.state {
+        ItemState::Testing => ("●", BLUE),
+        ItemState::Queued => ("○", OFF_WHITE),
+        ItemState::Quarantined(_) => ("✗", RED),
+        ItemState::Landed => ("✓", GREEN),
+    };
+    let prio = match item.priority {
+        Priority::Urgent => Span::styled("▲▲ ", Style::default().fg(RED).add_modifier(Modifier::BOLD)),
+        Priority::High => Span::styled("▲  ", Style::default().fg(YELLOW)),
+        Priority::Normal => Span::raw("   "),
+        Priority::Low => Span::styled("▽  ", Style::default().fg(GRAY)),
+    };
+    let meta = match item.state {
+        ItemState::Quarantined(r) => format!("  [{r}]"),
+        ItemState::Landed => item
+            .verify_secs
+            .map(|s| format!("  {s:.1}s"))
+            .unwrap_or_default(),
+        _ if !item.after.is_empty() => format!("  after:{}", item.after.join(",")),
+        _ => String::new(),
+    };
+
+    let id_style = if is_selected {
+        Style::default().fg(WHITE).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(OFF_WHITE)
+    };
+    let line = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(format!("{glyph} "), Style::default().fg(glyph_color)),
+        prio,
+        Span::styled(item.id.clone(), id_style),
+        Span::styled(meta, Style::default().fg(GRAY)),
+    ]);
+    let mut row = ListItem::new(line);
+    if is_selected {
+        row = row.style(Style::default().bg(SELECTION_BG));
+    }
+    row
+}
+
+fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let Some(item) = app.current_item() else {
+        let empty = Paragraph::new(Line::from(Span::styled(
+            " Select an item to inspect.",
+            Style::default().fg(GRAY),
+        )));
+        f.render_widget(empty, area);
+        return;
+    };
+
+    let (state_label, state_color) = match item.state {
+        ItemState::Testing => ("TESTING", BLUE),
+        ItemState::Queued => ("QUEUED", YELLOW),
+        ItemState::Quarantined(r) => (
+            match r {
+                crate::core::state::QuarantineReason::RebaseConflict => "CONFLICT",
+                crate::core::state::QuarantineReason::GateFailed => "GATE FAILED",
+                _ => "QUARANTINED",
+            },
+            RED,
+        ),
+        ItemState::Landed => ("LANDED", GREEN),
+    };
+    let short_sha = &item.sha[..8.min(item.sha.len())];
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", state_label),
+                Style::default()
+                    .fg(SURFACE_0)
+                    .bg(state_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(item.id.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled(" branch: ", Style::default().fg(GRAY)),
+            Span::styled(item.branch.clone(), Style::default().fg(PURPLE)),
+            Span::styled("  sha: ", Style::default().fg(GRAY)),
+            Span::styled(short_sha.to_string(), Style::default().fg(BLUE)),
+        ]),
+    ];
+
+    if !item.after.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(" after:  ", Style::default().fg(GRAY)),
+            Span::styled(item.after.join(", "), Style::default().fg(OFF_WHITE)),
+        ]));
+    }
+    if let Some(secs) = item.verify_secs {
+        lines.push(Line::from(vec![
+            Span::styled(" verify: ", Style::default().fg(GRAY)),
+            Span::styled(format!("{secs:.2}s"), Style::default().fg(GREEN)),
+        ]));
+    }
+    if let Some(ref summary) = item.failure_summary {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" {summary}"),
+            Style::default().fg(RED),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    let detail_title = if !app.failure_cache.is_empty() {
+        "Failure Card (f fullscreen · y copy repro)"
+    } else {
+        "Commit Diff (Enter fullscreen)"
+    };
+    lines.push(Line::from(Span::styled(
+        format!(" {detail_title}"),
+        Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+    )));
+    let body = if !app.failure_cache.is_empty() {
+        &app.failure_cache
+    } else {
+        &app.diff_cache
+    };
+    for l in body.lines().take(24) {
+        let color = if l.starts_with('+') {
+            GREEN
+        } else if l.starts_with('-') {
+            RED
+        } else {
+            OFF_WHITE
+        };
+        lines.push(Line::from(Span::styled(format!(" {l}"), Style::default().fg(color))));
+    }
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let text = format!(
-        "[d] Drain  [p] Pause/Resume  [r] Retry  [P] Priority  [x] Cancel  [b] Bisect  [l] Log  [f] Failure JSON  [y] Copy repro  [Enter] Diff  [q] Quit\n{}",
-        app.status_msg
-    );
-    let block = Block::default().borders(Borders::ALL);
-    f.render_widget(Paragraph::new(text).block(block), area);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+    render_rule(f, rows[0]);
+
+    let line = if app.search_mode {
+        Line::from(vec![
+            Span::styled(
+                " SEARCH ",
+                Style::default().fg(SURFACE_0).bg(YELLOW).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" /{}", app.search_query), Style::default().fg(WHITE)),
+            Span::styled("▏  (Enter keep · Esc clear)", Style::default().fg(GRAY)),
+        ])
+    } else {
+        let filter_badge = if app.search_query.is_empty() {
+            String::new()
+        } else {
+            format!("  filter:\"{}\"", app.search_query)
+        };
+        let status = if app.status_msg.is_empty() {
+            String::new()
+        } else {
+            format!("  · {}", app.status_msg)
+        };
+        Line::from(vec![
+            Span::styled(
+                " NORMAL ",
+                Style::default().fg(SURFACE_0).bg(BLUE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                " j/k nav · / filter · d drain · p pause · r retry · P prio · x cancel · y copy · b bisect · l log · q quit",
+                Style::default().fg(GRAY),
+            ),
+            Span::styled(filter_badge, Style::default().fg(YELLOW)),
+            Span::styled(status, Style::default().fg(OFF_WHITE)),
+        ])
+    };
+    f.render_widget(Paragraph::new(line), rows[1]);
+}
+
+fn render_rule(f: &mut Frame<'_>, area: Rect) {
+    let width = area.width as usize;
+    let line = "─".repeat(width);
+    f.render_widget(Paragraph::new(Span::styled(line, Style::default().fg(BORDER))), area);
+}
+
+fn render_vrule(f: &mut Frame<'_>, area: Rect) {
+    let lines: Vec<Line<'_>> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", Style::default().fg(BORDER))))
+        .collect();
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
-    let area = centered_rect(84, 76, f.area());
+    let area = centered_rect(86, 78, f.area());
     f.render_widget(Clear, area);
 
     let (title, content) = match app.overlay {
@@ -219,17 +420,20 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
                 Some(node) => format_bisect_tree(node, 0),
                 None => "No bisect tree recorded yet.".into(),
             };
-            ("Bisect Tree [b / Esc]", rendered)
+            (" Bisect Tree [b / Esc] ", rendered)
         }
-        OverlayMode::LiveLog => ("Live Verify Log [l / Esc]", app.log_cache.clone()),
-        OverlayMode::FailureJson => ("Failure Card <=2 KB [f / Esc]", app.failure_cache.clone()),
-        OverlayMode::DiffPreview => ("Commit Diff Preview [Enter / Esc]", app.diff_cache.clone()),
+        OverlayMode::LiveLog => (" Live Verify Log [l / Esc] ", app.log_cache.clone()),
+        OverlayMode::FailureJson => (" Failure Card <=2 KB [f / Esc] ", app.failure_cache.clone()),
+        OverlayMode::DiffPreview => (" Commit Diff Preview [Enter / Esc] ", app.diff_cache.clone()),
         OverlayMode::None => return,
     };
 
-    let widget = Paragraph::new(content)
-        .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title(title));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BLUE))
+        .style(Style::default().bg(SURFACE_0).fg(WHITE))
+        .title(Span::styled(title, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)));
+    let widget = Paragraph::new(content).wrap(Wrap { trim: false }).block(block);
     f.render_widget(widget, area);
 }
 
@@ -265,4 +469,92 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::state::{QuarantineReason, QueueState};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn sample_app() -> AppState {
+        let mut queue = QueueState {
+            repo_name: "sc-rs".into(),
+            target_branch: "master".into(),
+            target_sha: "1234567890abcdef".into(),
+            ..Default::default()
+        };
+        queue.items.push(QueueItem {
+            id: "api-1".into(),
+            slug: "api".into(),
+            branch: "feat/api".into(),
+            sha: "abcdef123456".into(),
+            ref_name: "refs/mq/queue/api-1".into(),
+            priority: Priority::High,
+            after: vec![],
+            submitted_at: 100,
+            finished_at: None,
+            verify_secs: None,
+            landed_sha: None,
+            state: ItemState::Queued,
+            failure_summary: None,
+            repro_cmd: None,
+            base_sha: None,
+            lease_id: None,
+            submitted_by: None,
+            session: None,
+        });
+        queue.items.push(QueueItem {
+            id: "bad-2".into(),
+            slug: "bad".into(),
+            branch: "feat/bad".into(),
+            sha: "deadbeef1234".into(),
+            ref_name: "refs/mq/failed/bad-2".into(),
+            priority: Priority::Normal,
+            after: vec![],
+            submitted_at: 100,
+            finished_at: Some(120),
+            verify_secs: Some(12.3),
+            landed_sha: None,
+            state: ItemState::Quarantined(QuarantineReason::GateFailed),
+            failure_summary: Some("cargo test failed".into()),
+            repro_cmd: None,
+            base_sha: None,
+            lease_id: None,
+            submitted_by: None,
+            session: None,
+        });
+        AppState {
+            queue,
+            selected: 0,
+            overlay: OverlayMode::None,
+            search_mode: false,
+            search_query: String::new(),
+            status_msg: "Ready".into(),
+            inspected_id: Some("api-1".into()),
+            diff_cache: "+ added line\n- removed line".into(),
+            failure_cache: String::new(),
+            log_cache: String::new(),
+        }
+    }
+
+    #[test]
+    fn renders_cleanly_on_standard_and_compact_terminals() {
+        let app = sample_app();
+        for (w, h) in [(120, 36), (60, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| render(f, &app)).unwrap();
+        }
+    }
+
+    #[test]
+    fn search_query_filters_selectable_items() {
+        let mut app = sample_app();
+        assert_eq!(app.selectable_items().len(), 2);
+        app.search_query = "cargo".into();
+        let filtered = app.selectable_items();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "bad-2");
+    }
 }
