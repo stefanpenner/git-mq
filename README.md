@@ -15,7 +15,7 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
   <img alt="git-mq local workflow: parallel or stacked agent worktrees submit into a local Git refs queue, verified in speculative batches on one warm worktree; passing batches push verified origin/main and clean worktrees, failures auto-bisect into small error cards claimed by agents" src="docs/flow-light.svg" width="1060">
 </picture>
 
-**Built for 20+ parallel agents** ([Go benchmark](bench/)): `git-mq` adds **~37–106 ms/commit** of local queue overhead (`batch_size` 4–64), so throughput is bounded only by your gate:
+**Built for 20+ parallel agents** ([Rust benchmark](examples/bench.rs)): `git-mq` adds **~37–106 ms/commit** of local queue overhead (`batch_size` 4–64), so throughput is bounded only by your gate:
 
 | Gate profile | Typical gate time | `git-mq` (`16`-branch batch) | Serialized 1-by-1 |
 |---|---:|---:|---:|

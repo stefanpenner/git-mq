@@ -24,23 +24,9 @@ jobs:
           cargo clippy --no-default-features --all-targets -- -D warnings
       - name: Test (default + headless)
         run: |
-          cargo test
-          cargo test --no-default-features
-
-  bench:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-          cache-dependency-path: bench/go.mod
-      - name: Build git-mq & test Go benchmark
-        run: |
           cargo build --no-default-features
-          PATH="$PWD/target/debug:$PATH" go -C bench vet ./...
-          PATH="$PWD/target/debug:$PATH" go -C bench test -v ./...
+          PATH="$PWD/target/debug:$PATH" cargo test --all-targets
+          PATH="$PWD/target/debug:$PATH" cargo test --no-default-features --all-targets
 
   formal:
     runs-on: ubuntu-latest
