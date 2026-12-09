@@ -1,12 +1,17 @@
 //! Append-only SRE JSONL telemetry (per-repo and global) for usage, latency, errors, and worktrees.
 
 use crate::core::state::{compute_latency_dist, peak_window_count, LatencyDist};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const COMPACT_BYTES_THRESHOLD: u64 = 1_048_576; // 1 MiB
+const KEEP_RAW_EVENTS: usize = 2_000;
+const KEEP_RAW_AGE_SECS: u64 = 30 * 24 * 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -35,6 +40,23 @@ pub enum MetricsEvent {
         ts: u64,
         repo: String,
         action: String,
+    },
+    Rollup {
+        ts: u64,
+        repo: String,
+        submits: u64,
+        stacked_submits: u64,
+        batches: u64,
+        landed: u64,
+        quarantined: u64,
+        conflicts: u64,
+        bisects: u64,
+        claims: u64,
+        wt_created: u64,
+        wt_stacked: u64,
+        wt_pruned: u64,
+        wt_archived: u64,
+        wt_reaped: u64,
     },
 }
 
@@ -113,54 +135,14 @@ pub fn summarize_log(path: &Path) -> MetricsRollup {
         let Ok(ev) = serde_json::from_str::<MetricsEvent>(trimmed) else {
             continue;
         };
-        match ev {
-            MetricsEvent::Submit { repo, stacked, .. } => {
-                repos.insert(repo);
-                rollup.submits += 1;
-                if stacked {
-                    rollup.stacked_submits += 1;
-                }
-            }
-            MetricsEvent::Batch {
-                ts,
-                repo,
-                landed,
-                quarantined,
-                conflicts,
-                bisects,
-                verify_secs,
-                ..
-            } => {
-                repos.insert(repo);
-                rollup.batches += 1;
-                rollup.landed += landed as u64;
-                rollup.quarantined += quarantined as u64;
-                rollup.conflicts += conflicts as u64;
-                rollup.bisects += bisects as u64;
-                verify_samples.push(verify_secs);
-                for _ in 0..landed {
-                    landed_ts.push(ts);
-                }
-            }
-            MetricsEvent::Claim { repo, .. } => {
-                repos.insert(repo);
-                rollup.claims += 1;
-            }
-            MetricsEvent::Worktree { repo, action, .. } => {
-                repos.insert(repo);
-                match action.as_str() {
-                    "new" => rollup.wt_created += 1,
-                    "stacked_new" => {
-                        rollup.wt_created += 1;
-                        rollup.wt_stacked += 1;
-                    }
-                    "prune" => rollup.wt_pruned += 1,
-                    "archive" => rollup.wt_archived += 1,
-                    "reap_expired" => rollup.wt_reaped += 1,
-                    _ => {}
-                }
+        repos.insert(event_repo(&ev).to_string());
+        if let MetricsEvent::Batch { ts, landed, verify_secs, .. } = &ev {
+            verify_samples.push(*verify_secs);
+            for _ in 0..*landed {
+                landed_ts.push(*ts);
             }
         }
+        apply_event_counts(&mut rollup, &ev);
     }
 
     rollup.repos_count = repos.len() as u64;
@@ -175,6 +157,164 @@ fn append_line(path: &Path, line: &str) {
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{line}");
+        if file.metadata().is_ok_and(|m| m.len() > COMPACT_BYTES_THRESHOLD) {
+            compact_with_limits(path, KEEP_RAW_EVENTS, KEEP_RAW_AGE_SECS, now_unix());
+        }
+    }
+}
+
+pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, now: u64) {
+    let lock_path = path.with_extension("jsonl.lock");
+    let Ok(lock_file) = OpenOptions::new().create(true).write(true).truncate(false).open(&lock_path) else {
+        return;
+    };
+    if lock_file.try_lock_exclusive().is_err() {
+        return;
+    }
+
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let events: Vec<MetricsEvent> = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str::<MetricsEvent>(l.trim()).ok())
+        .collect();
+
+    if events.len() <= keep_recent {
+        return;
+    }
+
+    let cutoff = now.saturating_sub(max_age_secs);
+    let min_keep_idx = events.len().saturating_sub(keep_recent);
+    let mut rollups: BTreeMap<String, MetricsRollup> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(keep_recent);
+
+    for (idx, ev) in events.into_iter().enumerate() {
+        let is_rollup = matches!(ev, MetricsEvent::Rollup { .. });
+        let ts = event_ts(&ev);
+        if !is_rollup && idx >= min_keep_idx && ts >= cutoff {
+            kept.push(ev);
+        } else {
+            let entry = rollups.entry(event_repo(&ev).to_string()).or_default();
+            apply_event_counts(entry, &ev);
+        }
+    }
+
+    let tmp_path = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
+    let Ok(mut out) = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp_path) else {
+        return;
+    };
+    for (repo, r) in rollups {
+        let ev = MetricsEvent::Rollup {
+            ts: now,
+            repo,
+            submits: r.submits,
+            stacked_submits: r.stacked_submits,
+            batches: r.batches,
+            landed: r.landed,
+            quarantined: r.quarantined,
+            conflicts: r.conflicts,
+            bisects: r.bisects,
+            claims: r.claims,
+            wt_created: r.wt_created,
+            wt_stacked: r.wt_stacked,
+            wt_pruned: r.wt_pruned,
+            wt_archived: r.wt_archived,
+            wt_reaped: r.wt_reaped,
+        };
+        if let Ok(line) = serde_json::to_string(&ev) {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    for ev in kept {
+        if let Ok(line) = serde_json::to_string(&ev) {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    let _ = out.sync_all();
+    let _ = fs::rename(&tmp_path, path);
+}
+
+fn event_ts(ev: &MetricsEvent) -> u64 {
+    match ev {
+        MetricsEvent::Submit { ts, .. }
+        | MetricsEvent::Batch { ts, .. }
+        | MetricsEvent::Claim { ts, .. }
+        | MetricsEvent::Worktree { ts, .. }
+        | MetricsEvent::Rollup { ts, .. } => *ts,
+    }
+}
+
+fn event_repo(ev: &MetricsEvent) -> &str {
+    match ev {
+        MetricsEvent::Submit { repo, .. }
+        | MetricsEvent::Batch { repo, .. }
+        | MetricsEvent::Claim { repo, .. }
+        | MetricsEvent::Worktree { repo, .. }
+        | MetricsEvent::Rollup { repo, .. } => repo,
+    }
+}
+
+fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
+    match ev {
+        MetricsEvent::Submit { stacked, .. } => {
+            r.submits += 1;
+            if *stacked {
+                r.stacked_submits += 1;
+            }
+        }
+        MetricsEvent::Batch { landed, quarantined, conflicts, bisects, .. } => {
+            r.batches += 1;
+            r.landed += *landed as u64;
+            r.quarantined += *quarantined as u64;
+            r.conflicts += *conflicts as u64;
+            r.bisects += *bisects as u64;
+        }
+        MetricsEvent::Claim { .. } => {
+            r.claims += 1;
+        }
+        MetricsEvent::Worktree { action, .. } => match action.as_str() {
+            "new" => r.wt_created += 1,
+            "stacked_new" => {
+                r.wt_created += 1;
+                r.wt_stacked += 1;
+            }
+            "prune" => r.wt_pruned += 1,
+            "archive" => r.wt_archived += 1,
+            "reap_expired" => r.wt_reaped += 1,
+            _ => {}
+        },
+        MetricsEvent::Rollup {
+            submits,
+            stacked_submits,
+            batches,
+            landed,
+            quarantined,
+            conflicts,
+            bisects,
+            claims,
+            wt_created,
+            wt_stacked,
+            wt_pruned,
+            wt_archived,
+            wt_reaped,
+            ..
+        } => {
+            r.submits += submits;
+            r.stacked_submits += stacked_submits;
+            r.batches += batches;
+            r.landed += landed;
+            r.quarantined += quarantined;
+            r.conflicts += conflicts;
+            r.bisects += bisects;
+            r.claims += claims;
+            r.wt_created += wt_created;
+            r.wt_stacked += wt_stacked;
+            r.wt_pruned += wt_pruned;
+            r.wt_archived += wt_archived;
+            r.wt_reaped += wt_reaped;
+        }
     }
 }
 
@@ -248,5 +388,76 @@ mod tests {
         assert_eq!(r.verify_latency.count, 2);
         assert_eq!(r.verify_latency.min_secs, 3.5);
         assert_eq!(r.verify_latency.max_secs, 9.0);
+    }
+
+    #[test]
+    fn compact_preserves_lifetime_totals_and_merges_existing_rollups() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics.jsonl");
+        let events = [
+            MetricsEvent::Submit { ts: 10, repo: "alpha".into(), stacked: true },
+            MetricsEvent::Batch {
+                ts: 20,
+                repo: "alpha".into(),
+                batch_number: 1,
+                batch_size: 2,
+                landed: 2,
+                quarantined: 0,
+                conflicts: 0,
+                bisects: 0,
+                verify_secs: 4.0,
+            },
+            MetricsEvent::Claim { ts: 30, repo: "alpha".into() },
+            MetricsEvent::Batch {
+                ts: 1000,
+                repo: "alpha".into(),
+                batch_number: 2,
+                batch_size: 1,
+                landed: 1,
+                quarantined: 0,
+                conflicts: 0,
+                bisects: 0,
+                verify_secs: 2.0,
+            },
+        ];
+        for ev in &events {
+            append_line(&path, &serde_json::to_string(ev).unwrap());
+        }
+
+        // Keep only the most recent 1 event; fold the first 3 into a Rollup.
+        compact_with_limits(&path, 1, 500, 1000);
+        let first = summarize_log(&path);
+        assert_eq!(first.submits, 1);
+        assert_eq!(first.stacked_submits, 1);
+        assert_eq!(first.batches, 2);
+        assert_eq!(first.landed, 3);
+        assert_eq!(first.claims, 1);
+        assert_eq!(first.verify_latency.count, 1);
+        assert_eq!(first.verify_latency.p50_secs, 2.0);
+
+        // Append one more event and re-compact; existing Rollup must fold cleanly without double-counting.
+        append_line(
+            &path,
+            &serde_json::to_string(&MetricsEvent::Batch {
+                ts: 1100,
+                repo: "alpha".into(),
+                batch_number: 3,
+                batch_size: 1,
+                landed: 1,
+                quarantined: 0,
+                conflicts: 0,
+                bisects: 0,
+                verify_secs: 6.0,
+            })
+            .unwrap(),
+        );
+        compact_with_limits(&path, 1, 500, 1100);
+        let second = summarize_log(&path);
+        assert_eq!(second.submits, 1);
+        assert_eq!(second.batches, 3);
+        assert_eq!(second.landed, 4);
+        assert_eq!(second.claims, 1);
+        assert_eq!(second.verify_latency.count, 1);
+        assert_eq!(second.verify_latency.p50_secs, 6.0);
     }
 }
