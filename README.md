@@ -15,7 +15,7 @@ GitHub PRs, stacked diffs, and cloud merge queues work well for humans. They bre
   <img alt="git-mq local workflow: parallel or stacked agent worktrees submit into a local Git refs queue, verified in speculative batches on one warm worktree; passing batches push verified origin/main and clean worktrees, failures auto-bisect into small error cards claimed by agents" src="docs/flow-light.svg" width="1060">
 </picture>
 
-Measured on a 400-target Linux + Windows Rust/Bazel repo: cold CI took 5–15 min per PR; `git-mq` with Bazel RBE verified a 4-branch batch in 2–90 s (`< 2 s` on warm cache hits).
+**Built for 20+ parallel agents:** `git-mq` adds **~43–111 ms/commit** of local queue overhead (`< 2 s` on warm Bazel RBE cache hits, `2–90 s` incremental)—sustaining **~415 verified commits/hr** at a 15 s gate and 5% bisect rate, vs. **4–12 PRs/hr** on 5–15 min serialized cloud CI ([benchmark](scripts/bench.py)).
 
 ## Try it in 10 seconds
 
