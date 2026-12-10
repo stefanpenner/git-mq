@@ -10,6 +10,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use serde::Serialize;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,129 @@ use crate::engine::config::load_trusted_config;
 use crate::engine::drain::{drain_once, DrainOptions};
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
+use crate::engine::metrics::now_unix;
 use crate::engine::queue::{bump_item_priority, cancel_item, retry_item};
 use crate::engine::store::{load_state, set_queue_paused};
-use crate::engine::wt::{self, DagNode, DagReport};
+use crate::engine::wt::{self, DagNode, DagReport, LeaseState};
 use crate::tui::inspect::{copy_to_clipboard, OverlayMode};
-use crate::tui::swimlanes::{load_flywheel_snapshot, FlywheelSnapshot, UiView};
+use crate::tui::swimlanes::{load_flywheel_snapshot, FlywheelCard, FlywheelSnapshot, UiView};
+
+/// Format remaining lease TTL for compact TUI display (`"24m"`, `"1h05m"`, `"45s"`, `"expired"`, or `None` when unset/reaped).
+pub fn format_ttl_remaining(node: &DagNode, now: u64) -> Option<String> {
+    if node.state == LeaseState::Reaped || node.landed {
+        return None;
+    }
+    if node.expired {
+        return Some("expired".into());
+    }
+    if node.expires_at == 0 {
+        return None;
+    }
+    if now >= node.expires_at {
+        return Some("expired".into());
+    }
+    let rem = node.expires_at - now;
+    Some(if rem < 60 {
+        format!("{rem}s")
+    } else if rem < 3600 {
+        format!("{}m", rem / 60)
+    } else {
+        format!("{}h{:02}m", rem / 3600, (rem % 3600) / 60)
+    })
+}
+
+/// Remaining lease TTL in seconds (`Some(0)` if expired, `None` if unset/reaped).
+pub fn ttl_remaining_secs(node: &DagNode, now: u64) -> Option<u64> {
+    if node.state == LeaseState::Reaped || node.landed {
+        return None;
+    }
+    if node.expired {
+        return Some(0);
+    }
+    if node.expires_at == 0 {
+        return None;
+    }
+    Some(node.expires_at.saturating_sub(now))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorktreeUiRow {
+    pub slug: String,
+    pub state: LeaseState,
+    pub landed: bool,
+    pub archived: bool,
+    pub branch: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    pub expires_at: u64,
+    pub expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_remaining_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_id: Option<String>,
+    pub from: Vec<String>,
+    pub deps: Vec<String>,
+    pub dependents: Vec<String>,
+}
+
+impl WorktreeUiRow {
+    pub fn from_dag_node(node: &DagNode, now: u64) -> Self {
+        Self {
+            slug: node.name.clone(),
+            state: node.state,
+            landed: node.landed,
+            archived: node.archived,
+            branch: node.branch.clone(),
+            path: node.display_path().to_string(),
+            slot: node.slot.clone(),
+            owner: node.owner.clone(),
+            expires_at: node.expires_at,
+            expired: node.expired,
+            ttl_remaining_secs: ttl_remaining_secs(node, now),
+            submitted_item_id: node.submitted_item_id.clone(),
+            queue_state: node.queue_state.clone(),
+            failure_id: node.failure_id.clone(),
+            from: node.from.clone(),
+            deps: node.deps.clone(),
+            dependents: node.dependents.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UiSnapshot {
+    pub queue: QueueState,
+    pub worktrees: Vec<WorktreeUiRow>,
+    pub flywheel_cards: Vec<FlywheelCard>,
+    pub pending_decisions: usize,
+}
+
+pub fn build_ui_snapshot(repo: &GitRepo, paths: &MqPaths) -> Result<UiSnapshot> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
+    let queue = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
+    let dag = wt::wt_dag(repo, paths).unwrap_or_default();
+    let flywheel = load_flywheel_snapshot(repo.root());
+    let now = now_unix();
+    let worktrees = dag
+        .nodes
+        .iter()
+        .map(|n| WorktreeUiRow::from_dag_node(n, now))
+        .collect();
+    Ok(UiSnapshot {
+        queue,
+        worktrees,
+        flywheel_cards: flywheel.cards,
+        pending_decisions: flywheel.decisions.len(),
+    })
+}
 
 #[derive(Clone)]
 pub enum SelectableRow {
@@ -71,7 +190,12 @@ impl AppState {
                 n.name.to_lowercase().contains(&query)
                     || n.branch.to_lowercase().contains(&query)
                     || n.display_path().to_lowercase().contains(&query)
+                    || n.state.as_str().contains(&query)
                     || n.slot.as_deref().is_some_and(|s| s.to_lowercase().contains(&query))
+                    || n.owner.as_deref().is_some_and(|o| o.to_lowercase().contains(&query))
+                    || n.submitted_item_id
+                        .as_deref()
+                        .is_some_and(|id| id.to_lowercase().contains(&query))
             })
             .collect()
     }
@@ -109,6 +233,11 @@ impl AppState {
                 .map(SelectableRow::Item),
         );
         out.extend(
+            self.ordered_stack_nodes()
+                .into_iter()
+                .map(|(n, _, _, _)| SelectableRow::Stack(n)),
+        );
+        out.extend(
             self.queue
                 .items
                 .iter()
@@ -118,11 +247,6 @@ impl AppState {
                 .take(15)
                 .cloned()
                 .map(SelectableRow::Item),
-        );
-        out.extend(
-            self.ordered_stack_nodes()
-                .into_iter()
-                .map(|(n, _, _, _)| SelectableRow::Stack(n)),
         );
         out
     }

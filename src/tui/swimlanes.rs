@@ -9,13 +9,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
 use crate::core::state::{ItemState, QueueItem};
+use crate::engine::metrics::now_unix;
 use crate::engine::wt::{DagNode, LeaseState};
-use crate::tui::{AppState, SelectableRow};
+use crate::tui::{format_ttl_remaining, AppState, SelectableRow};
 
 const BLUE: Color = Color::Rgb(122, 162, 247);
 const CYAN: Color = Color::Rgb(125, 207, 255);
@@ -36,7 +37,7 @@ pub enum UiView {
     Classic,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FlywheelCard {
     pub id: String,
     #[serde(default)]
@@ -166,13 +167,24 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
     }
 
     let mut active_lane = Vec::new();
-    for node in app
-        .dag
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.state, LeaseState::Active))
-    {
-        if matches_text(&node.name) || matches_text(&node.branch) {
+    let mut wt_nodes: Vec<&DagNode> = app.dag.nodes.iter().collect();
+    wt_nodes.sort_by_key(|n| {
+        let rank = match n.state {
+            LeaseState::Active => 0u8,
+            LeaseState::Submitted => 1,
+            LeaseState::Claimable => 2,
+            LeaseState::Reaped => 3,
+        };
+        (rank, n.name.as_str())
+    });
+    for node in wt_nodes {
+        if matches_text(&node.name)
+            || matches_text(&node.branch)
+            || matches_text(node.state.as_str())
+            || node.slot.as_deref().is_some_and(&matches_text)
+            || node.owner.as_deref().is_some_and(&matches_text)
+            || node.submitted_item_id.as_deref().is_some_and(&matches_text)
+        {
             let linked_card = app
                 .flywheel
                 .cards
@@ -264,7 +276,7 @@ pub fn render_swimlanes_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     let titles = [
         (" OPEN / FAIL ", YELLOW),
-        (" ACTIVE (wt) ", CYAN),
+        (" WORKTREES ", CYAN),
         (" VERIFYING ", BLUE),
         (" LANDED ", GREEN),
     ];
@@ -336,18 +348,37 @@ fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
             )
         }
         LaneEntry::Worktree(n, card) => {
-            let slot = n.slot.as_deref().unwrap_or("wt");
-            let tag = card
-                .as_ref()
-                .map(|c| format!("T{} · ", c.track))
-                .unwrap_or_default();
-            let owner = n.owner.as_deref().unwrap_or("-");
-            (
-                "●",
-                n.name.clone(),
-                format!("  {tag}{slot} · {owner}"),
-                CYAN,
-            )
+            let (glyph, col) = if n.landed {
+                ("✓", GREEN)
+            } else {
+                match n.state {
+                    LeaseState::Active if n.expired => ("⚠", YELLOW),
+                    LeaseState::Active => ("●", CYAN),
+                    LeaseState::Submitted => ("◐", BLUE),
+                    LeaseState::Claimable => ("⚠", RED),
+                    LeaseState::Reaped => ("·", GRAY),
+                }
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(c) = card {
+                if c.track > 0 {
+                    parts.push(format!("T{}", c.track));
+                }
+            }
+            parts.push(n.state.as_str().to_string());
+            if let Some(slot) = n.slot.as_deref() {
+                parts.push(slot.to_string());
+            }
+            if let Some(owner) = n.owner.as_deref() {
+                parts.push(owner.to_string());
+            }
+            if let Some(ttl) = format_ttl_remaining(n, now_unix()) {
+                parts.push(ttl);
+            }
+            if let Some(item_id) = n.submitted_item_id.as_deref() {
+                parts.push(format!("mq:{item_id}"));
+            }
+            (glyph, n.name.clone(), format!("  {}", parts.join(" · ")), col)
         }
         LaneEntry::Item(it) => {
             let (glyph, col) = match it.state {
@@ -435,9 +466,28 @@ fn render_bottom_inspector(
             ]),
         ],
         Some(LaneEntry::Worktree(n, card)) => {
+            let (badge, badge_col) = if n.landed {
+                ("LANDED", GREEN)
+            } else if n.archived {
+                ("ARCHIVED", PURPLE)
+            } else {
+                match n.state {
+                    LeaseState::Active if n.expired => ("EXPIRED", YELLOW),
+                    LeaseState::Active => ("ACTIVE", CYAN),
+                    LeaseState::Submitted => ("SUBMITTED", BLUE),
+                    LeaseState::Claimable => ("CLAIMABLE", RED),
+                    LeaseState::Reaped => ("REAPED", GRAY),
+                }
+            };
+            let ttl_str = format_ttl_remaining(n, now_unix()).unwrap_or_else(|| "-".into());
+            let ttl_col = if ttl_str == "expired" { RED } else { GREEN };
             let mut out = vec![
                 Line::from(vec![
-                    Span::styled(" WORKTREE ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!(" {badge} "),
+                        Style::default().fg(SURFACE_0).bg(badge_col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
                     Span::styled(n.name.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
                     Span::styled(
                         format!("  branch={}  slot={}", n.branch, n.slot.as_deref().unwrap_or("-")),
@@ -449,8 +499,24 @@ fn render_bottom_inspector(
                     Span::styled(n.display_path().to_string(), Style::default().fg(OFF_WHITE)),
                     Span::styled("   owner: ", Style::default().fg(GRAY)),
                     Span::styled(n.owner.clone().unwrap_or_else(|| "-".into()), Style::default().fg(WHITE)),
+                    Span::styled("   ttl: ", Style::default().fg(GRAY)),
+                    Span::styled(ttl_str, Style::default().fg(ttl_col)),
                 ]),
             ];
+            if let Some(ref item_id) = n.submitted_item_id {
+                let qstate = n.queue_state.as_deref().unwrap_or("queued");
+                out.push(Line::from(vec![
+                    Span::styled(" mq item:    ", Style::default().fg(GRAY)),
+                    Span::styled(item_id.clone(), Style::default().fg(BLUE)),
+                    Span::styled(format!(" ({qstate})"), Style::default().fg(OFF_WHITE)),
+                ]));
+            }
+            if let Some(ref fid) = n.failure_id {
+                out.push(Line::from(vec![
+                    Span::styled(" failure:    ", Style::default().fg(RED)),
+                    Span::styled(fid.clone(), Style::default().fg(RED)),
+                ]));
+            }
             if let Some(c) = card {
                 out.push(Line::from(vec![
                     Span::styled(" card:       ", Style::default().fg(GRAY)),

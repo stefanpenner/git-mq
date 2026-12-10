@@ -9,7 +9,7 @@ use crate::engine::metrics::now_unix;
 use crate::engine::wt::{DagNode, LeaseState};
 use crate::tui::inspect::OverlayMode;
 use crate::tui::swimlanes::{self, UiView};
-use crate::tui::{AppState, SelectableRow};
+use crate::tui::{format_ttl_remaining, AppState, SelectableRow};
 
 // Tokyo Night inspired palette (matching otel-explorer).
 const BLUE: Color = Color::Rgb(122, 162, 247);
@@ -209,22 +209,20 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         rows.push(render_item_row(item, selected_item_id));
     }
 
+    push_section(&mut rows, "WORKTREES", stacks.len(), PURPLE);
+    for (node, indent, is_last, depth) in &stacks {
+        rows.push(render_stack_row(
+            node,
+            indent,
+            *is_last,
+            *depth,
+            selected_stack_name == Some(node.name.as_str()),
+        ));
+    }
+
     push_section(&mut rows, "RECENT LANDED", landed.len(), GREEN);
     for item in landed {
         rows.push(render_item_row(item, selected_item_id));
-    }
-
-    if !stacks.is_empty() {
-        push_section(&mut rows, "STACKS / WORKTREES", stacks.len(), PURPLE);
-        for (node, indent, is_last, depth) in &stacks {
-            rows.push(render_stack_row(
-                node,
-                indent,
-                *is_last,
-                *depth,
-                selected_stack_name == Some(node.name.as_str()),
-            ));
-        }
     }
 
     f.render_widget(List::new(rows), area);
@@ -313,15 +311,20 @@ fn render_stack_row<'a>(
         }
     };
     let folder = compact_path(node.display_path());
-    let slot = node
-        .slot
-        .as_deref()
-        .map(|s| format!(" · {s}"))
-        .unwrap_or_default();
-    let mut tag = format!("  {}{slot}  {folder}", node.state.as_str());
-    if node.expired && !node.landed {
-        tag.push_str(" · expired");
+    let mut parts: Vec<String> = vec![node.state.as_str().to_string()];
+    if let Some(s) = node.slot.as_deref() {
+        parts.push(s.to_string());
     }
+    if let Some(o) = node.owner.as_deref() {
+        parts.push(o.to_string());
+    }
+    if let Some(ttl) = format_ttl_remaining(node, now_unix()) {
+        parts.push(ttl);
+    }
+    if let Some(item_id) = node.submitted_item_id.as_deref() {
+        parts.push(format!("mq:{item_id}"));
+    }
+    let tag = format!("  {}  {folder}", parts.join(" · "));
 
     let name_style = if is_selected {
         Style::default().fg(WHITE).add_modifier(Modifier::BOLD)
@@ -514,6 +517,27 @@ fn render_stack_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, node: &
                 format!("{slot} ({})", compact_path(&node.path)),
                 Style::default().fg(OFF_WHITE),
             ),
+        ]));
+    }
+    if let Some(ref owner) = node.owner {
+        lines.push(Line::from(vec![
+            Span::styled(" owner:  ", Style::default().fg(GRAY)),
+            Span::styled(owner.clone(), Style::default().fg(WHITE)),
+        ]));
+    }
+    if let Some(ttl) = format_ttl_remaining(node, now_unix()) {
+        let ttl_col = if ttl == "expired" { RED } else { GREEN };
+        lines.push(Line::from(vec![
+            Span::styled(" ttl:    ", Style::default().fg(GRAY)),
+            Span::styled(ttl, Style::default().fg(ttl_col)),
+        ]));
+    }
+    if let Some(ref item_id) = node.submitted_item_id {
+        let qstate = node.queue_state.as_deref().unwrap_or("queued");
+        lines.push(Line::from(vec![
+            Span::styled(" mq:     ", Style::default().fg(GRAY)),
+            Span::styled(item_id.clone(), Style::default().fg(BLUE)),
+            Span::styled(format!(" ({qstate})"), Style::default().fg(OFF_WHITE)),
         ]));
     }
 
@@ -974,5 +998,139 @@ mod tests {
             .collect();
         assert!(item_ids.contains(&"bad-2"));
         assert!(!item_ids.contains(&"cancelled-3"));
+    }
+
+    #[test]
+    fn format_ttl_remaining_and_worktree_json_row() {
+        let now = 10_000u64;
+        let mk = |state: LeaseState, expires_at: u64, expired: bool| DagNode {
+            name: "feat-x".into(),
+            state,
+            landed: false,
+            archived: false,
+            path: "/tmp/wt-slot-1".into(),
+            branch: "wt/feat-x".into(),
+            from: vec![],
+            deps: vec![],
+            dependents: vec![],
+            owner: Some("builder-qb".into()),
+            session: None,
+            origin_session: None,
+            expires_at,
+            expired,
+            submitted_item_id: Some("feat-x-12345678".into()),
+            queue_state: Some("testing".into()),
+            failure_id: None,
+            slot: Some("wt-slot-1".into()),
+            alias_path: Some("/tmp/feat-x".into()),
+        };
+
+        assert_eq!(
+            format_ttl_remaining(&mk(LeaseState::Active, now + 45, false), now),
+            Some("45s".into())
+        );
+        assert_eq!(
+            format_ttl_remaining(&mk(LeaseState::Active, now + 15 * 60, false), now),
+            Some("15m".into())
+        );
+        assert_eq!(
+            format_ttl_remaining(&mk(LeaseState::Active, now + 3900, false), now),
+            Some("1h05m".into())
+        );
+        assert_eq!(
+            format_ttl_remaining(&mk(LeaseState::Active, now - 10, true), now),
+            Some("expired".into())
+        );
+        assert_eq!(
+            format_ttl_remaining(&mk(LeaseState::Reaped, now + 600, false), now),
+            None
+        );
+
+        let row = crate::tui::WorktreeUiRow::from_dag_node(
+            &mk(LeaseState::Submitted, now + 600, false),
+            now,
+        );
+        let v = serde_json::to_value(&row).unwrap();
+        assert_eq!(v["slug"], "feat-x");
+        assert_eq!(v["state"], "submitted");
+        assert_eq!(v["slot"], "wt-slot-1");
+        assert_eq!(v["owner"], "builder-qb");
+        assert_eq!(v["ttl_remaining_secs"], 600);
+        assert_eq!(v["submitted_item_id"], "feat-x-12345678");
+    }
+
+    #[test]
+    fn swimlanes_and_classic_render_all_worktree_states_and_metadata() {
+        let mut app = sample_app();
+        let future = now_unix() + 20 * 60;
+        app.dag.nodes[0].owner = Some("builder-web".into());
+        app.dag.nodes[0].slot = Some("wt-slot-2".into());
+        app.dag.nodes[0].submitted_item_id = Some("auth-deadbeef".into());
+        app.dag.nodes[0].queue_state = Some("testing".into());
+        app.dag.nodes[1].owner = Some("builder-qb".into());
+        app.dag.nodes[1].slot = Some("wt-slot-1".into());
+        app.dag.nodes[1].expires_at = future;
+        app.dag.nodes.push(DagNode {
+            name: "stale-claim".into(),
+            state: LeaseState::Claimable,
+            landed: false,
+            archived: false,
+            path: "/tmp/stale-claim".into(),
+            branch: "wt/stale-claim".into(),
+            from: vec![],
+            deps: vec![],
+            dependents: vec![],
+            owner: Some("custodian".into()),
+            session: None,
+            origin_session: None,
+            expires_at: 1,
+            expired: true,
+            submitted_item_id: None,
+            queue_state: None,
+            failure_id: None,
+            slot: Some("wt-slot-3".into()),
+            alias_path: None,
+        });
+
+        let lanes = crate::tui::swimlanes::build_lanes(&app);
+        // Active first, then Submitted, then Claimable.
+        assert_eq!(lanes[1].len(), 3);
+        let names: Vec<&str> = lanes[1]
+            .iter()
+            .filter_map(|e| match e {
+                crate::tui::swimlanes::LaneEntry::Worktree(n, _) => Some(n.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["api", "auth", "stale-claim"]);
+
+        // Render Swimlanes and check WORKTREES panel text is present.
+        app.view = UiView::Swimlanes;
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = buf
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(screen.contains("WORKTREES (3)"));
+        assert!(screen.contains("builder-qb"));
+        assert!(screen.contains("wt-slot-1"));
+        assert!(screen.contains("stale-claim"));
+
+        // Render Classic and check WORKTREES section + metadata appear above landed items.
+        app.view = UiView::Classic;
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = buf
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(screen.contains("WORKTREES (3)"));
+        assert!(screen.contains("mq:auth-deadbeef"));
     }
 }

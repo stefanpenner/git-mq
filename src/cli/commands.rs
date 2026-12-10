@@ -144,6 +144,11 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         }
         #[cfg(feature = "tui")]
         Command::Ui => {
+            if json {
+                let snap = crate::tui::build_ui_snapshot(&repo, &paths)?;
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+                return Ok(0);
+            }
             crate::tui::run_tui(&repo, &paths)?;
             Ok(0)
         }
