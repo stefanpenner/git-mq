@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::core::state::{ItemState, Priority, QueueItem};
-use crate::engine::impact::{ImpactMode, ItemImpact};
+use crate::core::impact::{ImpactMode, ItemImpact};
 
 /// Result of inspecting the queue for the next runnable batch.
 #[derive(Debug, Clone, PartialEq, Eq)]

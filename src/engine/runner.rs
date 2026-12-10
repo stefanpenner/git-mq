@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use globset::{Glob, GlobSetBuilder};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -415,16 +415,16 @@ fn matches_retry_pattern(patterns: &[String], output: &str) -> bool {
 }
 
 #[derive(Debug, Default)]
-struct HarvestedSummary {
-    summary: Option<String>,
-    failed_targets: Vec<String>,
-    passed_targets: Vec<String>,
+pub(crate) struct HarvestedSummary {
+    pub(crate) summary: Option<String>,
+    pub(crate) failed_targets: Vec<String>,
+    pub(crate) passed_targets: Vec<String>,
 }
 
 fn harvest_summary(summary_path: &Path, format: SummaryFormat) -> HarvestedSummary {
     match format {
         SummaryFormat::Json => harvest_json_summary(summary_path),
-        SummaryFormat::BazelBep => harvest_bazel_bep_summary(summary_path),
+        SummaryFormat::BazelBep => crate::engine::bazel::harvest_bep_summary(summary_path),
     }
 }
 
@@ -461,90 +461,6 @@ fn harvest_json_summary(summary_path: &Path) -> HarvestedSummary {
     HarvestedSummary {
         summary: Some(trimmed.to_string()),
         ..Default::default()
-    }
-}
-
-fn harvest_bazel_bep_summary(summary_path: &Path) -> HarvestedSummary {
-    use std::collections::BTreeSet;
-    use std::io::{BufRead, BufReader};
-
-    let Ok(file) = File::open(summary_path) else {
-        return HarvestedSummary::default();
-    };
-    let reader = BufReader::new(file);
-    let mut failed: BTreeSet<String> = BTreeSet::new();
-    let mut passed: BTreeSet<String> = BTreeSet::new();
-
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        if let Some(label) = val
-            .get("id")
-            .and_then(|id| id.get("testSummary"))
-            .and_then(|ts| ts.get("label"))
-            .and_then(|l| l.as_str())
-        {
-            match val
-                .get("testSummary")
-                .and_then(|ts| ts.get("overallStatus"))
-                .and_then(|s| s.as_str())
-            {
-                Some("PASSED") => {
-                    passed.insert(label.to_string());
-                }
-                Some("FAILED") | Some("TIMEOUT") | Some("FLAKY") | Some("FAILED_TO_BUILD") => {
-                    failed.insert(label.to_string());
-                }
-                _ => {}
-            }
-        } else if let Some(label) = val
-            .get("id")
-            .and_then(|id| id.get("targetCompleted"))
-            .and_then(|tc| tc.get("label"))
-            .and_then(|l| l.as_str())
-        {
-            if let Some(ok) = val
-                .get("completed")
-                .and_then(|c| c.get("success"))
-                .and_then(|s| s.as_bool())
-            {
-                if ok {
-                    passed.insert(label.to_string());
-                } else {
-                    failed.insert(label.to_string());
-                }
-            }
-        }
-    }
-
-    let failed_vec: Vec<String> = failed.iter().cloned().collect();
-    let passed_vec: Vec<String> = passed.difference(&failed).cloned().collect();
-    let summary = if !failed_vec.is_empty() {
-        let preview: Vec<&str> = failed_vec.iter().take(5).map(String::as_str).collect();
-        let extra = if failed_vec.len() > 5 {
-            format!(" (+{} more)", failed_vec.len() - 5)
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "{} target(s) failed: {}{}",
-            failed_vec.len(),
-            preview.join(", "),
-            extra
-        ))
-    } else {
-        None
-    };
-
-    HarvestedSummary {
-        summary,
-        failed_targets: failed_vec,
-        passed_targets: passed_vec,
     }
 }
 

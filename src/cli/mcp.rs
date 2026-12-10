@@ -2,16 +2,15 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-use crate::cli::commands::{build_impact_json, build_status_json};
-use crate::core::state::{ItemState, Priority};
+use crate::core::state::Priority;
+use crate::engine::app::{
+    build_impact_json, build_status_json, submit_with_side_effects, watch_item, WatchOutcome,
+};
 use crate::engine::claim::claim_failure;
-use crate::engine::config::{load_trusted_config, load_trusted_target_config};
-use crate::engine::fixer::WatchGuard;
+use crate::engine::config::load_trusted_config;
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
-use crate::engine::queue::{
-    cancel_item, maybe_spawn_auto_drain, retry_item, submit_item, SubmitOptions,
-};
+use crate::engine::queue::{cancel_item, retry_item, SubmitOptions};
 use crate::engine::store::{load_failures, load_state};
 use crate::engine::sync::sync_worktree;
 use crate::engine::wt::{self, wt_dag, wt_new, wt_renew, wt_rm, WtNewOptions};
@@ -290,7 +289,7 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
             let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
             let poll_ms = args.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(250);
-            let item = submit_item(
+            let res = submit_with_side_effects(
                 repo,
                 paths,
                 &SubmitOptions {
@@ -317,58 +316,53 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .unwrap_or(false),
                     register_watcher_pid: wait.then(std::process::id),
                 },
+                force_drain,
             )?;
-            let watch_guard = wait.then(|| WatchGuard::adopt(&paths.root, &item.id));
-            let auto_drain_cfg = load_trusted_target_config(repo, local_only)
-                .map(|(cfg, _, _, _)| cfg.queue.auto_drain)
-                .unwrap_or(false);
-            let auto_drain_spawned = if auto_drain_cfg || force_drain {
-                maybe_spawn_auto_drain(repo, paths, local_only).unwrap_or(false)
-            } else {
-                false
-            };
-            if let Some(_guard) = watch_guard {
-                let start = std::time::Instant::now();
-                loop {
-                    let state = load_state(paths, repo, "", "", 4);
-                    if let Some(cur) = state.items.iter().find(|i| i.id == item.id) {
-                        match &cur.state {
-                            ItemState::Landed => return Ok(serde_json::to_value(cur)?),
-                            ItemState::Quarantined(_) => {
-                                let fail_path = paths.failure_path(&item.id);
-                                if let Ok(raw) = std::fs::read_to_string(&fail_path) {
-                                    if let Ok(card) = serde_json::from_str::<Value>(&raw) {
-                                        return Ok(card);
-                                    }
-                                }
-                                return Ok(serde_json::to_value(cur)?);
+            if let Some(guard) = res.watch_guard {
+                match watch_item(
+                    repo,
+                    paths,
+                    &res.item.id,
+                    poll_ms,
+                    timeout_secs,
+                    guard,
+                    |_, _, _| {},
+                )? {
+                    WatchOutcome::Landed(item) => return Ok(serde_json::to_value(&*item)?),
+                    WatchOutcome::Quarantined {
+                        item,
+                        failure_card_json,
+                    } => {
+                        if let Some(raw) = failure_card_json {
+                            if let Ok(card) = serde_json::from_str::<Value>(&raw) {
+                                return Ok(card);
                             }
-                            ItemState::Queued | ItemState::Testing => {}
                         }
+                        return Ok(serde_json::to_value(&*item)?);
                     }
-                    if let Some(limit) = timeout_secs {
-                        if start.elapsed() >= std::time::Duration::from_secs(limit) {
-                            return Ok(json!({
-                                "status": "timeout",
-                                "id": item.id,
-                                "next_action": format!("Still in queue; continue watching with `git mq watch {}`.", item.id)
-                            }));
-                        }
+                    WatchOutcome::TimedOut { id, next_action } => {
+                        return Ok(json!({
+                            "status": "timeout",
+                            "id": id,
+                            "next_action": next_action,
+                        }));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(poll_ms.max(25)));
                 }
             }
-            let mut val = serde_json::to_value(&item)?;
+            let mut val = serde_json::to_value(&res.item)?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "next_action".into(),
                     json!(format!(
                         "Watch `{id}` with `git mq watch {id}` (directly or via a watcher subagent/agent); on exit 1 (quarantined), fix the failure card and run `git mq submit --replaces {id} --wait` (or `git mq cancel {id}`).",
-                        id = item.id
+                        id = res.item.id
                     )),
                 );
-                if auto_drain_spawned {
+                if res.auto_drain_spawned {
                     obj.insert("auto_drain_spawned".into(), json!(true));
+                }
+                if !res.overlaps.is_empty() {
+                    obj.insert("overlaps".into(), json!(res.overlaps));
                 }
             }
             Ok(val)

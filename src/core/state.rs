@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 
-use crate::engine::impact::ImpactSummary;
+use crate::core::impact::ImpactSummary;
 
 /// Priority level for queue scheduling. Higher priority items drain first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
