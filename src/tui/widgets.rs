@@ -209,7 +209,7 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         rows.push(render_item_row(item, selected_item_id));
     }
 
-    push_section(&mut rows, "WORKTREES", stacks.len(), PURPLE);
+    push_section(&mut rows, "WORKTREES", stacks.len() + app.extra_worktrees.len(), PURPLE);
     for (node, indent, is_last, depth) in &stacks {
         rows.push(render_stack_row(
             node,
@@ -218,6 +218,20 @@ fn render_queue_tree(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             *depth,
             selected_stack_name == Some(node.name.as_str()),
         ));
+    }
+
+    for e in &app.extra_worktrees {
+        let (glyph, col) = match e.kind {
+            crate::tui::ExtraKind::Parked => ("○", GRAY),
+            crate::tui::ExtraKind::Unmanaged if e.dirty > 0 => ("◇", YELLOW),
+            crate::tui::ExtraKind::Unmanaged => ("◇", GRAY),
+        };
+        rows.push(ListItem::new(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!("{glyph} "), Style::default().fg(col)),
+            Span::styled(e.name.clone(), Style::default().fg(OFF_WHITE)),
+            Span::styled(format!("  {}", e.label()), Style::default().fg(GRAY)),
+        ])));
     }
 
     push_section(&mut rows, "RECENT LANDED", landed.len(), GREEN);
@@ -907,6 +921,7 @@ mod tests {
                 ],
                 ..Default::default()
             },
+            extra_worktrees: vec![],
             flywheel: crate::tui::swimlanes::FlywheelSnapshot::default(),
             view: UiView::Classic,
             active_lane: 1,
@@ -1132,5 +1147,92 @@ mod tests {
             .join("");
         assert!(screen.contains("WORKTREES (3)"));
         assert!(screen.contains("mq:auth-deadbeef"));
+    }
+
+    fn screen_text(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = terminal.backend().buffer();
+        let w = buf.area.width as usize;
+        buf.content()
+            .chunks(w)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn with_extras(app: &mut AppState) {
+        use crate::tui::{ExtraKind, ExtraWorktree};
+        app.extra_worktrees = vec![
+            ExtraWorktree {
+                name: "wt-publish".into(),
+                path: "/tmp/wt-publish".into(),
+                branch: None,
+                head: "754536c5aaaa".into(),
+                kind: ExtraKind::Unmanaged,
+                dirty: 3,
+            },
+            ExtraWorktree {
+                name: "wt-slot-4".into(),
+                path: "/tmp/wt-slot-4".into(),
+                branch: None,
+                head: "754536c5aaaa".into(),
+                kind: ExtraKind::Parked,
+                dirty: 0,
+            },
+        ];
+    }
+
+    #[test]
+    fn narrow_pane_stacks_full_slug_owner_and_parked_unmanaged_rows() {
+        let mut app = sample_app();
+        app.dag.nodes[1].owner = Some("builder-qb".into());
+        app.dag.nodes[1].expires_at = now_unix() + 600;
+        with_extras(&mut app);
+        app.view = UiView::Swimlanes;
+        let mut terminal = Terminal::new(TestBackend::new(54, 40)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let rows = screen_text(&terminal);
+        let find = |needle: &str| rows.iter().find(|r| r.contains(needle)).cloned();
+        let api = find("api").expect("api row");
+        assert!(api.contains("builder-qb"), "owner on same row: {api}");
+        assert!(find("WORKTREES (4)").is_some());
+        assert!(find("wt-publish").unwrap().contains("dirty"));
+        assert!(find("wt-slot-4").unwrap().contains("idle"));
+        // Stacked: no four-column border run like "┐┌".
+        assert!(!rows.iter().any(|r| r.contains("┐┌")));
+    }
+
+    #[test]
+    fn wide_terminal_keeps_four_swimlane_columns_with_extras() {
+        let mut app = sample_app();
+        with_extras(&mut app);
+        app.view = UiView::Swimlanes;
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let rows = screen_text(&terminal);
+        assert!(rows.iter().any(|r| r.contains("┐┌")));
+        assert!(rows.iter().any(|r| r.contains("WORKTREES (4)")));
+        assert!(rows.iter().any(|r| r.contains("wt-slot-4")));
+    }
+
+    #[test]
+    fn classic_view_lists_extras_and_json_row_kinds() {
+        let mut app = sample_app();
+        with_extras(&mut app);
+        app.view = UiView::Classic;
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|f| render(f, &app)).unwrap();
+        let rows = screen_text(&terminal);
+        assert!(rows.iter().any(|r| r.contains("WORKTREES (4)")));
+        assert!(rows.iter().any(|r| r.contains("wt-slot-4") && r.contains("idle")));
+
+        let parked = crate::tui::WorktreeUiRow::from_extra(&app.extra_worktrees[1]);
+        let v = serde_json::to_value(&parked).unwrap();
+        assert_eq!(v["kind"], "parked");
+        assert_eq!(v["status"], "idle");
+        assert_eq!(v["slot"], "wt-slot-4");
+        assert!(v.get("state").is_none());
+        let dirty = serde_json::to_value(crate::tui::WorktreeUiRow::from_extra(&app.extra_worktrees[0])).unwrap();
+        assert_eq!(dirty["kind"], "unmanaged");
+        assert_eq!(dirty["status"], "dirty");
+        assert_eq!(dirty["dirty"], 3);
     }
 }

@@ -7,7 +7,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -16,7 +16,7 @@ use std::path::Path;
 use crate::core::state::{ItemState, QueueItem};
 use crate::engine::metrics::now_unix;
 use crate::engine::wt::{DagNode, LeaseState};
-use crate::tui::{format_ttl_remaining, AppState, SelectableRow};
+use crate::tui::{format_ttl_remaining, AppState, ExtraKind, ExtraWorktree, SelectableRow};
 
 const BLUE: Color = Color::Rgb(122, 162, 247);
 const CYAN: Color = Color::Rgb(125, 207, 255);
@@ -127,6 +127,7 @@ fn parse_decisions(text: &str) -> Vec<DecisionItem> {
 pub enum LaneEntry {
     Card(FlywheelCard),
     Worktree(DagNode, Option<FlywheelCard>),
+    Extra(ExtraWorktree),
     Item(QueueItem),
 }
 
@@ -135,7 +136,7 @@ impl LaneEntry {
         match self {
             LaneEntry::Item(it) => Some(SelectableRow::Item(it.clone())),
             LaneEntry::Worktree(n, _) => Some(SelectableRow::Stack(n.clone())),
-            LaneEntry::Card(_) => None,
+            LaneEntry::Card(_) | LaneEntry::Extra(_) => None,
         }
     }
 }
@@ -194,6 +195,11 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
             active_lane.push(LaneEntry::Worktree(node.clone(), linked_card));
         }
     }
+    for e in &app.extra_worktrees {
+        if matches_text(&e.name) || matches_text(e.label()) {
+            active_lane.push(LaneEntry::Extra(e.clone()));
+        }
+    }
 
     let mut verifying_lane = Vec::new();
     for it in app
@@ -240,7 +246,14 @@ pub fn selected_lane_entry(app: &AppState) -> Option<LaneEntry> {
     Some(lane[idx].clone())
 }
 
+/// Below this width the 4 swimlane columns get too cramped; render one stacked column instead.
+pub const NARROW_COLS: u16 = 90;
+
 pub fn render_swimlanes_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    if area.width < NARROW_COLS {
+        render_narrow_body(f, area, app);
+        return;
+    }
     let has_decisions = !app.flywheel.decisions.is_empty();
     let constraints = if has_decisions {
         vec![
@@ -315,6 +328,91 @@ pub fn render_swimlanes_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     render_bottom_inspector(f, detail_area, app, selected_lane_entry(app).as_ref());
 }
 
+/// Clip `name`/`meta` so `marker+glyph+name  meta` fits `width` columns; names keep priority.
+fn fit_row(name: &str, meta: &str, width: usize) -> (String, String) {
+    let clip = |s: &str, n: usize| -> String {
+        if s.chars().count() <= n {
+            s.to_string()
+        } else if n == 0 {
+            String::new()
+        } else {
+            let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+            t.push('…');
+            t
+        }
+    };
+    let nl = name.chars().count();
+    let ml = meta.chars().count();
+    if nl + 2 + ml <= width {
+        return (name.to_string(), meta.to_string());
+    }
+    // Keep the whole name when possible and shrink meta; otherwise split the room.
+    let min_meta = 8.min(ml);
+    if nl + 2 + min_meta <= width {
+        return (name.to_string(), clip(meta, width - nl - 2));
+    }
+    let meta_room = min_meta.min(width / 3);
+    let name_room = width.saturating_sub(meta_room + 2);
+    (clip(name, name_room), clip(meta, meta_room))
+}
+
+fn render_narrow_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(62), Constraint::Min(7)])
+        .split(area);
+    let lanes = build_lanes(app);
+    let titles = [
+        ("OPEN / FAIL", YELLOW),
+        ("WORKTREES", CYAN),
+        ("VERIFYING", BLUE),
+        ("LANDED", GREEN),
+    ];
+    let width = (rows[0].width as usize).saturating_sub(5).max(10);
+    let mut items: Vec<ListItem<'static>> = Vec::new();
+    let mut selected_flat = 0usize;
+    for (li, (title, accent)) in titles.iter().enumerate() {
+        let is_active = app.active_lane == li;
+        items.push(ListItem::new(Line::from(vec![
+            Span::styled(
+                format!(" {title} "),
+                Style::default().fg(*accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("({})", lanes[li].len()), Style::default().fg(GRAY)),
+        ])));
+        if lanes[li].is_empty() {
+            items.push(ListItem::new(Line::from(Span::styled("   (none)", Style::default().fg(GRAY)))));
+            continue;
+        }
+        let sel = app.lane_selected[li].min(lanes[li].len() - 1);
+        for (i, entry) in lanes[li].iter().enumerate() {
+            let is_sel = is_active && i == sel;
+            if is_sel {
+                selected_flat = items.len();
+            }
+            let (glyph, primary, _, brief, col) = entry_parts(entry);
+            let (name, meta) = fit_row(&primary, &brief, width);
+            let bg = if is_sel { SELECTION_BG } else { Color::Reset };
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(if is_sel { "▸" } else { " " }, Style::default().fg(WHITE).bg(bg)),
+                Span::styled(format!("{glyph} "), Style::default().fg(col).bg(bg).add_modifier(Modifier::BOLD)),
+                Span::styled(name, Style::default().fg(WHITE).bg(bg)),
+                Span::styled(format!("  {meta}"), Style::default().fg(GRAY).bg(bg)),
+            ])));
+        }
+    }
+    let mut state = ListState::default().with_selected(Some(selected_flat));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .title(Span::styled(
+            " ←/→ section · ↑/↓ item · v wide ",
+            Style::default().fg(OFF_WHITE),
+        ));
+    f.render_stateful_widget(List::new(items).block(block), rows[0], &mut state);
+    render_bottom_inspector(f, rows[1], app, selected_lane_entry(app).as_ref());
+}
+
 fn render_decisions_banner(f: &mut Frame<'_>, area: Rect, decisions: &[DecisionItem]) {
     let first = decisions.first().map(|d| d.title.as_str()).unwrap_or("");
     let line = Line::from(vec![
@@ -331,31 +429,36 @@ fn render_decisions_banner(f: &mut Frame<'_>, area: Rect, decisions: &[DecisionI
     f.render_widget(Paragraph::new(line), area);
 }
 
-fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
-    let (prefix, primary, meta, accent) = match entry {
+/// `(glyph, primary, wide meta, narrow meta, accent)` for one lane entry.
+fn entry_parts(entry: &LaneEntry) -> (&'static str, String, String, String, Color) {
+    match entry {
         LaneEntry::Card(c) => {
             let tag = if c.track > 0 {
                 format!("T{}/{}", c.track, c.priority)
             } else {
                 c.priority.clone()
             };
+            let owner = if c.owner.is_empty() { "-" } else { c.owner.as_str() };
             let glyph = if c.status == "blocked" { "!" } else { "○" };
             (
                 glyph,
                 format!("{} {}", c.id, c.title),
-                format!("  {tag} · {}", if c.owner.is_empty() { "-" } else { &c.owner }),
+                format!("  {tag} · {owner}"),
+                owner.to_string(),
                 if c.status == "blocked" { RED } else { YELLOW },
             )
         }
         LaneEntry::Worktree(n, card) => {
+            let alert = !n.landed && (n.expired || n.state == LeaseState::Claimable);
             let (glyph, col) = if n.landed {
                 ("✓", GREEN)
+            } else if alert {
+                ("!", if n.state == LeaseState::Claimable { RED } else { YELLOW })
             } else {
                 match n.state {
-                    LeaseState::Active if n.expired => ("⚠", YELLOW),
                     LeaseState::Active => ("●", CYAN),
                     LeaseState::Submitted => ("◐", BLUE),
-                    LeaseState::Claimable => ("⚠", RED),
+                    LeaseState::Claimable => ("!", RED),
                     LeaseState::Reaped => ("·", GRAY),
                 }
             };
@@ -378,7 +481,31 @@ fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
             if let Some(item_id) = n.submitted_item_id.as_deref() {
                 parts.push(format!("mq:{item_id}"));
             }
-            (glyph, n.name.clone(), format!("  {}", parts.join(" · ")), col)
+            let owner = n.owner.as_deref().unwrap_or("-");
+            let brief = if alert {
+                format!("{owner} · expired")
+            } else {
+                match n.state {
+                    LeaseState::Active => {
+                        let ttl = format_ttl_remaining(n, now_unix()).unwrap_or_default();
+                        format!("{owner} · {ttl}").trim_end_matches(" · ").to_string()
+                    }
+                    other => format!("{owner} · {}", other.as_str()),
+                }
+            };
+            (glyph, n.name.clone(), format!("  {}", parts.join(" · ")), brief, col)
+        }
+        LaneEntry::Extra(e) => {
+            let (glyph, col) = match e.kind {
+                ExtraKind::Parked => ("○", GRAY),
+                ExtraKind::Unmanaged if e.dirty > 0 => ("◇", YELLOW),
+                ExtraKind::Unmanaged => ("◇", GRAY),
+            };
+            let mut meta = e.label().to_string();
+            if e.dirty > 0 {
+                meta = format!("{meta} · {} changed", e.dirty);
+            }
+            (glyph, e.name.clone(), format!("  {meta}"), e.label().to_string(), col)
         }
         LaneEntry::Item(it) => {
             let (glyph, col) = match it.state {
@@ -393,14 +520,18 @@ fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
                 .filter(|t| !t.is_empty())
                 .unwrap_or(&it.slug)
                 .to_string();
-            let meta = match it.verify_secs {
-                Some(s) => format!("  {} · {:.1}s", &it.sha[..8.min(it.sha.len())], s),
-                None => format!("  {}", &it.sha[..8.min(it.sha.len())]),
+            let sha = &it.sha[..8.min(it.sha.len())];
+            let (meta, brief) = match it.verify_secs {
+                Some(s) => (format!("  {sha} · {s:.1}s"), format!("{sha} · {s:.0}s")),
+                None => (format!("  {sha}"), sha.to_string()),
             };
-            (glyph, label, meta, col)
+            (glyph, label, meta, brief, col)
         }
-    };
+    }
+}
 
+fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
+    let (prefix, primary, meta, _, accent) = entry_parts(entry);
     let bg = if selected { SELECTION_BG } else { Color::Reset };
     let line1 = Line::from(vec![
         Span::styled(
@@ -465,6 +596,40 @@ fn render_bottom_inspector(
                 Span::styled(c.artifact_path.clone(), Style::default().fg(GRAY)),
             ]),
         ],
+        Some(LaneEntry::Extra(e)) => {
+            let (badge, col) = match e.kind {
+                ExtraKind::Parked => ("IDLE SLOT", GRAY),
+                ExtraKind::Unmanaged if e.dirty > 0 => ("DIRTY", YELLOW),
+                ExtraKind::Unmanaged => ("UNMANAGED", PURPLE),
+            };
+            vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {badge} "),
+                        Style::default().fg(SURFACE_0).bg(col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(e.name.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" path:    ", Style::default().fg(GRAY)),
+                    Span::styled(e.path.clone(), Style::default().fg(OFF_WHITE)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" branch:  ", Style::default().fg(GRAY)),
+                    Span::styled(e.branch.clone().unwrap_or_else(|| "(detached)".into()), Style::default().fg(PURPLE)),
+                    Span::styled("   head: ", Style::default().fg(GRAY)),
+                    Span::styled(e.head[..8.min(e.head.len())].to_string(), Style::default().fg(CYAN)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" changes: ", Style::default().fg(GRAY)),
+                    Span::styled(
+                        if e.dirty == 0 { "clean".to_string() } else { format!("{} uncommitted", e.dirty) },
+                        Style::default().fg(if e.dirty == 0 { GREEN } else { YELLOW }),
+                    ),
+                ]),
+            ]
+        }
         Some(LaneEntry::Worktree(n, card)) => {
             let (badge, badge_col) = if n.landed {
                 ("LANDED", GREEN)

@@ -67,7 +67,14 @@ pub fn ttl_remaining_secs(node: &DagNode, now: u64) -> Option<u64> {
 #[derive(Debug, Clone, Serialize)]
 pub struct WorktreeUiRow {
     pub slug: String,
-    pub state: LeaseState,
+    /// `leased`, `parked` (free pool slot), or `unmanaged`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<LeaseState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<usize>,
     pub landed: bool,
     pub archived: bool,
     pub branch: String,
@@ -95,7 +102,10 @@ impl WorktreeUiRow {
     pub fn from_dag_node(node: &DagNode, now: u64) -> Self {
         Self {
             slug: node.name.clone(),
-            state: node.state,
+            kind: "leased".into(),
+            status: None,
+            dirty: None,
+            state: Some(node.state),
             landed: node.landed,
             archived: node.archived,
             branch: node.branch.clone(),
@@ -111,6 +121,36 @@ impl WorktreeUiRow {
             from: node.from.clone(),
             deps: node.deps.clone(),
             dependents: node.dependents.clone(),
+        }
+    }
+}
+
+impl WorktreeUiRow {
+    pub fn from_extra(e: &ExtraWorktree) -> Self {
+        Self {
+            slug: e.name.clone(),
+            kind: match e.kind {
+                ExtraKind::Parked => "parked".into(),
+                ExtraKind::Unmanaged => "unmanaged".into(),
+            },
+            state: None,
+            status: Some(e.label().into()),
+            dirty: Some(e.dirty),
+            landed: false,
+            archived: false,
+            branch: e.branch.clone().unwrap_or_default(),
+            path: e.path.clone(),
+            slot: e.name.starts_with("wt-slot-").then(|| e.name.clone()),
+            owner: None,
+            expires_at: 0,
+            expired: false,
+            ttl_remaining_secs: None,
+            submitted_item_id: None,
+            queue_state: None,
+            failure_id: None,
+            from: vec![],
+            deps: vec![],
+            dependents: vec![],
         }
     }
 }
@@ -134,6 +174,7 @@ pub fn build_ui_snapshot(repo: &GitRepo, paths: &MqPaths) -> Result<UiSnapshot> 
         .nodes
         .iter()
         .map(|n| WorktreeUiRow::from_dag_node(n, now))
+        .chain(load_extra_worktrees(repo, &dag).iter().map(WorktreeUiRow::from_extra))
         .collect();
     Ok(UiSnapshot {
         queue,
@@ -149,9 +190,93 @@ pub enum SelectableRow {
     Stack(DagNode),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraKind {
+    /// Free pool slot (`wt-slot-*`) with no live lease.
+    Parked,
+    /// Checkout known to `git worktree list` but not managed by a lease.
+    Unmanaged,
+}
+
+/// A non-primary worktree that has no live lease (parked pool slot or unmanaged checkout).
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtraWorktree {
+    pub name: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub kind: ExtraKind,
+    pub dirty: usize,
+}
+
+impl ExtraWorktree {
+    /// Short status label: `idle`, `dirty`, or `unmanaged`.
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            ExtraKind::Parked => "idle",
+            ExtraKind::Unmanaged if self.dirty > 0 => "dirty",
+            ExtraKind::Unmanaged => "unmanaged",
+        }
+    }
+}
+
+fn canon(p: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Worktrees from `git worktree list` that no live (non-reaped) lease occupies, excluding the
+/// primary checkout and git-mq's internal worktree.
+pub fn load_extra_worktrees(repo: &GitRepo, dag: &DagReport) -> Vec<ExtraWorktree> {
+    let Ok(list) = repo.list_worktrees() else {
+        return Vec::new();
+    };
+    let mut occupied = std::collections::HashSet::new();
+    for n in dag.nodes.iter().filter(|n| n.state != LeaseState::Reaped) {
+        occupied.insert(canon(std::path::Path::new(&n.path)));
+        if let Some(a) = n.alias_path.as_deref() {
+            occupied.insert(canon(std::path::Path::new(a)));
+        }
+    }
+    let mut out = Vec::new();
+    for info in list.into_iter().skip(1) {
+        if info.prunable || info.path.components().any(|c| c.as_os_str() == ".git") {
+            continue;
+        }
+        if occupied.contains(&canon(&info.path)) {
+            continue;
+        }
+        let name = info
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_string();
+        let kind = if name.starts_with("wt-slot-") {
+            ExtraKind::Parked
+        } else {
+            ExtraKind::Unmanaged
+        };
+        let dirty = GitRepo::run_git(&info.path, &["status", "--porcelain"])
+            .map(|o| o.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        out.push(ExtraWorktree {
+            name,
+            path: info.path.to_string_lossy().into_owned(),
+            branch: info.branch.clone(),
+            head: info.head.clone(),
+            kind,
+            dirty,
+        });
+    }
+    out.sort_by(|a, b| (a.kind == ExtraKind::Parked, &a.name).cmp(&(b.kind == ExtraKind::Parked, &b.name)));
+    out
+}
+
 pub struct AppState {
     pub queue: QueueState,
     pub dag: DagReport,
+    pub extra_worktrees: Vec<ExtraWorktree>,
     pub flywheel: FlywheelSnapshot,
     pub view: UiView,
     pub active_lane: usize,
@@ -381,6 +506,7 @@ fn run_loop(
     let mut app = AppState {
         queue: load_state(paths, repo, &target_branch, "", cfg.queue.batch_size),
         dag: wt::wt_dag(repo, paths).unwrap_or_default(),
+        extra_worktrees: Vec::new(),
         flywheel: load_flywheel_snapshot(repo.root()),
         view: UiView::Swimlanes,
         active_lane: 1,
@@ -399,12 +525,17 @@ fn run_loop(
     };
 
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
+    let mut last_extras = Instant::now() - Duration::from_secs(60);
 
     loop {
         if last_refresh.elapsed() >= Duration::from_millis(500) {
             app.queue = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
             app.dag = wt::wt_dag(repo, paths).unwrap_or_default();
             app.flywheel = load_flywheel_snapshot(repo.root());
+            if last_extras.elapsed() >= Duration::from_secs(3) {
+                app.extra_worktrees = load_extra_worktrees(repo, &app.dag);
+                last_extras = Instant::now();
+            }
             if app.overlay == OverlayMode::LiveLog {
                 app.log_cache = inspect::read_tail_log(&paths.current_log, 40);
             }
