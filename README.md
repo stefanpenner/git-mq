@@ -16,12 +16,6 @@ Same scheduler, build-graph scoping, fast-lane ordering, bisect, Git refs, and L
   <img alt="git-mq workflow: side-by-side command comparison from standard Git (checkout -b, commit, push PR, pull --rebase) to git-mq (wt new + cd, unchanged commit, submit --wait, sync) above a single-host pipeline with agent worktrees, git-mq drain, warm worktree, optional remote build cluster and cache, origin/main atomic push, and <= 2 KB failure cards" src="docs/flow-light.svg" width="1060">
 </picture>
 
-| Scale | Submitters | Gate Execution | Added Pieces |
-|---|---|---|---|
-| **On your laptop** | Parallel agents / devs (`CLI` / `MCP`) | Local warm worktree (`[impact]` optional) | `git mq init` |
-| **With a build cluster** | Local + LAN agents | Horizontal remote build/test workers + shared cache | Remote build/cache config (e.g. Bazel RBE) |
-| **In production on GitHub** | Local agents **+** GitHub PRs (including forks) | Disposable Firecracker microVMs + read-only cache proxy | `mq-fc-executor` + `mq-gh-bridge` (poll or webhooks) |
-
 Queue overhead is **~37–106 ms per commit** across `4–64` branch batches ([benchmark](examples/bench.rs)), so gate speed sets throughput:
 
 | Gate profile | Typical gate time | `git-mq` (`16`-branch batch) | Serialized 1-by-1 |
@@ -53,9 +47,9 @@ git mq ui                     # live dashboard
 
 After `drain` updates `origin/main`, `git mq sync` rebases linked worktrees onto the new tip and triggers `[hooks] post_land`.
 
-## Sandboxed execution
+## Sandboxed execution (optional add-on)
 
-Isolate untrusted builds in disposable Firecracker microVMs over `AF_VSOCK` with no network, no host credentials, and a read-only remote build cache proxy (`[executor] kind = "cmd"`). See [Executor Protocol](docs/executor-protocol.md) and [`examples/firecracker-kvm/`](examples/firecracker-kvm/README.md).
+Local execution is the default; opt in via `[executor] kind = "cmd"` to isolate untrusted builds in disposable Firecracker microVMs over `AF_VSOCK` with no network, no host credentials, and a read-only remote build cache proxy. See [Executor Protocol](docs/executor-protocol.md) and [`examples/firecracker-kvm/`](examples/firecracker-kvm/README.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/firecracker-dark.svg">
@@ -63,9 +57,9 @@ Isolate untrusted builds in disposable Firecracker microVMs over `AF_VSOCK` with
   <img alt="Single Linux KVM merge-queue host architecture: agents submit PRs into host /repo/.git refs/mq/queue/*; git-mq drain holds SSH and cache keys on the host, restores fresh ~0.58 s copy-on-write Firecracker MicroVMs over host-local vsock with no eth0, no creds, RO cache, and SIGKILL, optionally dispatches compile and test work to a remote build cluster through a read-only vsock cache proxy (0 B PR cache writes), bisects failures into <= 2 KB cards, pushes passing commits to origin/main, and warms snapshots and remote cache post-merge" src="docs/firecracker-light.svg" width="1060">
 </picture>
 
-## GitHub PR integration
+## GitHub PR integration (optional add-on)
 
-Drive `git-mq` from GitHub's native **Approve** and **Enable auto-merge** buttons via NAT-friendly polling or HMAC-SHA256 webhooks while keeping `git-mq` the sole writer to `main`. See [`examples/github-bridge/`](examples/github-bridge/README.md).
+Local CLI/MCP workflows need no external forge; opt in via `mq-gh-bridge` to drive `git-mq` from GitHub's native **Approve** and **Enable auto-merge** buttons via NAT-friendly polling or HMAC-SHA256 webhooks while keeping `git-mq` the sole writer to `main`. See [`examples/github-bridge/`](examples/github-bridge/README.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/github-bridge-dark.svg">
