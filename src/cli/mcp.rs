@@ -467,6 +467,7 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                     owner,
                     session,
                     pid,
+                    meta: Default::default(),
                 },
             )?;
             Ok(serde_json::to_value(rep)?)

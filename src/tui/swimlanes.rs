@@ -141,6 +141,31 @@ pub fn find_card<'a>(cards: &'a [FlywheelCard], names: &[&str]) -> Option<&'a Fl
         })
 }
 
+/// Card for a leased worktree: lease metadata (`card`/`goal`/`acceptance`) wins; the flywheel
+/// backlog only fills in when the lease doesn't name its card.
+pub fn effective_card(cards: &[FlywheelCard], node: &DagNode) -> Option<FlywheelCard> {
+    let m = &node.meta;
+    let alias = node.alias_path.as_deref().map(path_base).unwrap_or("");
+    let mut card = match m.card.as_deref() {
+        Some(id) => cards
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .or_else(|| Some(FlywheelCard { id: id.to_string(), ..Default::default() })),
+        None => find_card(cards, &[&node.name, alias]).cloned(),
+    };
+    if m.goal.is_some() || m.acceptance.is_some() {
+        let c = card.get_or_insert_with(FlywheelCard::default);
+        if let Some(g) = &m.goal {
+            c.title = g.clone();
+        }
+        if let Some(a) = &m.acceptance {
+            c.acceptance = a.clone();
+        }
+    }
+    card
+}
+
 pub fn card_for_item<'a>(cards: &'a [FlywheelCard], it: &QueueItem) -> Option<&'a FlywheelCard> {
     let branch = it.branch.strip_prefix("wt/").unwrap_or(&it.branch);
     find_card(cards, &[it.lease_id.as_deref().unwrap_or(""), branch, &it.slug])
@@ -209,8 +234,7 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
             || node.owner.as_deref().is_some_and(&matches_text)
             || node.submitted_item_id.as_deref().is_some_and(&matches_text)
         {
-            let alias = node.alias_path.as_deref().map(path_base).unwrap_or("");
-            let linked_card = find_card(&app.flywheel.cards, &[&node.name, alias]).cloned();
+            let linked_card = effective_card(&app.flywheel.cards, node);
             active_lane.push(LaneEntry::Worktree(node.clone(), linked_card));
         }
     }
@@ -511,8 +535,8 @@ fn entry_parts(entry: &LaneEntry, cards: &[FlywheelCard]) -> (&'static str, Stri
                 format!("{owner} · {state_word}")
             };
             let primary = match card {
-                Some(c) => format!("[{}] {}", c.id, n.name),
-                None => n.name.clone(),
+                Some(c) if !c.id.is_empty() => format!("[{}] {}", c.id, n.name),
+                _ => n.name.clone(),
             };
             (glyph, primary, format!("  {}", parts.join(" · ")), brief, col)
         }
@@ -576,7 +600,14 @@ fn format_lane_item(entry: &LaneEntry, selected: bool, cards: &[FlywheelCard]) -
 fn card_lines(c: &FlywheelCard) -> Vec<Line<'static>> {
     let mut out = vec![Line::from(vec![
         Span::styled(" card:       ", Style::default().fg(GRAY)),
-        Span::styled(format!("{} [T{}/{}] ", c.id, c.track, c.priority), Style::default().fg(PURPLE)),
+        Span::styled(
+            if c.track > 0 {
+                format!("{} [T{}/{}] ", c.id, c.track, c.priority)
+            } else {
+                format!("{} ", c.id)
+            },
+            Style::default().fg(PURPLE),
+        ),
         Span::styled(c.title.clone(), Style::default().fg(WHITE)),
     ])];
     if !c.metric.is_empty() {
@@ -740,6 +771,23 @@ fn render_bottom_inspector(
             if let Some(c) = card {
                 out.extend(card_lines(c));
             }
+            if n.meta.activity_log.is_some() {
+                let now_line = match &app.activity {
+                    Some((name, a)) if name == &n.name => a.now.as_ref().map(|e| {
+                        let age = e.ts.map(|t| format!(" ({})", crate::tui::activity::age_label(now_unix().saturating_sub(t))));
+                        format!("{}{}", e.text, age.unwrap_or_default())
+                    }),
+                    _ => None,
+                };
+                out.push(Line::from(vec![
+                    Span::styled(" now:        ", Style::default().fg(GRAY)),
+                    Span::styled(
+                        now_line.unwrap_or_else(|| "(no activity yet)".into()),
+                        Style::default().fg(CYAN),
+                    ),
+                    Span::styled("   [Enter] live activity", Style::default().fg(GRAY)),
+                ]));
+            }
             out
         }
         Some(LaneEntry::Item(it)) => {
@@ -797,6 +845,104 @@ fn render_bottom_inspector(
     };
 
     f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
+/// Full drill-in: GOAL (card/goal/acceptance + worktree facts), NOW, PROGRESS.
+pub fn activity_overlay_lines(app: &AppState) -> Vec<Line<'static>> {
+    let hdr = |t: &str, c: Color| {
+        Line::from(Span::styled(format!(" {t}"), Style::default().fg(c).add_modifier(Modifier::BOLD)))
+    };
+    let kv = |k: &str, v: String, c: Color| {
+        Line::from(vec![
+            Span::styled(format!("   {k:<11}"), Style::default().fg(GRAY)),
+            Span::styled(v, Style::default().fg(c)),
+        ])
+    };
+    let Some(SelectableRow::Stack(n)) = app.current_row() else {
+        return vec![Line::from(Span::styled(" Select a worktree with an activity log.", Style::default().fg(GRAY)))];
+    };
+    let card = effective_card(&app.flywheel.cards, &n);
+    let mut out = vec![hdr("GOAL", YELLOW)];
+    let tag = card.as_ref().map(|c| c.id.clone()).filter(|i| !i.is_empty());
+    let goal = card.as_ref().map(|c| c.title.clone()).unwrap_or_default();
+    out.push(Line::from(vec![
+        Span::styled(
+            format!("   {}", tag.map(|t| format!("[{t}] ")).unwrap_or_default()),
+            Style::default().fg(PURPLE),
+        ),
+        Span::styled(if goal.is_empty() { n.name.clone() } else { goal }, Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+    ]));
+    if let Some(a) = card.as_ref().map(|c| c.acceptance.clone()).filter(|a| !a.is_empty()) {
+        out.push(kv("acceptance", a, OFF_WHITE));
+    }
+    out.push(kv("worktree", n.name.clone(), WHITE));
+    out.push(kv(
+        "branch",
+        format!("{}  slot={}", n.branch, n.slot.as_deref().unwrap_or("-")),
+        OFF_WHITE,
+    ));
+    out.push(kv("owner", n.owner.clone().unwrap_or_else(|| "-".into()), WHITE));
+    out.push(kv(
+        "ttl",
+        format_ttl_remaining(&n, now_unix()).unwrap_or_else(|| "-".into()),
+        GREEN,
+    ));
+    if let Some(d) = app.lease_dirty.get(&n.name) {
+        out.push(kv(
+            "changes",
+            if *d == 0 { "clean".into() } else { format!("{d} uncommitted") },
+            if *d == 0 { GREEN } else { YELLOW },
+        ));
+    }
+    if let Some(id) = &n.submitted_item_id {
+        out.push(kv("mq", format!("{id} ({})", n.queue_state.as_deref().unwrap_or("queued")), BLUE));
+    }
+    out.push(Line::from(""));
+    match &app.activity {
+        Some((name, a)) if name == &n.name => {
+            out.push(hdr("NOW", CYAN));
+            match &a.now {
+                Some(e) => {
+                    let age = e.ts.map(|t| crate::tui::activity::age_label(now_unix().saturating_sub(t)));
+                    out.push(Line::from(vec![
+                        Span::styled(format!("   {} ", e.kind), Style::default().fg(GRAY)),
+                        Span::styled(e.text.clone(), Style::default().fg(WHITE)),
+                    ]));
+                    if let Some(age) = age {
+                        out.push(kv("updated", age, GRAY));
+                    }
+                }
+                None => out.push(kv("", "(no events yet)".into(), GRAY)),
+            }
+            out.push(Line::from(""));
+            out.push(hdr("PROGRESS", GREEN));
+            if a.progress.is_empty() {
+                out.push(kv("", "(none yet)".into(), GRAY));
+            }
+            for e in &a.progress {
+                let (g, c) = match e.kind.as_str() {
+                    "blocked" => ("!", RED),
+                    "done" => ("✓", GREEN),
+                    _ => ("•", OFF_WHITE),
+                };
+                out.push(Line::from(vec![
+                    Span::styled(format!("   {g} "), Style::default().fg(c)),
+                    Span::styled(e.text.clone(), Style::default().fg(OFF_WHITE)),
+                ]));
+            }
+            out.push(Line::from(""));
+            out.push(kv("source", format!("{} · {}", a.format, n.meta.activity_log.clone().unwrap_or_default()), GRAY));
+        }
+        _ => {
+            out.push(hdr("NOW", CYAN));
+            out.push(kv(
+                "",
+                format!("(no activity read yet from {})", n.meta.activity_log.clone().unwrap_or_default()),
+                GRAY,
+            ));
+        }
+    }
+    out
 }
 
 pub fn render_decisions_overlay(f: &mut Frame<'_>, app: &AppState) {

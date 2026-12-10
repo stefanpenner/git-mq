@@ -18,7 +18,7 @@ pub use lease::{
 };
 pub use ops::{
     auto_renew_if_active, format_dag_human, mark_lease_submitted, prepare_leased_submit,
-    sync_leased_worktree, wt_dag, wt_new, wt_renew, wt_rm,
+    sync_leased_worktree, wt_dag, wt_meta, wt_new, wt_renew, wt_rm,
 };
 
 pub(crate) static ARCHIVE_IDX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -47,6 +47,45 @@ impl LeaseState {
             Self::Claimable => "claimable",
             Self::Reaped => "reaped",
         }
+    }
+}
+
+/// Optional orchestrator-supplied context stamped on a lease (`git mq wt new/meta`). git-mq never
+/// interprets these; the TUI/JSON surfaces them so any harness can describe its work.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
+    /// Path to a JSONL/text activity log (generic `{ts,kind,text}` or an `agy` transcript).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_log: Option<String>,
+}
+
+impl LeaseMeta {
+    pub fn is_empty(&self) -> bool {
+        self.card.is_none()
+            && self.goal.is_none()
+            && self.acceptance.is_none()
+            && self.activity_log.is_none()
+    }
+
+    /// Apply `update`: `Some("")` clears a field, `Some(v)` sets it, `None` leaves it.
+    pub fn apply(&mut self, update: &LeaseMeta) {
+        fn set(dst: &mut Option<String>, src: &Option<String>) {
+            match src.as_deref() {
+                None => {}
+                Some(v) if v.trim().is_empty() => *dst = None,
+                Some(v) => *dst = Some(v.to_string()),
+            }
+        }
+        set(&mut self.card, &update.card);
+        set(&mut self.goal, &update.goal);
+        set(&mut self.acceptance, &update.acceptance);
+        set(&mut self.activity_log, &update.activity_log);
     }
 }
 
@@ -88,6 +127,8 @@ pub struct WorktreeLease {
     pub slot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_path: Option<String>,
+    #[serde(flatten)]
+    pub meta: LeaseMeta,
 }
 
 impl WorktreeLease {
@@ -107,6 +148,7 @@ pub struct WtNewOptions {
     pub owner: Option<String>,
     pub session: Option<String>,
     pub pid: Option<u32>,
+    pub meta: LeaseMeta,
 }
 
 /// Structured result of `git mq wt new`.
@@ -160,6 +202,8 @@ pub struct DagNode {
     pub slot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_path: Option<String>,
+    #[serde(flatten)]
+    pub meta: LeaseMeta,
 }
 
 impl DagNode {

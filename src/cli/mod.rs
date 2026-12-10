@@ -248,6 +248,31 @@ pub enum WtAction {
         /// Optional external harness PID to watch for liveness (never auto-records git-mq's own PID).
         #[arg(long)]
         pid: Option<u32>,
+        /// Orchestrator card/task id shown in `git mq ui` (opaque to git-mq).
+        #[arg(long)]
+        card: Option<String>,
+        /// One-line goal for this worktree.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Acceptance criteria.
+        #[arg(long)]
+        acceptance: Option<String>,
+        /// Path to a JSONL/text activity log the UI tails for live progress.
+        #[arg(long)]
+        activity_log: Option<String>,
+    },
+    /// Stamp or update card/goal/acceptance/activity-log metadata on a lease (empty string clears).
+    Meta {
+        /// Lease name (infers current worktree when omitted).
+        name: Option<String>,
+        #[arg(long)]
+        card: Option<String>,
+        #[arg(long)]
+        goal: Option<String>,
+        #[arg(long)]
+        acceptance: Option<String>,
+        #[arg(long)]
+        activity_log: Option<String>,
     },
     /// Extend TTL on an active worktree lease (infers current worktree when omitted).
     Renew {

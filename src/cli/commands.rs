@@ -25,8 +25,8 @@ use crate::engine::queue::{
 use crate::engine::store::{load_failures, load_state, set_queue_paused};
 use crate::engine::sync::{latest_target_sha, run_daemon_loop, sync_worktree};
 use crate::engine::wt::{
-    self, format_dag_human, wt_adopt_scan, wt_adopt_single, wt_dag, wt_new, wt_renew, wt_rm,
-    WtNewOptions,
+    self, format_dag_human, wt_adopt_scan, wt_adopt_single, wt_dag, wt_meta, wt_new, wt_renew, wt_rm,
+    LeaseMeta, WtNewOptions,
 };
 
 pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
@@ -956,6 +956,10 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
             owner,
             session,
             pid,
+            card,
+            goal,
+            acceptance,
+            activity_log,
         } => {
             let rep = wt_new(
                 repo,
@@ -969,6 +973,7 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
                     owner,
                     session,
                     pid,
+                    meta: LeaseMeta { card, goal, acceptance, activity_log },
                 },
             )?;
             emit(&rep, json, || {
@@ -987,6 +992,27 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
                     &rep.base_sha[..8.min(rep.base_sha.len())],
                     rep.lease.deps.join(", "),
                     rep.next_action
+                )
+            })?;
+            Ok(0)
+        }
+        WtAction::Meta {
+            name,
+            card,
+            goal,
+            acceptance,
+            activity_log,
+        } => {
+            let update = LeaseMeta { card, goal, acceptance, activity_log };
+            let lease = wt_meta(repo, paths, name.as_deref(), &update)?;
+            emit(&lease, json, || {
+                let m = &lease.meta;
+                format!(
+                    "lease '{}': card={} goal={} activity_log={}",
+                    lease.name,
+                    m.card.as_deref().unwrap_or("-"),
+                    m.goal.as_deref().unwrap_or("-"),
+                    m.activity_log.as_deref().unwrap_or("-")
                 )
             })?;
             Ok(0)

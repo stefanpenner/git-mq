@@ -3814,3 +3814,47 @@ run = "true"
         t0.elapsed()
     );
 }
+
+
+#[test]
+fn t45_wt_meta_stamps_updates_clears_and_surfaces_in_dag_and_ui_json() {
+    let f = TestRepo::new("[queue]\nbatch_size = 4\n");
+    let log = f._tmp.path().join("activity.jsonl");
+    fs::write(
+        &log,
+        "{\"ts\":100,\"kind\":\"step\",\"text\":\"wrote tests\"}\n{\"ts\":200,\"kind\":\"thought\",\"text\":\"retry gate\"}\n",
+    )
+    .unwrap();
+
+    // Stamp at creation.
+    let new = f.mq_json(&[
+        "wt", "new", "meta-wt", "--card", "FW-9", "--goal", "ship it", "--acceptance", "green",
+        "--activity-log", log.to_str().unwrap(),
+    ]);
+    assert_eq!(new["lease"]["card"], "FW-9");
+    assert_eq!(new["lease"]["goal"], "ship it");
+    assert_eq!(new["lease"]["activity_log"], log.to_str().unwrap());
+
+    // Update one field, leave others; clear another with "".
+    let upd = f.mq_json(&["wt", "meta", "meta-wt", "--goal", "ship it faster", "--acceptance", ""]);
+    assert_eq!(upd["meta"].is_null(), true, "flattened, no nested meta key");
+    assert_eq!(upd["goal"], "ship it faster");
+    assert_eq!(upd["card"], "FW-9");
+    assert!(upd.get("acceptance").is_none(), "cleared: {upd}");
+
+    // Visible in `wt dag` and `ui --json` (with latest activity).
+    let dag = f.mq_json(&["wt", "dag"]);
+    assert_eq!(dag["nodes"][0]["card"], "FW-9");
+    let ui = f.mq_json(&["ui"]);
+    let row = &ui["worktrees"][0];
+    assert_eq!(row["slug"], "meta-wt");
+    assert_eq!(row["kind"], "leased");
+    assert_eq!(row["card"], "FW-9");
+    assert_eq!(row["activity"]["format"], "jsonl");
+    assert_eq!(row["activity"]["now"]["text"], "retry gate");
+    assert_eq!(row["activity"]["progress"][0]["text"], "wrote tests");
+
+    // Unknown lease errors cleanly.
+    let (code, _, _) = f.mq(&["wt", "meta", "nope", "--goal", "x"]);
+    assert_ne!(code, 0);
+}

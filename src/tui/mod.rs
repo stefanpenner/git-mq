@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod inspect;
 pub mod swimlanes;
 pub mod widgets;
@@ -75,6 +76,19 @@ pub struct WorktreeUiRow {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_log: Option<String>,
+    /// Latest activity summary (`now` event + age) when `activity_log` is readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<activity::Activity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_age_secs: Option<u64>,
     pub landed: bool,
     pub archived: bool,
     pub branch: String,
@@ -105,6 +119,12 @@ impl WorktreeUiRow {
             kind: "leased".into(),
             status: None,
             dirty: None,
+            card: node.meta.card.clone(),
+            goal: node.meta.goal.clone(),
+            acceptance: node.meta.acceptance.clone(),
+            activity_log: node.meta.activity_log.clone(),
+            activity: None,
+            activity_age_secs: None,
             state: Some(node.state),
             landed: node.landed,
             archived: node.archived,
@@ -136,6 +156,12 @@ impl WorktreeUiRow {
             state: None,
             status: Some(e.label().into()),
             dirty: Some(e.dirty),
+            card: None,
+            goal: None,
+            acceptance: None,
+            activity_log: None,
+            activity: None,
+            activity_age_secs: None,
             landed: false,
             archived: false,
             branch: e.branch.clone().unwrap_or_default(),
@@ -173,7 +199,23 @@ pub fn build_ui_snapshot(repo: &GitRepo, paths: &MqPaths) -> Result<UiSnapshot> 
     let worktrees = dag
         .nodes
         .iter()
-        .map(|n| WorktreeUiRow::from_dag_node(n, now))
+        .map(|n| {
+            let mut row = WorktreeUiRow::from_dag_node(n, now);
+            if let Some(a) = n
+                .meta
+                .activity_log
+                .as_deref()
+                .and_then(|p| activity::load(std::path::Path::new(p)))
+            {
+                row.activity_age_secs = a
+                    .now
+                    .as_ref()
+                    .and_then(|e| e.ts)
+                    .map(|t| now.saturating_sub(t));
+                row.activity = Some(a);
+            }
+            row
+        })
         .chain(load_extra_worktrees(repo, &dag).iter().map(WorktreeUiRow::from_extra))
         .collect();
     Ok(UiSnapshot {
@@ -292,6 +334,8 @@ pub struct AppState {
     pub extra_worktrees: Vec<ExtraWorktree>,
     /// Uncommitted-file counts for live leased worktrees, keyed by lease name.
     pub lease_dirty: std::collections::HashMap<String, usize>,
+    /// Live activity for the selected worktree: `(lease name, activity)`.
+    pub activity: Option<(String, activity::Activity)>,
     pub flywheel: FlywheelSnapshot,
     pub view: UiView,
     pub active_lane: usize,
@@ -410,6 +454,14 @@ impl AppState {
         }
     }
 
+    /// `activity_log` path of the currently selected leased worktree, if any.
+    pub fn current_activity_log(&self) -> Option<String> {
+        match self.current_row() {
+            Some(SelectableRow::Stack(n)) => n.meta.activity_log,
+            _ => None,
+        }
+    }
+
     pub fn linked_folder(&self, item: &QueueItem) -> Option<&str> {
         self.dag
             .nodes
@@ -523,6 +575,7 @@ fn run_loop(
         dag: wt::wt_dag(repo, paths).unwrap_or_default(),
         extra_worktrees: Vec::new(),
         lease_dirty: Default::default(),
+        activity: None,
         flywheel: load_flywheel_snapshot(repo.root()),
         view: UiView::Swimlanes,
         active_lane: 1,
@@ -542,6 +595,7 @@ fn run_loop(
 
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_extras = Instant::now() - Duration::from_secs(60);
+    let mut last_activity = Instant::now() - Duration::from_secs(60);
 
     loop {
         if last_refresh.elapsed() >= Duration::from_millis(500) {
@@ -561,6 +615,22 @@ fn run_loop(
                 app.selected = max_len - 1;
             }
             sync_inspector_cache(&mut app, repo, paths);
+            let want = match app.current_row() {
+                Some(SelectableRow::Stack(n)) => {
+                    n.meta.activity_log.clone().map(|p| (n.name.clone(), p))
+                }
+                _ => None,
+            };
+            match want {
+                Some((name, path)) => {
+                    let stale = app.activity.as_ref().map(|(n, _)| n != &name).unwrap_or(true);
+                    if stale || last_activity.elapsed() >= Duration::from_secs(2) {
+                        app.activity = activity::load(std::path::Path::new(&path)).map(|a| (name, a));
+                        last_activity = Instant::now();
+                    }
+                }
+                None => app.activity = None,
+            }
             last_refresh = Instant::now();
         }
 
@@ -658,7 +728,23 @@ fn run_loop(
                         app.failure_cache = inspect::read_failure_card(paths, app.current_item().as_ref());
                     }
                     KeyCode::Enter => {
-                        app.overlay = toggle(app.overlay, OverlayMode::DiffPreview);
+                        app.overlay = match app.overlay {
+                            OverlayMode::None if app.current_activity_log().is_some() => {
+                                OverlayMode::Activity
+                            }
+                            OverlayMode::None => OverlayMode::DiffPreview,
+                            OverlayMode::Activity | OverlayMode::DiffPreview => OverlayMode::None,
+                            _ => OverlayMode::DiffPreview,
+                        };
+                    }
+                    KeyCode::Tab => {
+                        if app.current_activity_log().is_some() {
+                            match app.overlay {
+                                OverlayMode::Activity => app.overlay = OverlayMode::DiffPreview,
+                                OverlayMode::DiffPreview => app.overlay = OverlayMode::Activity,
+                                _ => {}
+                            }
+                        }
                     }
                     KeyCode::Char('p') => {
                         let next = !paths.is_paused();

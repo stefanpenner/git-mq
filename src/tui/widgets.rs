@@ -13,6 +13,7 @@ use crate::tui::{format_ttl_remaining, AppState, SelectableRow};
 
 // Tokyo Night inspired palette (matching otel-explorer).
 const BLUE: Color = Color::Rgb(122, 162, 247);
+const CYAN_ACCENT: Color = Color::Rgb(125, 207, 255);
 const PURPLE: Color = Color::Rgb(187, 154, 247);
 const GREEN: Color = Color::Rgb(158, 206, 106);
 const RED: Color = Color::Rgb(247, 118, 142);
@@ -735,6 +736,20 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
     let area = centered_rect(86, 78, f.area());
     f.render_widget(Clear, area);
 
+    if app.overlay == OverlayMode::Activity {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(CYAN_ACCENT))
+            .style(Style::default().bg(SURFACE_0).fg(WHITE))
+            .title(Span::styled(
+                " Live Activity [Tab: git diff · Esc / Enter close] ",
+                Style::default().fg(CYAN_ACCENT).add_modifier(Modifier::BOLD),
+            ));
+        let lines = swimlanes::activity_overlay_lines(app);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+        return;
+    }
+
     let (title, content) = match app.overlay {
         OverlayMode::BisectTree => {
             let tree = app
@@ -751,8 +766,8 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         }
         OverlayMode::LiveLog => (" Live Verify Log [l / Esc] ", app.log_cache.clone()),
         OverlayMode::FailureJson => (" Failure Card <=2 KB [f / Esc] ", app.failure_cache.clone()),
-        OverlayMode::DiffPreview => (" Commit Diff Preview [Enter / Esc] ", app.diff_cache.clone()),
-        OverlayMode::None | OverlayMode::Decisions => return,
+        OverlayMode::DiffPreview => (" Commit Diff Preview [Tab: activity · Enter / Esc] ", app.diff_cache.clone()),
+        OverlayMode::None | OverlayMode::Decisions | OverlayMode::Activity => return,
     };
 
     let lines: Vec<Line<'_>> = match app.overlay {
@@ -896,6 +911,7 @@ mod tests {
                         failure_id: None,
                         slot: None,
                         alias_path: None,
+                        meta: Default::default(),
                     },
                     DagNode {
                         name: "api".into(),
@@ -917,12 +933,14 @@ mod tests {
                         failure_id: None,
                         slot: None,
                         alias_path: None,
+                        meta: Default::default(),
                     },
                 ],
                 ..Default::default()
             },
             extra_worktrees: vec![],
             lease_dirty: Default::default(),
+            activity: None,
             flywheel: crate::tui::swimlanes::FlywheelSnapshot::default(),
             view: UiView::Classic,
             active_lane: 1,
@@ -1039,6 +1057,7 @@ mod tests {
             failure_id: None,
             slot: Some("wt-slot-1".into()),
             alias_path: Some("/tmp/feat-x".into()),
+            meta: Default::default(),
         };
 
         assert_eq!(
@@ -1106,6 +1125,7 @@ mod tests {
             failure_id: None,
             slot: Some("wt-slot-3".into()),
             alias_path: None,
+            meta: Default::default(),
         });
 
         let lanes = crate::tui::swimlanes::build_lanes(&app);
@@ -1277,5 +1297,48 @@ mod tests {
         let text = screen_text(&term).join("\n");
         assert!(text.contains("Bring up trial") && text.contains("F0 launch") && text.contains("certify F2"));
         assert!(text.contains("2 uncommitted"));
+    }
+
+    #[test]
+    fn activity_drill_in_shows_goal_now_progress_and_tab_hint() {
+        use crate::tui::activity;
+        let mut app = sample_app();
+        app.view = UiView::Swimlanes;
+        app.active_lane = 1;
+        app.lane_selected[1] = 0; // "api" (Active) sorts first
+        app.dag.nodes[1].owner = Some("d3d9-bringup".into());
+        app.dag.nodes[1].meta.card = Some("FW-0006".into());
+        app.dag.nodes[1].meta.goal = Some("Halo F0 unblock".into());
+        app.dag.nodes[1].meta.acceptance = Some("F0 launches".into());
+        app.dag.nodes[1].meta.activity_log = Some("/tmp/x.jsonl".into());
+        app.lease_dirty.insert("api".into(), 4);
+        let log = [
+            r#"{"ts":1,"kind":"step","text":"read skill"}"#,
+            r#"{"ts":2,"kind":"done","text":"api-gaps ran"}"#,
+            r#"{"ts":3,"kind":"thought","text":"compiling runner"}"#,
+        ]
+        .join("\n");
+        app.activity = Some(("api".into(), activity::parse(&log)));
+
+        // Bottom inspector summary (wide) shows card tag + now line.
+        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&term).join("\n");
+        assert!(text.contains("[FW-0006]") && text.contains("compiling runner"));
+
+        // Drill-in overlay.
+        app.overlay = OverlayMode::Activity;
+        term.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&term).join("\n");
+        for needle in [
+            "GOAL", "Halo F0 unblock", "F0 launches", "d3d9-bringup", "4 uncommitted", "NOW",
+            "compiling runner", "PROGRESS", "read skill", "api-gaps ran", "Tab: git diff",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+        }
+        // Tab flips to diff preview title.
+        app.overlay = OverlayMode::DiffPreview;
+        term.draw(|f| render(f, &app)).unwrap();
+        assert!(screen_text(&term).join("\n").contains("Tab: activity"));
     }
 }

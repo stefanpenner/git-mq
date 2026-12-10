@@ -242,6 +242,7 @@ fn resolve_fixer_worktree(
             session: None,
             ttl: Some(ttl_secs),
             pid: None,
+            meta: Default::default(),
         },
     )?;
     Ok(PathBuf::from(rep.lease.path))

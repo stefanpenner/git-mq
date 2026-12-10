@@ -24,6 +24,7 @@ use crate::engine::wt::pool::{
     lease_has_own_unlanded_commits, reap_or_park_worktree_and_refs,
 };
 use crate::engine::wt::{
+    LeaseMeta,
     DagEdge, DagNode, DagReport, LeaseState, LeasedSubmitMeta, WorktreeLease, WtNewOptions,
     WtNewReport, WtRmReport, ARCHIVE_IDX_SEQ, WT_CARD_PREFIX,
 };
@@ -187,6 +188,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         archive_ref: None,
         slot: slot_name,
         alias_path,
+        meta: opts.meta.clone(),
     };
 
     {
@@ -267,6 +269,28 @@ pub fn wt_renew(
     let ttl = ttl_override.unwrap_or(cfg.worktrees.default_ttl_secs).max(1);
     lease.expires_at = now.saturating_add(ttl);
     lease.updated_at = now;
+    save_lease_unlocked(paths, &lease)?;
+    Ok(lease)
+}
+
+/// Stamp/update first-class metadata (`card`/`goal`/`acceptance`/`activity_log`) on a lease.
+pub fn wt_meta(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    name: Option<&str>,
+    update: &LeaseMeta,
+) -> Result<WorktreeLease> {
+    let lease_name = match name {
+        Some(n) => resolve_lease_name_unlocked(paths, n).unwrap_or_else(|| n.to_string()),
+        None => find_lease_by_worktree(paths, repo.root())
+            .map(|l| l.name)
+            .ok_or_else(|| anyhow!("current directory is not a managed leased worktree; pass <name> explicitly"))?,
+    };
+    let _lock = StateLock::acquire_blocking(paths)?;
+    let mut lease = read_lease_unlocked(paths, &lease_name)
+        .ok_or_else(|| anyhow!("lease '{lease_name}' not found"))?;
+    lease.meta.apply(update);
+    lease.updated_at = now_unix();
     save_lease_unlocked(paths, &lease)?;
     Ok(lease)
 }
@@ -389,6 +413,7 @@ pub fn wt_dag(repo: &GitRepo, paths: &MqPaths) -> Result<DagReport> {
             failure_id: l.failure_id.clone(),
             slot: l.slot.clone(),
             alias_path: l.alias_path.clone(),
+            meta: l.meta.clone(),
         });
     }
 

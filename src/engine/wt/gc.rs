@@ -134,6 +134,7 @@ pub fn wt_adopt_single(
         archive_ref: None,
         slot: None,
         alias_path: None,
+        meta: Default::default(),
     };
 
     let _lock = StateLock::acquire_blocking(paths)?;
@@ -278,6 +279,7 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             archive_ref: None,
             slot: None,
             alias_path: None,
+            meta: Default::default(),
         };
 
         {
@@ -816,6 +818,7 @@ mod tests {
             archive_ref: None,
             slot: None,
             alias_path: None,
+            meta: Default::default(),
         };
         let leases = vec![mk("a", &[]), mk("b", &["a"])];
         assert!(would_introduce_cycle(&leases, "c", &["c".into()]));
@@ -847,6 +850,7 @@ mod tests {
                 failure_id: None,
                 slot: Some("wt-slot-1".into()),
                 alias_path: Some("/repo/local/feat-auth".into()),
+                meta: Default::default(),
             }],
             edges: vec![],
             claimable: vec![],
