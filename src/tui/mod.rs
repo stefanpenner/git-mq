@@ -273,10 +273,25 @@ pub fn load_extra_worktrees(repo: &GitRepo, dag: &DagReport) -> Vec<ExtraWorktre
     out
 }
 
+/// Uncommitted-file counts for live (non-reaped, non-landed) leased worktrees.
+pub fn load_lease_dirty(dag: &DagReport) -> std::collections::HashMap<String, usize> {
+    dag.nodes
+        .iter()
+        .filter(|n| n.state != LeaseState::Reaped && !n.landed)
+        .filter_map(|n| {
+            GitRepo::run_git(std::path::Path::new(&n.path), &["status", "--porcelain"])
+                .ok()
+                .map(|o| (n.name.clone(), o.lines().filter(|l| !l.trim().is_empty()).count()))
+        })
+        .collect()
+}
+
 pub struct AppState {
     pub queue: QueueState,
     pub dag: DagReport,
     pub extra_worktrees: Vec<ExtraWorktree>,
+    /// Uncommitted-file counts for live leased worktrees, keyed by lease name.
+    pub lease_dirty: std::collections::HashMap<String, usize>,
     pub flywheel: FlywheelSnapshot,
     pub view: UiView,
     pub active_lane: usize,
@@ -507,6 +522,7 @@ fn run_loop(
         queue: load_state(paths, repo, &target_branch, "", cfg.queue.batch_size),
         dag: wt::wt_dag(repo, paths).unwrap_or_default(),
         extra_worktrees: Vec::new(),
+        lease_dirty: Default::default(),
         flywheel: load_flywheel_snapshot(repo.root()),
         view: UiView::Swimlanes,
         active_lane: 1,
@@ -534,6 +550,7 @@ fn run_loop(
             app.flywheel = load_flywheel_snapshot(repo.root());
             if last_extras.elapsed() >= Duration::from_secs(3) {
                 app.extra_worktrees = load_extra_worktrees(repo, &app.dag);
+                app.lease_dirty = load_lease_dirty(&app.dag);
                 last_extras = Instant::now();
             }
             if app.overlay == OverlayMode::LiveLog {

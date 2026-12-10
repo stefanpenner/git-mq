@@ -922,6 +922,7 @@ mod tests {
                 ..Default::default()
             },
             extra_worktrees: vec![],
+            lease_dirty: Default::default(),
             flywheel: crate::tui::swimlanes::FlywheelSnapshot::default(),
             view: UiView::Classic,
             active_lane: 1,
@@ -1234,5 +1235,47 @@ mod tests {
         assert_eq!(dirty["kind"], "unmanaged");
         assert_eq!(dirty["status"], "dirty");
         assert_eq!(dirty["dirty"], 3);
+    }
+
+    #[test]
+    fn flywheel_card_joins_worktree_and_queue_rows_and_inspector() {
+        use crate::tui::swimlanes::{FlywheelCard, LaneEntry};
+        let mut app = sample_app();
+        app.dag.nodes[1].owner = Some("d3d9-bringup".into());
+        app.dag.nodes[1].alias_path = Some("/tmp/local/api".into());
+        app.flywheel.cards.push(FlywheelCard {
+            id: "FW-0006".into(),
+            track: 2,
+            priority: "p1".into(),
+            status: "open".into(),
+            title: "Bring up trial".into(),
+            metric: "F0 launch".into(),
+            acceptance: "certify F2".into(),
+            artifact_path: "local/api".into(),
+            owner: "d3d9-bringup".into(),
+            ..Default::default()
+        });
+        app.lease_dirty.insert("api".into(), 2);
+        app.view = UiView::Swimlanes;
+        // Row (narrow) shows [FW-0006] slug owner STATE.
+        let mut term = Terminal::new(TestBackend::new(70, 40)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let rows = screen_text(&term);
+        let row = rows.iter().find(|r| r.contains("[FW-0006]")).expect("card tag in row");
+        assert!(row.contains("api") && row.contains("d3d9-bringup") && row.contains("ACTIVE"), "{row}");
+        // Unmatched worktree has no tag clutter.
+        assert!(!rows.iter().any(|r| r.contains("[FW-0006] auth")));
+        // Inspector (select api in worktree lane) shows card + changes.
+        app.active_lane = 1;
+        app.lane_selected[1] = 0;
+        assert!(matches!(
+            crate::tui::swimlanes::selected_lane_entry(&app),
+            Some(LaneEntry::Worktree(ref n, Some(_))) if n.name == "api"
+        ));
+        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&term).join("\n");
+        assert!(text.contains("Bring up trial") && text.contains("F0 launch") && text.contains("certify F2"));
+        assert!(text.contains("2 uncommitted"));
     }
 }

@@ -123,6 +123,29 @@ fn parse_decisions(text: &str) -> Vec<DecisionItem> {
     out
 }
 
+fn path_base(p: &str) -> &str {
+    p.trim_end_matches('/').rsplit('/').next().unwrap_or(p)
+}
+
+/// Join a flywheel card onto a worktree/queue row: exact `artifact_path` basename match on any
+/// candidate name first, then a card title mentioning a (non-trivial) candidate name.
+pub fn find_card<'a>(cards: &'a [FlywheelCard], names: &[&str]) -> Option<&'a FlywheelCard> {
+    let names: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
+    cards
+        .iter()
+        .find(|c| !c.artifact_path.is_empty() && names.iter().any(|n| path_base(&c.artifact_path) == *n))
+        .or_else(|| {
+            cards
+                .iter()
+                .find(|c| names.iter().any(|n| n.len() >= 6 && c.title.contains(*n)))
+        })
+}
+
+pub fn card_for_item<'a>(cards: &'a [FlywheelCard], it: &QueueItem) -> Option<&'a FlywheelCard> {
+    let branch = it.branch.strip_prefix("wt/").unwrap_or(&it.branch);
+    find_card(cards, &[it.lease_id.as_deref().unwrap_or(""), branch, &it.slug])
+}
+
 #[derive(Clone)]
 pub enum LaneEntry {
     Card(FlywheelCard),
@@ -186,12 +209,8 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
             || node.owner.as_deref().is_some_and(&matches_text)
             || node.submitted_item_id.as_deref().is_some_and(&matches_text)
         {
-            let linked_card = app
-                .flywheel
-                .cards
-                .iter()
-                .find(|c| c.title.contains(&node.name) || c.artifact_path.ends_with(&node.name))
-                .cloned();
+            let alias = node.alias_path.as_deref().map(path_base).unwrap_or("");
+            let linked_card = find_card(&app.flywheel.cards, &[&node.name, alias]).cloned();
             active_lane.push(LaneEntry::Worktree(node.clone(), linked_card));
         }
     }
@@ -318,7 +337,7 @@ pub fn render_swimlanes_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             items
                 .iter()
                 .enumerate()
-                .map(|(i, entry)| format_lane_item(entry, is_active_lane && i == sel))
+                .map(|(i, entry)| format_lane_item(entry, is_active_lane && i == sel, &app.flywheel.cards))
                 .collect()
         };
 
@@ -390,7 +409,7 @@ fn render_narrow_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             if is_sel {
                 selected_flat = items.len();
             }
-            let (glyph, primary, _, brief, col) = entry_parts(entry);
+            let (glyph, primary, _, brief, col) = entry_parts(entry, &app.flywheel.cards);
             let (name, meta) = fit_row(&primary, &brief, width);
             let bg = if is_sel { SELECTION_BG } else { Color::Reset };
             items.push(ListItem::new(Line::from(vec![
@@ -430,7 +449,7 @@ fn render_decisions_banner(f: &mut Frame<'_>, area: Rect, decisions: &[DecisionI
 }
 
 /// `(glyph, primary, wide meta, narrow meta, accent)` for one lane entry.
-fn entry_parts(entry: &LaneEntry) -> (&'static str, String, String, String, Color) {
+fn entry_parts(entry: &LaneEntry, cards: &[FlywheelCard]) -> (&'static str, String, String, String, Color) {
     match entry {
         LaneEntry::Card(c) => {
             let tag = if c.track > 0 {
@@ -482,18 +501,20 @@ fn entry_parts(entry: &LaneEntry) -> (&'static str, String, String, String, Colo
                 parts.push(format!("mq:{item_id}"));
             }
             let owner = n.owner.as_deref().unwrap_or("-");
+            let state_word = match n.queue_state.as_deref() {
+                Some(q) if n.submitted_item_id.is_some() => q.to_uppercase(),
+                _ => n.state.as_str().to_uppercase(),
+            };
             let brief = if alert {
                 format!("{owner} · expired")
             } else {
-                match n.state {
-                    LeaseState::Active => {
-                        let ttl = format_ttl_remaining(n, now_unix()).unwrap_or_default();
-                        format!("{owner} · {ttl}").trim_end_matches(" · ").to_string()
-                    }
-                    other => format!("{owner} · {}", other.as_str()),
-                }
+                format!("{owner} · {state_word}")
             };
-            (glyph, n.name.clone(), format!("  {}", parts.join(" · ")), brief, col)
+            let primary = match card {
+                Some(c) => format!("[{}] {}", c.id, n.name),
+                None => n.name.clone(),
+            };
+            (glyph, primary, format!("  {}", parts.join(" · ")), brief, col)
         }
         LaneEntry::Extra(e) => {
             let (glyph, col) = match e.kind {
@@ -520,6 +541,10 @@ fn entry_parts(entry: &LaneEntry) -> (&'static str, String, String, String, Colo
                 .filter(|t| !t.is_empty())
                 .unwrap_or(&it.slug)
                 .to_string();
+            let label = match card_for_item(cards, it) {
+                Some(c) => format!("[{}] {label}", c.id),
+                None => label,
+            };
             let sha = &it.sha[..8.min(it.sha.len())];
             let (meta, brief) = match it.verify_secs {
                 Some(s) => (format!("  {sha} · {s:.1}s"), format!("{sha} · {s:.0}s")),
@@ -530,8 +555,8 @@ fn entry_parts(entry: &LaneEntry) -> (&'static str, String, String, String, Colo
     }
 }
 
-fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
-    let (prefix, primary, meta, _, accent) = entry_parts(entry);
+fn format_lane_item(entry: &LaneEntry, selected: bool, cards: &[FlywheelCard]) -> ListItem<'static> {
+    let (prefix, primary, meta, _, accent) = entry_parts(entry, cards);
     let bg = if selected { SELECTION_BG } else { Color::Reset };
     let line1 = Line::from(vec![
         Span::styled(
@@ -546,6 +571,27 @@ fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
     ]);
     let line2 = Line::from(Span::styled(meta, Style::default().fg(GRAY).bg(bg)));
     ListItem::new(vec![line1, line2])
+}
+
+fn card_lines(c: &FlywheelCard) -> Vec<Line<'static>> {
+    let mut out = vec![Line::from(vec![
+        Span::styled(" card:       ", Style::default().fg(GRAY)),
+        Span::styled(format!("{} [T{}/{}] ", c.id, c.track, c.priority), Style::default().fg(PURPLE)),
+        Span::styled(c.title.clone(), Style::default().fg(WHITE)),
+    ])];
+    if !c.metric.is_empty() {
+        out.push(Line::from(vec![
+            Span::styled(" metric:     ", Style::default().fg(GRAY)),
+            Span::styled(c.metric.clone(), Style::default().fg(YELLOW)),
+        ]));
+    }
+    if !c.acceptance.is_empty() {
+        out.push(Line::from(vec![
+            Span::styled(" acceptance: ", Style::default().fg(GRAY)),
+            Span::styled(c.acceptance.clone(), Style::default().fg(OFF_WHITE)),
+        ]));
+    }
+    out
 }
 
 fn render_bottom_inspector(
@@ -682,18 +728,17 @@ fn render_bottom_inspector(
                     Span::styled(fid.clone(), Style::default().fg(RED)),
                 ]));
             }
-            if let Some(c) = card {
+            if let Some(dirty) = app.lease_dirty.get(&n.name) {
                 out.push(Line::from(vec![
-                    Span::styled(" card:       ", Style::default().fg(GRAY)),
-                    Span::styled(format!("{} [T{}/{}] ", c.id, c.track, c.priority), Style::default().fg(PURPLE)),
-                    Span::styled(c.metric.clone(), Style::default().fg(YELLOW)),
+                    Span::styled(" changes:    ", Style::default().fg(GRAY)),
+                    Span::styled(
+                        if *dirty == 0 { "clean".to_string() } else { format!("{dirty} uncommitted") },
+                        Style::default().fg(if *dirty == 0 { GREEN } else { YELLOW }),
+                    ),
                 ]));
-                if !c.acceptance.is_empty() {
-                    out.push(Line::from(vec![
-                        Span::styled(" acceptance: ", Style::default().fg(GRAY)),
-                        Span::styled(c.acceptance.clone(), Style::default().fg(OFF_WHITE)),
-                    ]));
-                }
+            }
+            if let Some(c) = card {
+                out.extend(card_lines(c));
             }
             out
         }
@@ -730,6 +775,9 @@ fn render_bottom_inspector(
                     Span::styled(" failure: ", Style::default().fg(RED)),
                     Span::styled(fail.clone(), Style::default().fg(RED)),
                 ]));
+            }
+            if let Some(c) = card_for_item(&app.flywheel.cards, it) {
+                out.extend(card_lines(c));
             }
             for diff_line in app.diff_cache.lines().take(6) {
                 let col = if diff_line.starts_with('+') {
