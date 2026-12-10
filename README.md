@@ -5,7 +5,7 @@
 
 Thousands of PRs/hr with ~40 ms merge-queue overhead.
 
-- **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait
+- **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait`.
 - **With a build cluster:** Scale compile and test compute horizontally across remote workers while sharing one build cache.
 - **On Github:** Sandbox untrusted PRs in disposable Firecracker microVMs and drive merges from GitHub's Approve and Enable auto-merge buttons.
 
@@ -36,6 +36,12 @@ git mq ui                     # live dashboard
 ```
 
 After `drain` updates `origin/main`, `git mq sync` rebases linked worktrees onto the new tip and triggers `[hooks] post_land`.
+
+## Live dashboard (`git mq ui`)
+
+`git mq ui` opens a live **Mission Control Swimlanes** TUI uniting open/quarantined items, active pooled worktrees (`wt-slot-*`), verifying RBE/CI batches, and recent landings in one interactive view (`←/→` switch lanes, `↑/↓` select, `Enter` fullscreen diff, `D` pending human decisions, `v` toggle Classic 2-column view, `/` search, `d` drain, `p` pause).
+
+<img alt="Animated demo of git mq ui showing Mission Control Swimlanes stepping across ACTIVE worktrees, VERIFYING batch #42, LANDED commits, OPEN/FAIL items, the Decisions overlay, and toggling to the Classic 2-column view" src="docs/ui-demo.svg" width="974">
 
 ## Sandboxed execution (optional add-on)
 
