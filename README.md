@@ -3,11 +3,11 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Thousands of PRs/hr with ~40 ms queue overhead.**
+Thousands of PRs/hr with ~40 ms merge-queue overhead.
 
 - **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait
 - **With a build cluster:** Scale compile and test compute horizontally across remote workers while sharing one build cache.
-- **In production on GitHub[WIP]:** Verify untrusted pull requests inside disposable Firecracker microVMs, and land them through GitHub's native **Approve** and **Enable auto-merge** buttons via polling or webhooks.
+- **On Github:** Sandbox untrusted PRs in disposable Firecracker microVMs and drive merges from GitHub's Approve and Enable auto-merge buttons.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
