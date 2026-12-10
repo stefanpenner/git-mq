@@ -1,0 +1,22 @@
+[package]
+name = "git-mq-github"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Minimal GitHub PR bridge for git-mq (poll + webhook modes with auto-merge integration)."
+
+[[bin]]
+name = "mq-gh-bridge"
+path = "src/bin/mq_gh_bridge.rs"
+
+[dependencies]
+git-mq = { path = "../..", default-features = false }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

@@ -3,15 +3,24 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Local merge queue and stacked worktrees stored in Git refs.
+One Git-native merge queue: laptop multi-agent to Firecracker + GitHub PRs.
 
-`git-mq` batches queued branches onto one warm worktree, runs your verification gates, pushes passing commits to `origin/main`, and bisects failures into small JSON error cards.
+Same scheduler, same bisect, same Git refs, same Lean 4 + TLA+ core at every scale:
+- **Laptop / multi-agent:** warm worktree pool, `git mq submit --wait`, MCP, `<= 2 KB` failure cards.
+- **Build cluster:** `[impact]` build-graph scoping, fast-lane jumping, RBE.
+- **Production PR queue:** ephemeral Firecracker microVMs (`[executor]`) + native GitHub **Approve / Enable auto-merge** (`mq-gh-bridge`, poll or HMAC webhooks).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
   <img alt="git-mq workflow: side-by-side command comparison from standard Git (checkout -b, commit, push PR, pull --rebase) to git-mq (wt new + cd, unchanged commit, submit --wait, sync) above a single-host pipeline with agent worktrees, git-mq drain, warm worktree, optional remote build cluster and cache, origin/main atomic push, and <= 2 KB failure cards" src="docs/flow-light.svg" width="1060">
 </picture>
+
+| Scale | Submitters | Gate Execution | Added Pieces |
+|---|---|---|---|
+| **Local** | Parallel agents / devs (`CLI` / `MCP`) | Local warm worktree (`kind = "local"`) | `git mq init` |
+| **Cluster** | Local + LAN agents | Scoped targets + remote build cache (`[impact]`) | `[impact] driver = "bazel"` (or `cmd`) |
+| **Production** | Local agents **+** GitHub PRs (including forks) | Ephemeral Firecracker microVMs + read-only RBE proxy | `mq-fc-executor` + `mq-gh-bridge` (poll or webhooks) |
 
 Queue overhead is **~37–106 ms per commit** across `4–64` branch batches ([benchmark](examples/bench.rs)), so gate speed sets throughput:
 
@@ -183,6 +192,21 @@ cmd = "mq-fc-executor --config firecracker.toml"
 ```
 
 See [`docs/executor-protocol.md`](docs/executor-protocol.md) for the complete JSON v1 wire schema, timeout nesting, and attestation guarantees, and [`examples/firecracker-kvm/`](examples/firecracker-kvm/) for the Firecracker microVM runner (`mq-fc-executor`), Linux guest `/sbin/init` daemon (`mq-guest-agent`), sample config, and live [`test-firecracker-kvm.sh`](examples/firecracker-kvm/scripts/test-firecracker-kvm.sh) harness.
+
+### GitHub PR integration (`mq-gh-bridge`)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/github-bridge-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/github-bridge-light.svg">
+  <img alt="git-mq GitHub PR integration diagram showing the 3-piece Ruleset contract, Poll and HMAC-SHA256 Webhook triggers into mq-gh-bridge and git-mq drain, --no-ff CAS push to origin/main, native Merged PR closure, and <= 2 KB failure card posting" src="docs/github-bridge-light.svg" width="1060">
+</picture>
+
+- **Three-piece Ruleset on `main`:** enable **Allow auto-merge**, require reviews + the `git-mq` check, and restrict pushes to `git-mq[bot]` only.
+- **Never green while open:** `mq-gh-bridge` holds the `git-mq` check at `queued` / `in_progress` on open PRs so stale approvals cannot bypass the queue or race GitHub auto-merge.
+- **Poll or Webhook -> one core:** run `mq-gh-bridge poll` behind NAT (`5s` GraphQL) or `mq-gh-bridge webhook` (`POST /webhook` with `X-Hub-Signature-256` HMAC verification + fallback poll) over one `reconcile_once()` engine.
+- **Native merge & cards:** `strategy = "merge"` (`--no-ff`) flips same-repo and fork PRs to **Merged** natively when `origin/main` advances, retargets stacked children (`--after`), and quarantines failures into sticky `<= 2 KB` PR comments + `disablePullRequestAutoMerge`.
+
+See [`examples/github-bridge/`](examples/github-bridge/) for the daemon (`mq-gh-bridge`), sample config, and integration tests.
 
 - `git mq hook install` blocks direct pushes to `main` across worktrees while allowing `drain`, feature branches, and `refs/mq/*` (`GIT_MQ_ALLOW_DIRECT_PUSH=1` or `GIT_MQ_FORCE_DIRECT_PUSH=1` overrides).
 - `queue_sync = "remote"` (experimental, default `"local"`) syncs queue/failure/claim refs through `origin` (~300–800 ms submit latency; cards stay local). See [PR #1](https://github.com/stefanpenner/git-mq/pull/1).

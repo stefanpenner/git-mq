@@ -55,6 +55,7 @@ mod unix_tests {
 
     fn git(cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
             .args(args)
             .current_dir(cwd)
             .output()

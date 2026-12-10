@@ -658,6 +658,29 @@ impl GitRepo {
             });
         }
 
+        if strategy == "merge" {
+            let out = Command::new("git")
+                .current_dir(wt_path)
+                .args(["merge", "--no-ff", "--no-edit", item_sha])
+                .output()
+                .context("failed to run git merge --no-ff")?;
+            if out.status.success() {
+                let new_head = GitRepo::run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
+                return Ok(ApplyResult::Applied {
+                    head_sha: new_head,
+                    skipped_already_landed: false,
+                });
+            }
+            let files = conflicted_files(wt_path);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let _ = Command::new("git")
+                .current_dir(wt_path)
+                .args(["merge", "--abort"])
+                .output();
+            let _ = GitRepo::run_git(wt_path, &["reset", "--hard", &head_sha]);
+            return Ok(ApplyResult::Conflict { files, stderr });
+        }
+
         let mut args: Vec<&str> = vec!["cherry-pick"];
         if strategy == "squash" {
             args.push("--no-commit");

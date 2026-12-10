@@ -1,0 +1,179 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 540" width="1060" height="540" role="img" aria-label="git-mq GitHub PR integration architecture: 3-piece Ruleset contract locks main, keeps git-mq check pending while open, and uses Approve plus Enable auto-merge to trigger mq-gh-bridge via 5s NAT-friendly Poll or HMAC-SHA256 Webhook into git-mq single-writer merge queue with --no-ff CAS push, landing PRs as native Merged and posting &lt;= 2 KB failure cards plus disabling auto-merge on quarantine.">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; fill: #656d76; }
+      .eyebrow-sm { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+      .h2 { font-size: 14px; font-weight: 700; fill: #1f2328; }
+      .body { font-size: 11.5px; fill: #656d76; }
+      .code { font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .small { font-size: 10.5px; fill: #656d76; }
+      .edge { font-size: 10.5px; font-weight: 600; fill: #1f2328; }
+      .pill { font-size: 10.5px; font-weight: 700; }
+    </style>
+    <marker id="arr-blue-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0969da"/>
+    </marker>
+    <marker id="arr-green-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1a7f37"/>
+    </marker>
+    <marker id="arr-muted-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arr-red-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#cf222e"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1059" height="539" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+
+  <!-- ==================== TOP BANNER: 3-PIECE RULESET CONTRACT ==================== -->
+  <rect x="20" y="16" width="318" height="84" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="36" y="36" class="sans eyebrow-sm" style="fill:#656d76;">1. Ruleset Locks main</text>
+  <text x="36" y="56" class="sans code">Require reviews + check `git-mq`</text>
+  <text x="36" y="75" class="sans body">Bypass push access: `git-mq[bot]` only</text>
+
+  <line x1="342" y1="58" x2="366" y2="58" stroke="#8c959f" stroke-width="1.8" marker-end="url(#arr-muted-l)"/>
+
+  <rect x="371" y="16" width="318" height="84" rx="12" fill="#fffbeb" stroke="#bf8700"/>
+  <text x="387" y="36" class="sans eyebrow-sm" style="fill:#7d4e00;">2. Never Green While Open</text>
+  <text x="387" y="56" class="sans code" style="fill:#7d4e00;">Check stays pending or in_progress</text>
+  <text x="387" y="75" class="sans body" style="fill:#7d4e00;">Blocks stale approvals &amp; GitHub merge races</text>
+
+  <line x1="693" y1="58" x2="717" y2="58" stroke="#0969da" stroke-width="1.8" marker-end="url(#arr-blue-l)"/>
+
+  <rect x="722" y="16" width="318" height="84" rx="12" fill="#f0f7ff" stroke="#0969da"/>
+  <text x="738" y="36" class="sans eyebrow-sm" style="fill:#0969da;">3. Native Auto-Merge Trigger</text>
+  <text x="738" y="56" class="sans code" style="fill:#0969da;">Approve + Enable auto-merge -&gt; Queue</text>
+  <text x="738" y="75" class="sans body" style="fill:#0969da;">Disable auto-merge cancels while Queued</text>
+
+  <!-- ==================== ZONE HEADERS ==================== -->
+  <text x="118" y="128" text-anchor="middle" class="sans eyebrow">1. GitHub PRs</text>
+  <text x="118" y="142" text-anchor="middle" class="sans small">approve · auto-merge · stack</text>
+
+  <text x="530" y="128" text-anchor="middle" class="sans eyebrow">2. Merge-Queue Host</text>
+  <text x="530" y="142" text-anchor="middle" class="sans small">mq-gh-bridge · single-writer git-mq</text>
+
+  <text x="941" y="128" text-anchor="middle" class="sans eyebrow">3. GitHub Outcomes</text>
+  <text x="941" y="142" text-anchor="middle" class="sans small">merged natively · quarantine card</text>
+
+  <!-- ==================== COL 1: GITHUB PRS (x=20..216, y=154..520) ==================== -->
+  <rect x="20" y="154" width="196" height="366" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+
+  <!-- PR #42 -->
+  <rect x="32" y="168" width="172" height="82" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="44" y="188" class="mono code">PR #42 · feat/auth</text>
+  <rect x="44" y="196" width="76" height="20" rx="10" fill="#ecfdf3" stroke="#1a7f37"/>
+  <text x="82" y="210" text-anchor="middle" class="sans pill" style="fill:#116329;">Approved</text>
+  <rect x="126" y="196" width="68" height="20" rx="10" fill="#f0f7ff" stroke="#0969da"/>
+  <text x="160" y="210" text-anchor="middle" class="sans pill" style="fill:#0969da;">Auto OK</text>
+  <text x="44" y="236" class="mono small">enabler: Write+</text>
+
+  <!-- PR #43 Stacked -->
+  <rect x="32" y="262" width="172" height="78" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="44" y="282" class="mono code">PR #43 · child</text>
+  <text x="44" y="300" class="mono small">base: feat/auth</text>
+  <rect x="44" y="310" width="112" height="20" rx="6" fill="#eaeef2"/>
+  <text x="100" y="324" text-anchor="middle" class="mono small" style="fill:#1f2328;">--after pr-42</text>
+
+  <!-- Fork PR Guard -->
+  <rect x="32" y="352" width="172" height="78" rx="8" fill="#fff1f0" stroke="#cf222e"/>
+  <text x="44" y="372" class="mono code" style="fill:#a40e26;">PR #10 · fork PR</text>
+  <text x="44" y="390" class="sans small" style="fill:#a40e26;">Read enabler or SHA move</text>
+  <text x="44" y="408" class="sans small" style="fill:#a40e26;">Blocked · TOCTOU guard</text>
+
+  <!-- Cancel control -->
+  <rect x="32" y="442" width="172" height="64" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="44" y="462" class="sans eyebrow-sm" style="fill:#656d76;">Cancel Control</text>
+  <text x="44" y="480" class="sans small">Disable auto-merge or close</text>
+  <text x="44" y="496" class="mono small">cancel_item(Queued)</text>
+
+  <!-- ==================== TRANSPORT ARROWS (x=216..318) ==================== -->
+  <!-- Poll -->
+  <path d="M 218 228 L 314 228" fill="none" stroke="#0969da" stroke-width="1.9" marker-end="url(#arr-blue-l)"/>
+  <rect x="226" y="196" width="84" height="26" rx="6" fill="#f0f7ff" stroke="#0969da"/>
+  <text x="268" y="208" text-anchor="middle" class="sans edge" style="fill:#0969da;">Poll (NAT)</text>
+  <text x="268" y="219" text-anchor="middle" class="mono" style="font-size:9px;fill:#0969da;">GraphQL 5s</text>
+
+  <!-- Webhook -->
+  <path d="M 218 320 L 314 320" fill="none" stroke="#1a7f37" stroke-width="1.9" marker-end="url(#arr-green-l)"/>
+  <rect x="226" y="286" width="84" height="28" rx="6" fill="#ecfdf3" stroke="#1a7f37"/>
+  <text x="268" y="299" text-anchor="middle" class="sans edge" style="fill:#116329;">Webhook</text>
+  <text x="268" y="310" text-anchor="middle" class="mono" style="font-size:9px;fill:#116329;">HMAC-SHA256</text>
+
+  <!-- Same entry label -->
+  <text x="268" y="344" text-anchor="middle" class="mono" style="font-size:9.5px;fill:#656d76;">both trigger</text>
+  <text x="268" y="357" text-anchor="middle" class="mono" style="font-size:9.5px;fill:#1f2328;">reconcile_once</text>
+
+  <!-- ==================== COL 2: MERGE-QUEUE HOST (x=322..738, y=154..520) ==================== -->
+  <rect x="322" y="154" width="416" height="366" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+
+  <!-- Bridge Box -->
+  <rect x="340" y="170" width="380" height="106" rx="10" fill="#ffffff" stroke="#0969da"/>
+  <text x="356" y="190" class="mono h2" style="fill:#0969da;">mq-gh-bridge</text>
+  <rect x="576" y="176" width="130" height="20" rx="10" fill="#f0f7ff" stroke="#0969da"/>
+  <text x="641" y="190" text-anchor="middle" class="mono pill" style="fill:#0969da;">once | poll | webhook</text>
+  <text x="356" y="212" class="mono small">1. decide_actions(open_prs, mq_state, tracked)</text>
+  <text x="356" y="232" class="mono small">2. git fetch origin refs/pull/&lt;N&gt;/head (verify SHA)</text>
+  <text x="356" y="252" class="mono small">3. app::submit_with_side_effects(--after, --replaces)</text>
+
+  <line x1="530" y1="278" x2="530" y2="306" stroke="#8c959f" stroke-width="1.8" marker-end="url(#arr-muted-l)"/>
+  <text x="540" y="297" class="mono small">refs/mq/queue/pr-&lt;N&gt;</text>
+
+  <!-- git-mq Engine Box -->
+  <rect x="340" y="310" width="380" height="142" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="356" y="332" class="mono h2">git-mq Engine (drain_once)</text>
+  <rect x="580" y="317" width="126" height="20" rx="10" fill="#eaeef2"/>
+  <text x="643" y="331" text-anchor="middle" class="sans pill" style="fill:#1f2328;">Shared Queue</text>
+
+  <text x="356" y="356" class="sans body">• ImpactAnalyzer: scoped tests, fast-lane, barrier split</text>
+  <text x="356" y="376" class="sans body">• Stack scheduler: holds --after children behind parent</text>
+  <text x="356" y="396" class="sans body">• GateExecutor: local shell, cmd, or Firecracker + RBE</text>
+  <text x="356" y="416" class="sans body">• Scope-guided bisect isolates culprit into &lt;= 2 KB card</text>
+  <text x="356" y="438" class="mono code" style="fill:#116329;">• strategy = "merge" (--no-ff, parent 2 = PR head_sha)</text>
+
+  <!-- CAS Push bar -->
+  <rect x="340" y="464" width="380" height="40" rx="8" fill="#ecfdf3" stroke="#1a7f37"/>
+  <text x="530" y="489" text-anchor="middle" class="mono code" style="fill:#116329;">CAS Push -&gt; origin/main (trusted ruleset bypass)</text>
+
+  <!-- ==================== OUTCOME ARROWS (x=738..838) ==================== -->
+  <!-- Landed branch -->
+  <path d="M 724 484 Q 778 484 778 260 L 778 242 Q 778 232 790 232 L 836 232" fill="none" stroke="#1a7f37" stroke-width="1.9" marker-end="url(#arr-green-l)"/>
+  <rect x="748" y="206" width="84" height="20" rx="10" fill="#ecfdf3" stroke="#1a7f37"/>
+  <text x="790" y="220" text-anchor="middle" class="sans pill" style="fill:#116329;">main pushed</text>
+
+  <!-- Quarantine branch -->
+  <path d="M 724 416 L 836 416" fill="none" stroke="#cf222e" stroke-width="1.9" marker-end="url(#arr-red-l)"/>
+  <rect x="748" y="390" width="84" height="20" rx="10" fill="#fff1f0" stroke="#cf222e"/>
+  <text x="790" y="404" text-anchor="middle" class="sans pill" style="fill:#a40e26;">quarantined</text>
+
+  <!-- ==================== COL 3: OUTCOMES (x=842..1040, y=154..520) ==================== -->
+  <!-- Pass Outcome -->
+  <rect x="842" y="154" width="198" height="178" rx="12" fill="#ecfdf3" stroke="#1a7f37"/>
+  <text x="858" y="176" class="sans eyebrow-sm" style="fill:#116329;">Landed Natively</text>
+
+  <rect x="858" y="188" width="166" height="26" rx="13" fill="#8250df"/>
+  <text x="941" y="205" text-anchor="middle" class="sans pill" style="fill:#ffffff;">PR #42 Marked Merged</text>
+
+  <text x="858" y="236" class="sans body" style="fill:#116329;">Exact head SHA in main</text>
+  <text x="858" y="254" class="sans body" style="fill:#116329;">works for forks &amp; repo PRs</text>
+
+  <rect x="858" y="268" width="166" height="22" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+  <text x="941" y="283" text-anchor="middle" class="mono small" style="fill:#116329;">Retarget #43 -&gt; main</text>
+
+  <rect x="858" y="298" width="166" height="22" rx="6" fill="#ffffff" stroke="#1a7f37"/>
+  <text x="941" y="313" text-anchor="middle" class="mono small" style="fill:#116329;">Post-land check: success</text>
+
+  <!-- Failure Outcome -->
+  <rect x="842" y="346" width="198" height="174" rx="12" fill="#fff1f0" stroke="#cf222e"/>
+  <text x="858" y="368" class="sans eyebrow-sm" style="fill:#a40e26;">Quarantined</text>
+  <text x="858" y="390" class="sans code" style="fill:#a40e26;">Check run -&gt; failure</text>
+  <text x="858" y="410" class="sans body" style="fill:#a40e26;">Sticky &lt;= 2 KB failure card</text>
+  <text x="858" y="430" class="mono small" style="fill:#a40e26;">disablePullRequestAutoMerge</text>
+
+  <rect x="858" y="446" width="166" height="58" rx="8" fill="#ffffff" stroke="#cf222e"/>
+  <text x="870" y="466" class="sans eyebrow-sm" style="fill:#a40e26;">Fix Loop</text>
+  <text x="870" y="484" class="mono small" style="fill:#1f2328;">push commit -&gt; --replaces</text>
+  <text x="870" y="498" class="sans small">no retry loop until fixed</text>
+</svg>

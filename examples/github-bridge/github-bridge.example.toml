@@ -1,0 +1,30 @@
+# Sample config for `mq-gh-bridge` (`examples/github-bridge`)
+
+owner = "my-org"
+repo = "my-repo"
+repo_path = "."
+remote = "origin"
+target_branch = "main"
+check_name = "git-mq"
+
+# Mode 1: Poll behind NAT (`mq-gh-bridge poll --config github-bridge.toml`)
+poll_secs = 5
+
+# Mode 2: Webhooks (`mq-gh-bridge webhook --config github-bridge.toml`)
+webhook_listen = "127.0.0.1:8787"
+webhook_path = "/webhook"
+webhook_secret_env = "GITHUB_WEBHOOK_SECRET"
+fallback_poll_secs = 60
+
+# Merge-button / security policy
+require_auto_merge = true
+cancel_on_disable = true
+allow_fork_prs = true
+# Optional explicit allowlist; leave empty to trust Write/Maintain/Admin collaborators:
+# allowed_enablers = ["alice", "bob"]
+
+# Optional GitHub App auth (recommended so `git-mq[bot]` owns the main Ruleset bypass).
+# When omitted, `mq-gh-bridge` uses `GH_TOKEN` / `gh auth` credentials.
+# app_id = 123456
+# installation_id = 78901234
+# private_key_path = "/etc/git-mq/github-app.pem"

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "examples/firecracker-kvm"]
+members = [".", "examples/firecracker-kvm", "examples/github-bridge"]
 resolver = "2"
 
 [package]
