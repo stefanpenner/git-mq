@@ -3,27 +3,17 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Thousands of PRs/hr with ~40 ms queue overhead.** One Git-native merge queue that scales from a single laptop with many agents to a company with many laptops and even more agents.
+**Thousands of PRs/hr with ~40 ms queue overhead.**
 
-Same scheduler, build-graph scoping, fast-lane ordering, bisect, Git refs, and Lean 4 + TLA+ core at every scale:
-- **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait` (or MCP), and return small (`<= 2 KB`) failure cards when a check fails.
+- **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait
 - **With a build cluster:** Scale compile and test compute horizontally across remote workers while sharing one build cache.
-- **In production on GitHub:** Verify untrusted pull requests inside disposable Firecracker microVMs, and land them through GitHub's native **Approve** and **Enable auto-merge** buttons via polling or webhooks.
+- **In production on GitHub[WIP]:** Verify untrusted pull requests inside disposable Firecracker microVMs, and land them through GitHub's native **Approve** and **Enable auto-merge** buttons via polling or webhooks.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/flow-light.svg">
   <img alt="git-mq workflow: side-by-side command comparison from standard Git (checkout -b, commit, push PR, pull --rebase) to git-mq (wt new + cd, unchanged commit, submit --wait, sync) above a single-host pipeline with agent worktrees, git-mq drain, warm worktree, optional remote build cluster and cache, origin/main atomic push, and <= 2 KB failure cards" src="docs/flow-light.svg" width="1060">
 </picture>
-
-Queue overhead is **~37–106 ms per commit** across `4–64` branch batches ([benchmark](examples/bench.rs)), so gate speed sets throughput:
-
-| Gate profile | Typical gate time | `git-mq` (`16`-branch batch) | Serialized 1-by-1 |
-|---|---:|---:|---:|
-| **Warm RBE cache hit** | `2–3 s` | **~20,000+ / hr** | `1,200–1,800 / hr` |
-| **Incremental test** | `15 s` | **~3,650 / hr** | `240 / hr` |
-| **1–2 min build** | `60–120 s` | **~475–950 / hr** | `30–60 / hr` |
-| **Multi-OS + formal matrix** | `4.1 min` (`9.9 min` p99) | **~230 / hr** (`~60/hr` at batch=4) | `~14 / hr` |
 
 ## Quick start
 
@@ -57,7 +47,7 @@ Local execution is the default; opt in via `[executor] kind = "cmd"` to isolate 
   <img alt="Single Linux KVM merge-queue host architecture: agents submit PRs into host /repo/.git refs/mq/queue/*; git-mq drain holds SSH and cache keys on the host, restores fresh ~0.58 s copy-on-write Firecracker MicroVMs over host-local vsock with no eth0, no creds, RO cache, and SIGKILL, optionally dispatches compile and test work to a remote build cluster through a read-only vsock cache proxy (0 B PR cache writes), bisects failures into <= 2 KB cards, pushes passing commits to origin/main, and warms snapshots and remote cache post-merge" src="docs/firecracker-light.svg" width="1060">
 </picture>
 
-## GitHub PR integration (optional add-on)
+## [wip] GitHub PR integration (optional add-on)
 
 Local CLI/MCP workflows need no external forge; opt in via `mq-gh-bridge` to drive `git-mq` from GitHub's native **Approve** and **Enable auto-merge** buttons via NAT-friendly polling or HMAC-SHA256 webhooks while keeping `git-mq` the sole writer to `main`. See [`examples/github-bridge/`](examples/github-bridge/README.md).
 
