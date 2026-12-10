@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::core::failure::FailureReport;
+use crate::engine::claim::claim_failure;
 use crate::engine::config::load_trusted_target_config;
-use crate::engine::daemon::{claim_failure, load_failures};
 use crate::engine::git::GitRepo;
-use crate::engine::lock::MqPaths;
+use crate::engine::store::load_failures;
+use crate::engine::lock::{write_file_ensuring_dir, MqPaths};
 use crate::engine::metrics::{self, MetricsEvent};
+use crate::engine::proc::{is_pid_alive, shell_command};
 use crate::engine::wt::{wt_new, WtNewOptions};
 
 #[derive(Debug, Clone, Default)]
@@ -251,15 +253,7 @@ fn build_fixer_command(
     item_id: &str,
     failure_json: &str,
 ) -> Command {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
+    let mut cmd = shell_command(command);
     cmd.current_dir(worktree)
         .env("MQ_ITEM_ID", item_id)
         .env("MQ_FAILURE_JSON", failure_json)
@@ -322,11 +316,10 @@ fn spawn_fixer(
     background: bool,
 ) -> Result<FixReport> {
     if background {
-        let _ = fs::create_dir_all(fixers_dir);
         let prompt_file = fixers_dir.join(format!("{item_id}.prompt"));
         let failure_file = fixers_dir.join(format!("{item_id}.failure.json"));
-        fs::write(&prompt_file, prompt.as_bytes())?;
-        fs::write(&failure_file, failure_json.as_bytes())?;
+        write_file_ensuring_dir(&prompt_file, prompt.as_bytes())?;
+        write_file_ensuring_dir(&failure_file, failure_json.as_bytes())?;
 
         let log_file = fixers_dir.join(format!("{item_id}.log"));
         let log = fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
@@ -352,7 +345,7 @@ fn spawn_fixer(
             .spawn()
             .with_context(|| format!("spawn detached fixer wrapper for `{command}`"))?;
         let pid = child.id();
-        let _ = fs::write(fixers_dir.join(format!("{item_id}.pid")), pid.to_string());
+        let _ = write_file_ensuring_dir(&fixers_dir.join(format!("{item_id}.pid")), pid.to_string().as_bytes());
         return Ok(FixReport {
             status: "spawned".into(),
             item_id: Some(item_id.into()),
@@ -370,9 +363,8 @@ fn spawn_fixer(
         let _ = stdin.write_all(prompt.as_bytes());
     }
     let pid = child.id();
-    let _ = fs::create_dir_all(fixers_dir);
     let pid_file = fixers_dir.join(format!("{item_id}.pid"));
-    let _ = fs::write(&pid_file, pid.to_string());
+    let _ = write_file_ensuring_dir(&pid_file, pid.to_string().as_bytes());
     let status = child.wait()?;
     let _ = fs::remove_file(&pid_file);
 
@@ -424,11 +416,8 @@ fn next_attempt(path: &Path, item_id: &str, max_attempts: u32) -> Option<u32> {
     }
     let next = count + 1;
     map.insert(item_id.to_string(), next);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     if let Ok(json) = serde_json::to_string_pretty(&map) {
-        let _ = fs::write(path, json);
+        let _ = write_file_ensuring_dir(path, json.as_bytes());
     }
     Some(next)
 }
@@ -461,10 +450,7 @@ pub fn watcher_pid_path(mq_root: &Path, item_id: &str) -> PathBuf {
 
 pub fn write_watcher_pid(mq_root: &Path, item_id: &str, pid: u32) {
     let pid_path = watcher_pid_path(mq_root, item_id);
-    if let Some(dir) = pid_path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let _ = fs::write(&pid_path, pid.to_string());
+    let _ = write_file_ensuring_dir(&pid_path, pid.to_string().as_bytes());
 }
 
 /// RAII guard that keeps `.git/mq/watchers/<id>.pid` alive while waiting on an item.
@@ -503,19 +489,6 @@ pub fn active_watcher_pid(mq_root: &Path, item_id: &str) -> Option<u32> {
     }
     let _ = fs::remove_file(&pid_path);
     None
-}
-
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-#[cfg(not(unix))]
-fn is_pid_alive(_pid: u32) -> bool {
-    false
 }
 
 #[cfg(test)]

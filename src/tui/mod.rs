@@ -14,12 +14,11 @@ use std::time::{Duration, Instant};
 
 use crate::core::state::{ItemState, QueueItem, QueueState};
 use crate::engine::config::load_trusted_config;
-use crate::engine::daemon::{
-    bump_item_priority, cancel_item, load_state, retry_item, set_queue_paused,
-};
 use crate::engine::drain::{drain_once, DrainOptions};
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
+use crate::engine::queue::{bump_item_priority, cancel_item, retry_item};
+use crate::engine::store::{load_state, set_queue_paused};
 use crate::engine::wt::{self, DagNode, DagReport};
 use crate::tui::inspect::{copy_to_clipboard, OverlayMode};
 

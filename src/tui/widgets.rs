@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, 
 use ratatui::Frame;
 
 use crate::core::state::{BisectNode, ItemState, Priority, QuarantineReason, QueueItem};
-use crate::engine::daemon::now_unix;
+use crate::engine::metrics::now_unix;
 use crate::engine::wt::{DagNode, LeaseState};
 use crate::tui::inspect::OverlayMode;
 use crate::tui::{AppState, SelectableRow};

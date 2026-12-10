@@ -4,14 +4,16 @@ use std::io::{self, BufRead, Write};
 
 use crate::cli::commands::{build_impact_json, build_status_json};
 use crate::core::state::{ItemState, Priority};
+use crate::engine::claim::claim_failure;
 use crate::engine::config::{load_trusted_config, load_trusted_target_config};
-use crate::engine::daemon::{
-    cancel_item, claim_failure, load_failures, load_state, maybe_spawn_auto_drain, retry_item,
-    submit_item, sync_worktree, SubmitOptions,
-};
 use crate::engine::fixer::WatchGuard;
 use crate::engine::git::GitRepo;
 use crate::engine::lock::MqPaths;
+use crate::engine::queue::{
+    cancel_item, maybe_spawn_auto_drain, retry_item, submit_item, SubmitOptions,
+};
+use crate::engine::store::{load_failures, load_state};
+use crate::engine::sync::sync_worktree;
 use crate::engine::wt::{self, wt_dag, wt_new, wt_renew, wt_rm, WtNewOptions};
 use std::path::PathBuf;
 
@@ -46,10 +48,12 @@ pub fn serve_stdio(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
         let params = req.get("params").cloned().unwrap_or(json!({}));
 
         // Notifications have no `id` and expect no reply.
-        if id.is_none() || method.starts_with("notifications/") {
+        let Some(req_id) = id else {
+            continue;
+        };
+        if method.starts_with("notifications/") {
             continue;
         }
-        let req_id = id.unwrap();
 
         let response = match method {
             "initialize" => json!({
@@ -423,7 +427,10 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required argument 'id'"))?;
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
-            Ok(serde_json::to_value(cancel_item(repo, paths, id, local_only)?)?)
+            let (item, cascaded) = cancel_item(repo, paths, id, local_only)?;
+            let mut payload = serde_json::to_value(&item)?;
+            payload["cascaded"] = json!(cascaded);
+            Ok(payload)
         }
         "mq_wt_new" => {
             let wt_name = args

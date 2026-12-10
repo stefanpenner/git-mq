@@ -1,27 +1,11 @@
+use git_mq::engine::proc::{kill_process_group, shell_command};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{VsockControlRequest, VsockControlResponse};
-
-#[cfg(unix)]
-fn kill_guest_process_group(child: &mut Child) {
-    let pgid = child.id() as libc::pid_t;
-    unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
-    }
-    std::thread::sleep(Duration::from_millis(50));
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_guest_process_group(child: &mut Child) {
-    let _ = child.kill();
-}
 
 /// Reusable in-process guest handler: applies `patch_diff` without `.git/`, exports `MQ_*` env,
 /// executes `req.cmd`, and returns stdout+stderr plus optional `MQ_SUMMARY_JSON` payload.
@@ -108,15 +92,7 @@ pub fn execute_guest_control_request(
         }
     };
 
-    let mut command = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", &req.cmd]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", &req.cmd]);
-        c
-    };
+    let mut command = shell_command(&req.cmd);
     command
         .current_dir(workdir)
         .env(&req.summary_env_key, &summary_path)
@@ -161,7 +137,7 @@ pub fn execute_guest_control_request(
                     Ok(Some(st)) => break st.code(),
                     Ok(None) if Instant::now() >= deadline => {
                         timed_out = true;
-                        kill_guest_process_group(&mut child);
+                        kill_process_group(&mut child);
                         let _ = child.wait();
                         break None;
                     }

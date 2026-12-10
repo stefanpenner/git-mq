@@ -50,9 +50,9 @@ pub struct GitRepo {
 
 impl GitRepo {
     pub fn discover(start_dir: &Path) -> Result<Self> {
-        let top = run_git(start_dir, &["rev-parse", "--show-toplevel"])
+        let top = GitRepo::run_git(start_dir, &["rev-parse", "--show-toplevel"])
             .context("not inside a git repository")?;
-        let common = run_git(start_dir, &["rev-parse", "--git-common-dir"])?;
+        let common = GitRepo::run_git(start_dir, &["rev-parse", "--git-common-dir"])?;
         let root = PathBuf::from(top.trim());
         let common_path = PathBuf::from(common.trim());
         let common_dir = if common_path.is_absolute() {
@@ -122,17 +122,17 @@ impl GitRepo {
     }
 
     pub fn current_branch(&self) -> Result<String> {
-        let out = run_git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        let out = GitRepo::run_git(&self.root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
         Ok(out.trim().to_string())
     }
 
     pub fn is_worktree_clean(&self) -> Result<bool> {
-        let out = run_git(&self.root, &["status", "--porcelain"])?;
+        let out = GitRepo::run_git(&self.root, &["status", "--porcelain"])?;
         Ok(out.trim().is_empty())
     }
 
     pub fn rev_parse(&self, spec: &str) -> Result<String> {
-        let out = run_git(&self.root, &["rev-parse", "--verify", spec])?;
+        let out = GitRepo::run_git(&self.root, &["rev-parse", "--verify", spec])?;
         Ok(out.trim().to_string())
     }
 
@@ -141,29 +141,29 @@ impl GitRepo {
     }
 
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> bool {
-        is_ancestor_in(&self.root, ancestor, descendant)
+        GitRepo::is_ancestor_in(&self.root, ancestor, descendant)
     }
 
     pub fn has_merge_commits(&self, base: &str, head: &str) -> Result<bool> {
         let range = format!("{base}..{head}");
-        let out = run_git(&self.root, &["rev-list", "--merges", &range])?;
+        let out = GitRepo::run_git(&self.root, &["rev-list", "--merges", &range])?;
         Ok(!out.trim().is_empty())
     }
 
     pub fn merge_base(&self, a: &str, b: &str) -> Option<String> {
-        run_git(&self.root, &["merge-base", a, b])
+        GitRepo::run_git(&self.root, &["merge-base", a, b])
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }
 
     pub fn update_local_ref(&self, ref_name: &str, sha: &str) -> Result<()> {
-        run_git(&self.root, &["update-ref", ref_name, sha])?;
+        GitRepo::run_git(&self.root, &["update-ref", ref_name, sha])?;
         Ok(())
     }
 
     pub fn delete_local_ref(&self, ref_name: &str) {
-        let _ = run_git(&self.root, &["update-ref", "-d", ref_name]);
+        let _ = GitRepo::run_git(&self.root, &["update-ref", "-d", ref_name]);
     }
 
     /// Pure-Git in-memory conflict preflight using `git merge-tree --write-tree`.
@@ -287,7 +287,7 @@ impl GitRepo {
 
     /// Parse `git worktree list --porcelain` into structured records.
     pub fn list_worktrees(&self) -> Result<Vec<LinkedWorktreeInfo>> {
-        let out = run_git(&self.root, &["worktree", "list", "--porcelain"])?;
+        let out = GitRepo::run_git(&self.root, &["worktree", "list", "--porcelain"])?;
         let mut list = Vec::new();
         let mut cur_path: Option<PathBuf> = None;
         let mut cur_head = String::new();
@@ -346,7 +346,7 @@ impl GitRepo {
         let _ = std::fs::remove_file(tmp_index);
 
         let result = (|| -> Result<String> {
-            let head_opt = run_git(wt_path, &["rev-parse", "--verify", "HEAD"])
+            let head_opt = GitRepo::run_git(wt_path, &["rev-parse", "--verify", "HEAD"])
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
@@ -416,7 +416,7 @@ impl GitRepo {
                 );
             }
             let snap_sha = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
-            run_git(&self.root, &["update-ref", ref_name, &snap_sha])?;
+            GitRepo::run_git(&self.root, &["update-ref", ref_name, &snap_sha])?;
             Ok(snap_sha)
         })();
 
@@ -446,7 +446,7 @@ impl GitRepo {
         }
         if let Some(rem) = remote {
             let sym = format!("refs/remotes/{rem}/HEAD");
-            if let Ok(out) = run_git(&self.root, &["symbolic-ref", "--short", &sym]) {
+            if let Ok(out) = GitRepo::run_git(&self.root, &["symbolic-ref", "--short", &sym]) {
                 let s = out.trim();
                 let prefix = format!("{rem}/");
                 if let Some(branch) = s.strip_prefix(&prefix) {
@@ -476,7 +476,7 @@ impl GitRepo {
         sync_queue_refs: bool,
     ) -> Result<String> {
         let target_spec = format!("+refs/heads/{target_branch}:refs/remotes/{remote}/{target_branch}");
-        let _ = run_git(&self.root, &["fetch", "--prune", remote, &target_spec]);
+        let _ = GitRepo::run_git(&self.root, &["fetch", "--prune", remote, &target_spec]);
         if sync_queue_refs {
             let mq_spec = format!("+{ref_prefix}*:{ref_prefix}*");
             // Fetch mq queue refs (may not exist yet on fresh remote; tolerate empty match).
@@ -505,10 +505,10 @@ impl GitRepo {
         ref_name: &str,
         sha: &str,
     ) -> Result<()> {
-        run_git(&self.root, &["update-ref", ref_name, sha])?;
+        GitRepo::run_git(&self.root, &["update-ref", ref_name, sha])?;
         if let Some(rem) = remote {
             let spec = format!("{sha}:{ref_name}");
-            run_git(&self.root, &["push", rem, &spec])
+            GitRepo::run_git(&self.root, &["push", rem, &spec])
                 .with_context(|| format!("failed to push queue ref {ref_name} to {rem}"))?;
         }
         Ok(())
@@ -516,7 +516,7 @@ impl GitRepo {
 
     /// List all refs matching `prefix` as `(full_ref_name, sha)`.
     pub fn list_refs(&self, prefix: &str) -> Result<Vec<(String, String)>> {
-        let out = run_git(
+        let out = GitRepo::run_git(
             &self.root,
             &["for-each-ref", "--format=%(refname) %(objectname)", prefix],
         )?;
@@ -538,8 +538,8 @@ impl GitRepo {
         failed_ref: &str,
         sha: &str,
     ) -> Result<()> {
-        let _ = run_git(&self.root, &["update-ref", failed_ref, sha]);
-        let _ = run_git(&self.root, &["update-ref", "-d", queue_ref]);
+        let _ = GitRepo::run_git(&self.root, &["update-ref", failed_ref, sha]);
+        let _ = GitRepo::run_git(&self.root, &["update-ref", "-d", queue_ref]);
         if let Some(rem) = remote {
             let add = format!("{sha}:{failed_ref}");
             let del = format!(":{queue_ref}");
@@ -553,7 +553,7 @@ impl GitRepo {
 
     /// Delete a queue or failed ref locally and on `remote`.
     pub fn delete_ref(&self, remote: Option<&str>, ref_name: &str) -> Result<()> {
-        let _ = run_git(&self.root, &["update-ref", "-d", ref_name]);
+        let _ = GitRepo::run_git(&self.root, &["update-ref", "-d", ref_name]);
         if let Some(rem) = remote {
             let del = format!(":{ref_name}");
             let _ = Command::new("git")
@@ -578,7 +578,7 @@ impl GitRepo {
                 .args(["worktree", "prune"])
                 .output();
             let wt_str = wt_path.to_str().ok_or_else(|| anyhow!("non-utf8 worktree path"))?;
-            run_git(&self.root, &["worktree", "add", "--detach", "--force", wt_str, base_sha])?;
+            GitRepo::run_git(&self.root, &["worktree", "add", "--detach", "--force", wt_str, base_sha])?;
         } else {
             let _ = Command::new("git")
                 .current_dir(wt_path)
@@ -588,10 +588,10 @@ impl GitRepo {
                 .current_dir(wt_path)
                 .args(["rebase", "--abort"])
                 .output();
-            run_git(wt_path, &["checkout", "--detach", "--force", base_sha])?;
-            run_git(wt_path, &["reset", "--hard", base_sha])?;
+            GitRepo::run_git(wt_path, &["checkout", "--detach", "--force", base_sha])?;
+            GitRepo::run_git(wt_path, &["reset", "--hard", base_sha])?;
             // Clean untracked files while preserving gitignored build caches (target/, node_modules/).
-            run_git(wt_path, &["clean", "-fd"])?;
+            GitRepo::run_git(wt_path, &["clean", "-fd"])?;
         }
         Ok(())
     }
@@ -606,12 +606,12 @@ impl GitRepo {
         base_sha: Option<&str>,
         strategy: &str,
     ) -> Result<ApplyResult> {
-        let head_sha = run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
+        let head_sha = GitRepo::run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
 
         // When a stacked commit cut-point `base_sha` is set, verify ancestry and restrict
         // `git cherry` strictly to `base_sha..item_sha` so amended/reset parents never replay.
         let cherry_out = if let Some(base) = base_sha {
-            if !is_ancestor_in(wt_path, base, item_sha) {
+            if !GitRepo::is_ancestor_in(wt_path, base, item_sha) {
                 return Ok(ApplyResult::Conflict {
                     files: Vec::new(),
                     stderr: format!(
@@ -619,9 +619,9 @@ impl GitRepo {
                     ),
                 });
             }
-            run_git(wt_path, &["cherry", &head_sha, item_sha, base])?
+            GitRepo::run_git(wt_path, &["cherry", &head_sha, item_sha, base])?
         } else {
-            run_git(wt_path, &["cherry", &head_sha, item_sha])?
+            GitRepo::run_git(wt_path, &["cherry", &head_sha, item_sha])?
         };
         let mut to_apply: Vec<String> = Vec::new();
         for line in cherry_out.lines() {
@@ -646,7 +646,7 @@ impl GitRepo {
                 .args(["merge", "--ff-only", item_sha])
                 .output()?;
             if out.status.success() {
-                let new_head = run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
+                let new_head = GitRepo::run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
                 return Ok(ApplyResult::Applied {
                     head_sha: new_head,
                     skipped_already_landed: false,
@@ -679,18 +679,18 @@ impl GitRepo {
                 .current_dir(wt_path)
                 .args(["cherry-pick", "--abort"])
                 .output();
-            let _ = run_git(wt_path, &["reset", "--hard", &head_sha]);
+            let _ = GitRepo::run_git(wt_path, &["reset", "--hard", &head_sha]);
             return Ok(ApplyResult::Conflict { files, stderr });
         }
 
         if strategy == "squash" {
-            let subject = run_git(wt_path, &["log", "-1", "--format=%s", item_sha])?
+            let subject = GitRepo::run_git(wt_path, &["log", "-1", "--format=%s", item_sha])?
                 .trim()
                 .to_string();
-            run_git(wt_path, &["commit", "-m", &subject])?;
+            GitRepo::run_git(wt_path, &["commit", "-m", &subject])?;
         }
 
-        let new_head = run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
+        let new_head = GitRepo::run_git(wt_path, &["rev-parse", "HEAD"])?.trim().to_string();
         Ok(ApplyResult::Applied {
             head_sha: new_head,
             skipped_already_landed: false,
@@ -700,7 +700,7 @@ impl GitRepo {
     /// List files changed between `base_sha` and `head_sha` inside `wt_path`.
     pub fn changed_paths(&self, wt_path: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<String>> {
         let range = format!("{base_sha}..{head_sha}");
-        let out = run_git(wt_path, &["diff", "--name-only", &range])?;
+        let out = GitRepo::run_git(wt_path, &["diff", "--name-only", &range])?;
         Ok(out
             .lines()
             .map(str::trim)
@@ -750,9 +750,9 @@ impl GitRepo {
             if out.status.success() {
                 // Mirror ref cleanup locally as well.
                 for r in delete_queue_refs {
-                    let _ = run_git(&self.root, &["update-ref", "-d", r]);
+                    let _ = GitRepo::run_git(&self.root, &["update-ref", "-d", r]);
                 }
-                let _ = run_git(
+                let _ = GitRepo::run_git(
                     &self.root,
                     &["update-ref", &format!("refs/remotes/{rem}/{target_branch}"), candidate_sha],
                 );
@@ -778,7 +778,7 @@ impl GitRepo {
                 for r in delete_queue_refs {
                     let _ = self.delete_ref(del_rem, r);
                 }
-                let _ = run_git(
+                let _ = GitRepo::run_git(
                     &self.root,
                     &["update-ref", &format!("refs/remotes/{rem}/{target_branch}"), candidate_sha],
                 );
@@ -829,7 +829,7 @@ impl GitRepo {
             return 0;
         }
         let range = format!("HEAD..{target_rev}");
-        run_git(&self.root, &["rev-list", "--count", &range])
+        GitRepo::run_git(&self.root, &["rev-list", "--count", &range])
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(0)
@@ -848,7 +848,7 @@ impl GitRepo {
         }
         let files = conflicted_files(&self.root);
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let _ = run_git(&self.root, &["rebase", "--abort"]);
+        let _ = GitRepo::run_git(&self.root, &["rebase", "--abort"]);
         Ok(RebaseOutcome::Conflict { files, stderr })
     }
 
@@ -866,7 +866,7 @@ impl GitRepo {
         }
         let files = conflicted_files(&self.root);
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let _ = run_git(&self.root, &["rebase", "--abort"]);
+        let _ = GitRepo::run_git(&self.root, &["rebase", "--abort"]);
         Ok(RebaseOutcome::Conflict { files, stderr })
     }
 
@@ -923,7 +923,7 @@ impl GitRepo {
     /// Read the raw commit message body stored on a lease ref, returning `(sha, body)`.
     pub fn read_lease_ref(&self, ref_name: &str) -> Option<(String, String)> {
         let sha = self.rev_parse_opt(ref_name)?;
-        let body = run_git(&self.root, &["log", "-1", "--format=%B", &sha]).ok()?;
+        let body = GitRepo::run_git(&self.root, &["log", "-1", "--format=%B", &sha]).ok()?;
         Some((sha, body.trim().to_string()))
     }
 
@@ -948,7 +948,7 @@ impl GitRepo {
                 .output()
                 .context("spawn git push --force-with-lease for claim")?;
             if out.status.success() {
-                let _ = run_git(&self.root, &["update-ref", ref_name, new_sha]);
+                let _ = GitRepo::run_git(&self.root, &["update-ref", ref_name, new_sha]);
                 return Ok(true);
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -980,15 +980,15 @@ impl GitRepo {
 
     /// Return a compact commit diff preview for `sha` (used by TUI `[Enter]`).
     pub fn show_diff_summary(&self, sha: &str) -> Result<String> {
-        run_git(&self.root, &["show", "--stat", "--patch", "-n", "1", sha])
+        GitRepo::run_git(&self.root, &["show", "--stat", "--patch", "-n", "1", sha])
     }
 
     /// Return changed file paths between `base_sha` and `head_sha` (or within `head_sha` alone).
     pub fn changed_files_between(&self, base_sha: Option<&str>, head_sha: &str) -> Vec<String> {
         let out = match base_sha.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(base) => run_git(&self.root, &["diff", "--name-only", &format!("{base}..{head_sha}")])
-                .or_else(|_| run_git(&self.root, &["diff-tree", "--no-commit-id", "--name-only", "-r", head_sha])),
-            None => run_git(&self.root, &["diff-tree", "--no-commit-id", "--name-only", "-r", head_sha]),
+            Some(base) => GitRepo::run_git(&self.root, &["diff", "--name-only", &format!("{base}..{head_sha}")])
+                .or_else(|_| GitRepo::run_git(&self.root, &["diff-tree", "--no-commit-id", "--name-only", "-r", head_sha])),
+            None => GitRepo::run_git(&self.root, &["diff-tree", "--no-commit-id", "--name-only", "-r", head_sha]),
         };
         out.map(|s| {
             s.lines()
@@ -1001,7 +1001,7 @@ impl GitRepo {
     }
 
     pub fn commit_title_and_body(&self, rev: &str) -> (Option<String>, String) {
-        let Ok(raw) = run_git(&self.root, &["log", "-1", "--format=%s%x00%b", rev]) else {
+        let Ok(raw) = GitRepo::run_git(&self.root, &["log", "-1", "--format=%s%x00%b", rev]) else {
             return (None, String::new());
         };
         let (title, body) = raw.split_once('\0').unwrap_or((raw.as_str(), ""));
@@ -1011,10 +1011,55 @@ impl GitRepo {
             body.trim().to_string(),
         )
     }
+    pub fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+        Command::new("git")
+            .current_dir(dir)
+            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    pub fn is_worktree_clean_at(wt_path: &Path) -> Result<bool> {
+        let out = Self::run_git(wt_path, &["status", "--porcelain"])?;
+        Ok(out.trim().is_empty())
+    }
+
+    pub fn has_unlanded_commits_at(wt_path: &Path, target_sha: &str) -> bool {
+        if target_sha.is_empty() {
+            return false;
+        }
+        let Ok(head) = Self::run_git(wt_path, &["rev-parse", "--verify", "HEAD"]) else {
+            return false;
+        };
+        let head = head.trim();
+        if Self::is_ancestor_in(wt_path, head, target_sha) {
+            return false;
+        }
+        let Ok(cherry) = Self::run_git(wt_path, &["cherry", target_sha, head]) else {
+            return true;
+        };
+        cherry.lines().any(|line| line.starts_with("+ "))
+    }
+
+    pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to spawn git {}", args.join(" ")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!("git {} failed: {}", args.join(" "), stderr.trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 
 fn conflicted_files(wt_path: &Path) -> Vec<String> {
-    run_git(wt_path, &["diff", "--name-only", "--diff-filter=U"])
+    GitRepo::run_git(wt_path, &["diff", "--name-only", "--diff-filter=U"])
         .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(ToOwned::to_owned).collect())
         .unwrap_or_default()
 }
@@ -1054,48 +1099,3 @@ fn is_lease_or_race_error(stderr: &str) -> bool {
         || lower.contains("cannot lock ref")
 }
 
-pub fn is_ancestor_in(dir: &Path, ancestor: &str, descendant: &str) -> bool {
-    Command::new("git")
-        .current_dir(dir)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-pub fn is_worktree_clean_at(wt_path: &Path) -> Result<bool> {
-    let out = run_git(wt_path, &["status", "--porcelain"])?;
-    Ok(out.trim().is_empty())
-}
-
-pub fn has_unlanded_commits_at(wt_path: &Path, target_sha: &str) -> bool {
-    if target_sha.is_empty() {
-        return false;
-    }
-    let Ok(head) = run_git(wt_path, &["rev-parse", "--verify", "HEAD"]) else {
-        return false;
-    };
-    let head = head.trim();
-    if is_ancestor_in(wt_path, head, target_sha) {
-        return false;
-    }
-    let Ok(cherry) = run_git(wt_path, &["cherry", target_sha, head]) else {
-        return true;
-    };
-    cherry.lines().any(|line| line.starts_with("+ "))
-}
-
-pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to spawn git {}", args.join(" ")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}

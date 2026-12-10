@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine::config::{GateConfig, GateScope, SummaryFormat};
 use crate::engine::executor::{
-    ExecAttestation, GateExecRequest, GateExecutor, LocalShellExecutor, TrustTier,
+    ExecAttestation, ExecutorRequestV1, GateExecutor, TrustTier,
 };
 
 /// Result of running a single gate.
@@ -45,56 +45,29 @@ pub struct GateRunContext<'a> {
     pub trust_tier: TrustTier,
 }
 
+/// Terminal verdict of running a gate DAG.
+#[derive(Debug, Clone)]
+pub enum DagVerdict {
+    Passed,
+    Failed(Box<GateOutcome>),
+}
+
 /// Overall outcome of running the configured gate DAG.
 #[derive(Debug, Clone)]
 pub struct DagOutcome {
-    pub passed: bool,
+    pub verdict: DagVerdict,
     pub results: Vec<GateOutcome>,
-    pub failed_gate: Option<GateOutcome>,
     pub total_secs: f64,
 }
 
-/// Execute all configured `[[gates]]` in topological DAG waves with parallel wave execution,
-/// path-glob filtering, process-group isolation, and transient retries.
+impl DagOutcome {
+    pub fn passed(&self) -> bool {
+        matches!(self.verdict, DagVerdict::Passed)
+    }
+}
+
+/// Execute all configured `[[gates]]` in topological DAG waves via `executor`.
 pub fn run_gates(
-    gates: &[GateConfig],
-    worktree: &Path,
-    logs_dir: &Path,
-    current_log: &Path,
-    batch_number: u64,
-    changed_paths: &[String],
-) -> Result<DagOutcome> {
-    run_gates_with_context(
-        gates,
-        worktree,
-        logs_dir,
-        current_log,
-        &GateRunContext {
-            batch_number,
-            changed_paths,
-            verify_mode: "full",
-            scoped_targets: None,
-            full_targets: None,
-            base_sha: None,
-            candidate_sha: None,
-            trust_tier: TrustTier::Speculative,
-        },
-    )
-}
-
-/// Execute all configured `[[gates]]` with optional `[impact]` scoping metadata using `LocalShellExecutor`.
-pub fn run_gates_with_context(
-    gates: &[GateConfig],
-    worktree: &Path,
-    logs_dir: &Path,
-    current_log: &Path,
-    ctx: &GateRunContext<'_>,
-) -> Result<DagOutcome> {
-    run_gates_with_executor(gates, worktree, logs_dir, current_log, ctx, &LocalShellExecutor)
-}
-
-/// Execute all configured `[[gates]]` via the provided pluggable `GateExecutor`.
-pub fn run_gates_with_executor(
     gates: &[GateConfig],
     worktree: &Path,
     logs_dir: &Path,
@@ -105,9 +78,8 @@ pub fn run_gates_with_executor(
     let start = Instant::now();
     if gates.is_empty() {
         return Ok(DagOutcome {
-            passed: true,
+            verdict: DagVerdict::Passed,
             results: Vec::new(),
-            failed_gate: None,
             total_secs: 0.0,
         });
     }
@@ -127,14 +99,19 @@ pub fn run_gates_with_executor(
         let wave_outcomes: Vec<Result<GateOutcome>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(wave.len());
             for gate_name in &wave {
-                let gate = *by_name.get(gate_name.as_str()).expect("validated gate");
+                let Some(&gate) = by_name.get(gate_name.as_str()) else {
+                    continue;
+                };
                 handles.push(s.spawn(move || {
                     run_single_gate(gate, worktree, logs_dir, current_log, ctx, executor)
                 }));
             }
             handles
                 .into_iter()
-                .map(|h| h.join().expect("gate worker thread panicked"))
+                .map(|h| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => bail!("gate worker thread panicked"),
+                })
                 .collect()
         });
 
@@ -154,10 +131,13 @@ pub fn run_gates_with_executor(
         }
     }
 
+    let verdict = match failed_gate {
+        Some(fg) => DagVerdict::Failed(Box::new(fg)),
+        None => DagVerdict::Passed,
+    };
     Ok(DagOutcome {
-        passed: failed_gate.is_none(),
+        verdict,
         results: all_results,
-        failed_gate,
         total_secs: start.elapsed().as_secs_f64(),
     })
 }
@@ -325,29 +305,29 @@ fn run_single_gate(
         append_log(&log_path, &header);
         append_log(current_log, &header);
 
-        let exec_out = executor.execute(&GateExecRequest {
-            gate_name: &gate.name,
-            cmd: &gate.run,
-            worktree,
-            base_sha: ctx.base_sha,
-            candidate_sha: ctx.candidate_sha,
+        let exec_out = executor.execute(&ExecutorRequestV1 {
+            schema_version: 1,
+            gate_name: gate.name.clone(),
+            cmd: gate.run.clone(),
+            worktree: worktree.display().to_string(),
+            base_sha: ctx.base_sha.map(ToOwned::to_owned),
+            candidate_sha: ctx.candidate_sha.map(ToOwned::to_owned),
             timeout_secs: gate.timeout_secs.max(1),
-            summary_env_key,
-            summary_path: &summary_path,
+            summary_env_key: summary_env_key.to_string(),
+            summary_path: summary_path.display().to_string(),
             workers: gate.workers,
             batch_number,
-            verify_mode,
-            targets_file: targets_file.as_deref(),
-            verify_targets,
-            changed_paths: ctx.changed_paths,
+            verify_mode: verify_mode.to_string(),
+            targets_file: targets_file.as_ref().map(|p| p.display().to_string()),
+            verify_targets: verify_targets.to_vec(),
+            changed_paths: ctx.changed_paths.to_vec(),
             trust_tier: ctx.trust_tier,
         })?;
-        if let Some(ref bytes) = exec_out.summary_bytes {
-            let _ = fs::write(&summary_path, bytes);
+        if let Some(ref json_str) = exec_out.summary_json {
+            let _ = fs::write(&summary_path, json_str.as_bytes());
         }
-        let out_str = String::from_utf8_lossy(&exec_out.output);
-        append_log(&log_path, &out_str);
-        append_log(current_log, &out_str);
+        append_log(&log_path, &exec_out.output);
+        append_log(current_log, &exec_out.output);
 
         last_code = exec_out.exit_code;
         timed_out = exec_out.timed_out;
@@ -375,7 +355,7 @@ fn run_single_gate(
         let is_transient = !timed_out
             && attempt < max_attempts
             && (last_code.is_some_and(|c| gate.retry_exit_codes.contains(&c))
-                || matches_retry_pattern(&gate.retry_patterns, &out_str));
+                || matches_retry_pattern(&gate.retry_patterns, &exec_out.output));
 
         if is_transient {
             // Capped exponential backoff: 200ms, 400ms, 800ms, ... capped at 5000ms.
@@ -659,7 +639,7 @@ mod tests {
             max_retries: 1,
         };
         let targets = vec!["//site:smoke_test".to_string()];
-        let dag = run_gates_with_context(
+        let dag = run_gates(
             &[gate],
             &wt,
             &logs,
@@ -674,9 +654,10 @@ mod tests {
                 candidate_sha: None,
                 trust_tier: TrustTier::Speculative,
             },
+            &crate::engine::executor::LocalShellExecutor,
         )
         .unwrap();
-        assert!(dag.passed);
+        assert!(dag.passed());
         assert_eq!(dag.results[0].attempts, 2);
         assert_eq!(fs::read_to_string(wt.join("targets_seen.txt")).unwrap(), "//site:smoke_test\n");
     }

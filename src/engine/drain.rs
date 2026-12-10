@@ -11,16 +11,16 @@ use crate::core::state::{
     ActiveBatch, BisectNode, GateProgress, ItemState, Priority, QuarantineReason, QueueItem,
     QueueState,
 };
+use crate::engine::claim::reap_expired_owners_in_state;
 use crate::engine::config::{load_trusted_config, ImpactScheduleMode, MqConfig};
-use crate::engine::daemon::{
-    cancel_in_state, load_state, now_unix, quarantine_item, reap_expired_owners_in_state, record_landed,
-    update_state,
-};
+use crate::engine::executor::{build_executor, GateExecutor, TrustTier};
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
 use crate::engine::impact::{analyze_batch, are_independent, BarrierClass, ImpactMode, ItemImpact};
 use crate::engine::lock::{DrainLock, MqPaths};
-use crate::engine::executor::{build_executor, TrustTier};
-use crate::engine::runner::{run_gates_with_executor, GateRunContext};
+use crate::engine::metrics::now_unix;
+use crate::engine::queue::{cancel_in_state, quarantine_item, record_landed};
+use crate::engine::runner::{run_gates, DagVerdict, GateRunContext};
+use crate::engine::store::{load_state, update_state};
 use crate::engine::wt;
 
 /// Options for `git mq drain`.
@@ -107,6 +107,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
     let mut max_logs = boot_cfg.queue.max_logs;
 
     let mut push_attempts = 0usize;
+    let mut cached_exec: Option<(String, MqConfig, Box<dyn GateExecutor>)> = None;
     while push_attempts < 4 {
         let mut base_sha = match remote.as_deref() {
             Some(rem) => repo.fetch_queue_and_target(
@@ -137,73 +138,18 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         let _ = wt::sweep_expired_leases(repo, paths, &cfg, &base_sha);
         let wt_path = resolve_worktree_path(opts, &cfg, paths);
 
-        // Lock-safe pre-selection graph impact analysis (NO StateLock held across analyzer I/O).
-        // Skips when paused or <= 1 runnable item is waiting (so Coalesce avoids wasted queries).
-        let mut pre_impact_secs = 0.0f64;
-        let (mut pre_paths_map, mut pre_impact_map): (
-            HashMap<String, Vec<String>>,
-            HashMap<String, ItemImpact>,
-        ) = if let Some(impact_cfg) = cfg
-            .impact
-            .as_ref()
-            .filter(|c| c.schedule == ImpactScheduleMode::Auto)
-        {
-            let snap = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
-            if !snap.paused {
-                let snap_leases = wt::build_lease_dep_context(paths, &snap.items);
-                let preview = select_batch_with_leases(&snap.items, usize::MAX, &snap_leases);
-                if preview.batch.len() > 1 {
-                    let pre_start = std::time::Instant::now();
-                    let _ = repo.prepare_warm_worktree(&wt_path, &base_sha);
-                    let candidates: Vec<&QueueItem> = preview
-                        .batch
-                        .iter()
-                        .take(64)
-                        .filter_map(|id| snap.items.iter().find(|i| &i.id == id))
-                        .collect();
-                    let mut pmap = HashMap::with_capacity(candidates.len());
-                    let mut changes = Vec::with_capacity(candidates.len());
-                    for it in candidates {
-                        let paths_changed = item_changed_paths(repo, &wt_path, &base_sha, it);
-                        pmap.insert(it.id.clone(), paths_changed.clone());
-                        changes.push((it.id.clone(), paths_changed));
-                    }
-                    let imap = analyze_batch(impact_cfg, &wt_path, &base_sha, &changes);
-                    pre_impact_secs = pre_start.elapsed().as_secs_f64();
-                    (pmap, imap)
-                } else {
-                    (HashMap::new(), HashMap::new())
-                }
-            } else {
-                (HashMap::new(), HashMap::new())
-            }
-        } else {
-            (HashMap::new(), HashMap::new())
-        };
+        let (pre_impact_secs, mut pre_paths_map, mut pre_impact_map) =
+            pre_analyze_impact(repo, paths, &cfg, &wt_path, &target_branch, &base_sha);
 
-        // Phase 1 (short StateLock RMW): recover any orphaned Testing items from a prior SIGKILL,
-        // reconcile external queue refs, select the next batch, and mark ONLY selected items Testing.
-        enum Phase1 {
-            Paused(u64, String),
-            Coalesce { wait_secs: u64, eff_batch: usize },
-            Empty,
-            Batch { batch_number: u64, batch_items: Vec<QueueItem> },
-        }
-
+        // Phase 1 (short StateLock RMW): reconcile refs, reap expired owners, select batch.
         let mut phase1_quarantined_items: Vec<QueueItem> = Vec::new();
         let mut phase1_cancelled_items: Vec<QueueItem> = Vec::new();
         let phase1 = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
-            // Holding DrainLock proves no other drain process is active; recover any Testing items
-            // orphaned by a prior SIGKILL back to Queued so they are never permanently wedged.
             state.active_batch = None;
             reconcile_queue_refs(repo, &cfg, state)?;
-
             if state.paused {
                 return Ok(Phase1::Paused(state.batch_counter, state.next_action()));
             }
-
-            // StackOwnership.tla `Reap`: failures whose owner window lapsed while something is
-            // blocked on them are abandoned and their unlanded descendants cancelled.
             phase1_cancelled_items.extend(reap_expired_owners_in_state(
                 repo,
                 paths,
@@ -222,28 +168,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             state.effective_batch_size = eff_batch;
 
             let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
-            let plan = match cfg.impact.as_ref() {
-                Some(imp_cfg)
-                    if imp_cfg.schedule == ImpactScheduleMode::Auto
-                        && !pre_impact_map.is_empty() =>
-                {
-                    let policy = ImpactSchedulePolicy {
-                        fast_lane_max_targets: imp_cfg.fast_lane_max_targets,
-                        max_defer_secs: imp_cfg.max_defer_secs,
-                    };
-                    select_batch_with_impact(
-                        &state.items,
-                        eff_batch,
-                        &lease_ctx,
-                        &pre_impact_map,
-                        &policy,
-                        now_unix(),
-                    )
-                }
-                _ => select_batch_with_leases(&state.items, eff_batch, &lease_ctx),
-            };
-            // Children of OWNED failures hold (plan.blocked: no action). Children of cancelled /
-            // abandoned ancestors can never land: cancel them so their submitters get an answer.
+            let plan = select_plan(&cfg, state, eff_batch, &lease_ctx, &pre_impact_map);
             let cascade: Vec<(String, QuarantineReason, String)> = plan
                 .dep_cancelled
                 .iter()
@@ -270,7 +195,6 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                 state.active_batch = None;
                 return Ok(Phase1::Empty);
             }
-
             if let CoalesceDecision::WaitSecs(wait_secs) = decide_coalesce(
                 opts.allow_coalesce,
                 coalesced,
@@ -289,15 +213,16 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
 
             state.batch_counter += 1;
             let batch_number = state.batch_counter;
+            let by_id: HashMap<&str, &QueueItem> =
+                state.items.iter().map(|i| (i.id.as_str(), i)).collect();
             let batch_items: Vec<QueueItem> = plan
                 .batch
                 .iter()
-                .filter_map(|id| state.items.iter().find(|i| &i.id == id).cloned())
+                .filter_map(|id| by_id.get(id.as_str()).map(|i| (*i).clone()))
                 .collect();
-
-            for id in &plan.batch {
-                if let Some(it) = state.items.iter_mut().find(|i| &i.id == id) {
-                    it.state = ItemState::Testing;
+            for item in &mut state.items {
+                if plan.batch.contains(&item.id) {
+                    item.state = ItemState::Testing;
                 }
             }
             state.active_batch = Some(ActiveBatch {
@@ -348,78 +273,32 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     next_action,
                 });
             }
-            Phase1::Coalesce {
-                wait_secs,
-                eff_batch,
-            } => {
+            Phase1::Coalesce { wait_secs, eff_batch } => {
                 coalesced = true;
-                let cw = std::time::Instant::now();
-                let deadline = cw + std::time::Duration::from_secs(wait_secs);
-                while std::time::Instant::now() < deadline {
-                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                    std::thread::sleep(rem.min(std::time::Duration::from_millis(250)));
-                    let snap = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
-                    let snap_leases = wt::build_lease_dep_context(paths, &snap.items);
-                    if coalesce_should_wake_early(snap.paused, eff_batch, &snap.items, &snap_leases)
-                    {
-                        break;
-                    }
-                }
-                coalesce_slept_secs += cw.elapsed().as_secs_f64();
+                coalesce_slept_secs +=
+                    wait_coalesce(repo, paths, &target_branch, &base_sha, cfg.queue.batch_size, wait_secs, eff_batch);
                 continue;
             }
             Phase1::Empty => break,
-            Phase1::Batch {
-                batch_number,
-                batch_items,
-            } => (batch_number, batch_items),
+            Phase1::Batch { batch_number, batch_items } => (batch_number, batch_items),
         };
 
         let mut stale_lease_hit = false;
         let allow_push = cfg.queue.push_policy != "approve" || opts.push;
         let mut quarantined_in_bisect: HashSet<String> = HashSet::new();
 
-        let mut impact_secs = pre_impact_secs;
-        let (item_paths_map, batch_impact_map) = if let Some(ref impact_cfg) = cfg.impact {
-            let mut pmap: HashMap<String, Vec<String>> = HashMap::with_capacity(batch_items.len());
-            let mut imap: HashMap<String, ItemImpact> = HashMap::with_capacity(batch_items.len());
-            let mut missing_changes: Vec<(String, Vec<String>)> = Vec::new();
-            let mut delta_start: Option<std::time::Instant> = None;
-
-            for it in &batch_items {
-                if let (Some(paths_changed), Some(imp)) =
-                    (pre_paths_map.remove(&it.id), pre_impact_map.remove(&it.id))
-                {
-                    pmap.insert(it.id.clone(), paths_changed);
-                    imap.insert(it.id.clone(), imp);
-                } else {
-                    if delta_start.is_none() {
-                        delta_start = Some(std::time::Instant::now());
-                        let _ = repo.prepare_warm_worktree(&wt_path, &base_sha);
-                    }
-                    let paths_changed = item_changed_paths(repo, &wt_path, &base_sha, it);
-                    pmap.insert(it.id.clone(), paths_changed.clone());
-                    missing_changes.push((it.id.clone(), paths_changed));
-                }
-            }
-            if !missing_changes.is_empty() {
-                imap.extend(analyze_batch(impact_cfg, &wt_path, &base_sha, &missing_changes));
-            }
-            if let Some(ds) = delta_start {
-                impact_secs += ds.elapsed().as_secs_f64();
-            }
-            let _ = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
-                for (id, imp) in &imap {
-                    if let Some(rec) = state.items.iter_mut().find(|i| &i.id == id) {
-                        rec.impact = Some(imp.summary());
-                    }
-                }
-                Ok(())
-            });
-            (pmap, imap)
-        } else {
-            (HashMap::new(), HashMap::new())
-        };
+        let (impact_secs, item_paths_map, batch_impact_map) = resolve_batch_impact(
+            repo,
+            paths,
+            &cfg,
+            &wt_path,
+            &target_branch,
+            &base_sha,
+            &batch_items,
+            pre_impact_secs,
+            &mut pre_paths_map,
+            &mut pre_impact_map,
+        );
         let (initial_verify_mode, initial_barrier_class, initial_targets_run) =
             summarize_batch_impact(&batch_items, cfg.impact.as_ref(), &batch_impact_map);
         let bisect_lease_ctx = wt::build_lease_dep_context(
@@ -427,8 +306,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             &load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size).items,
         );
 
-        // Phase 2 (NO StateLock held across slow git/build/test/push I/O!):
-        // Concurrent submits, pause/resume, and cancels proceed in milliseconds.
+        // Phase 2 (NO StateLock held across slow git/build/test/push I/O).
         let batch_started = std::time::Instant::now();
         let mut total_gate_secs = 0.0f64;
         let mut total_gate_retries = 0usize;
@@ -437,176 +315,26 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             cfg.queue.bisect_mode(),
             &|it| it.id.clone(),
             &mut |sub: &[QueueItem]| {
-                let dep_snapshot = load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size);
-                let lease_ctx = wt::build_lease_dep_context(paths, &dep_snapshot.items);
-                if !deps_respected(sub, &dep_snapshot, &lease_ctx, &quarantined_in_bisect) {
-                    // Hold, don't fail (StackOwnership.tla): a dependency was quarantined earlier in
-                    // this bisect. Deferred items return to Queued while siblings keep landing.
-                    return BatchCheck::Deferred;
-                }
-
-                let (trusted_cfg, _) = match load_trusted_config(
+                verify_and_land_sub_batch(
                     repo,
-                    Some(&base_sha),
-                    opts.config_override.as_deref(),
-                    opts.verify_cmd.as_deref(),
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return fail_simple(QuarantineReason::Unknown, "config", e.to_string(), &base_sha),
-                };
-
-                if let Err(e) = repo.prepare_warm_worktree(&wt_path, &base_sha) {
-                    return fail_simple(QuarantineReason::Unknown, "worktree", e.to_string(), &base_sha);
-                }
-
-                let mut candidate_sha = base_sha.clone();
-                for item in sub {
-                    match repo.apply_item(
-                        &wt_path,
-                        &item.sha,
-                        item.base_sha.as_deref(),
-                        &trusted_cfg.queue.strategy,
-                    ) {
-                        Ok(ApplyResult::Applied { head_sha, .. }) => candidate_sha = head_sha,
-                        Ok(ApplyResult::Conflict { files, stderr }) => {
-                            if sub.len() == 1 {
-                                quarantined_in_bisect.insert(item.id.clone());
-                            }
-                            let summary = if !files.is_empty() {
-                                format!("rebase conflict in {}", files.join(", "))
-                            } else if stderr.contains("stale base_sha") {
-                                stderr.clone()
-                            } else {
-                                "conflict during apply".into()
-                            };
-                            return BatchCheck::Failed(BatchFailDetail {
-                                reason: QuarantineReason::RebaseConflict,
-                                gate: "rebase".into(),
-                                exit_code: None,
-                                summary,
-                                tail: stderr,
-                                log_path: String::new(),
-                                base_sha: base_sha.clone(),
-                                failed_targets: Vec::new(),
-                                passed_targets: Vec::new(),
-                            });
-                        }
-                        Err(e) => {
-                            return fail_simple(QuarantineReason::RebaseConflict, "rebase", e.to_string(), &base_sha);
-                        }
-                    }
-                }
-
-                let changed = repo.changed_paths(&wt_path, &base_sha, &candidate_sha).unwrap_or_default();
-                let (verify_mode, scoped_targets_vec, full_targets_vec) =
-                    resolve_sub_gate_scope(sub, trusted_cfg.impact.as_ref(), &batch_impact_map);
-                let executor = match build_executor(&trusted_cfg.executor) {
-                    Ok(ex) => ex,
-                    Err(e) => return fail_simple(QuarantineReason::Unknown, "executor", e.to_string(), &base_sha),
-                };
-                let dag = match run_gates_with_executor(
-                    &trusted_cfg.gates,
-                    &wt_path,
-                    &paths.logs_dir,
-                    &paths.current_log,
-                    &GateRunContext {
-                        batch_number,
-                        changed_paths: &changed,
-                        verify_mode,
-                        scoped_targets: scoped_targets_vec.as_deref(),
-                        full_targets: full_targets_vec.as_deref(),
-                        base_sha: Some(&base_sha),
-                        candidate_sha: Some(&candidate_sha),
-                        trust_tier: TrustTier::Speculative,
-                    },
-                    executor.as_ref(),
-                ) {
-                    Ok(d) => {
-                        total_gate_secs += d.total_secs;
-                        total_gate_retries += d
-                            .results
-                            .iter()
-                            .map(|r| r.attempts.saturating_sub(1) as usize)
-                            .sum::<usize>();
-                        d
-                    }
-                    Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", format!("{e:#}"), &base_sha),
-                };
-
-                let gate_progress: Vec<GateProgress> = dag
-                    .results
-                    .iter()
-                    .map(|r| GateProgress {
-                        name: r.name.clone(),
-                        status: if r.skipped { "skipped" } else if r.passed { "passed" } else { "failed" }.into(),
-                        elapsed_secs: r.elapsed_secs.round() as u64,
-                    })
-                    .collect();
-                let _ = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
-                    if let Some(active) = state.active_batch.as_mut() {
-                        active.gates = gate_progress;
-                    }
-                    Ok(())
-                });
-
-                if !dag.passed {
-                    if sub.len() == 1 {
-                        quarantined_in_bisect.insert(sub[0].id.clone());
-                    }
-                    let fg = dag.failed_gate.unwrap();
-                    return BatchCheck::Failed(BatchFailDetail {
-                        reason: if fg.timed_out { QuarantineReason::Timeout } else { QuarantineReason::GateFailed },
-                        gate: fg.name,
-                        exit_code: fg.exit_code,
-                        summary: fg.summary,
-                        tail: fg.tail,
-                        log_path: fg.log_path.display().to_string(),
-                        base_sha: base_sha.clone(),
-                        failed_targets: fg.failed_targets,
-                        passed_targets: fg.passed_targets,
-                    });
-                }
-
-                if !allow_push {
-                    pending_approval = true;
-                    return BatchCheck::Aborted;
-                }
-
-                let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
-                match repo.atomic_push_and_cleanup(
+                    paths,
+                    opts,
                     &wt_path,
                     remote.as_deref(),
                     &target_branch,
-                    &base_sha,
-                    &candidate_sha,
-                    &del_refs,
-                    trusted_cfg.queue.sync_queue_refs(),
-                ) {
-                    Ok(PushOutcome::Pushed) => {
-                        let _ = update_state(paths, repo, &target_branch, &candidate_sha, cfg.queue.batch_size, |state| {
-                            record_landed(repo, paths, &trusted_cfg, &target_branch, batch_number, sub, &candidate_sha, dag.total_secs, state);
-                            Ok(())
-                        });
-                        for it in sub {
-                            let _ = wt::on_item_settled(
-                                repo,
-                                paths,
-                                &trusted_cfg,
-                                it,
-                                true,
-                                None,
-                                &candidate_sha,
-                            );
-                        }
-                        base_sha = candidate_sha;
-                        BatchCheck::PassedAndLanded
-                    }
-                    Ok(PushOutcome::StaleLease(_)) => {
-                        stale_lease_hit = true;
-                        BatchCheck::Aborted
-                    }
-                    Err(e) => fail_simple(QuarantineReason::Unknown, "push", e.to_string(), &base_sha),
-                }
+                    batch_number,
+                    allow_push,
+                    &cfg,
+                    &batch_impact_map,
+                    sub,
+                    &mut base_sha,
+                    &mut quarantined_in_bisect,
+                    &mut total_gate_secs,
+                    &mut total_gate_retries,
+                    &mut pending_approval,
+                    &mut stale_lease_hit,
+                    &mut cached_exec,
+                )
             },
             &mut |sub: &[QueueItem], fail: &BatchFailDetail| {
                 advise_split_by_impact(
@@ -619,64 +347,29 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             },
         );
 
-        // Phase 3 (short StateLock RMW): commit ONLY this batch's quarantined/remaining/stats
-        // deltas onto fresh state.json — preserving all concurrent submits, metadata, and pause state.
+        // Phase 3: commit quarantined/remaining/stats deltas and settle worktrees.
         total_calls += outcome.verify_calls;
         total_landed.extend(outcome.landed.iter().map(|i| i.id.clone()));
-        update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
-            for (it, detail) in &outcome.quarantined {
-                quarantine_item(repo, paths, &cfg, queue_remote.as_deref(), state, &it.id, detail)?;
-                total_quarantined.push(it.id.clone());
-            }
-            for it in outcome.remaining.iter().chain(outcome.deferred.iter()) {
-                if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
-                    if matches!(rec.state, ItemState::Testing) {
-                        rec.state = ItemState::Queued;
-                    }
-                }
-            }
-            if !outcome.quarantined.is_empty() {
-                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            } else if !outcome.landed.is_empty() {
-                state.consecutive_failures = 0;
-            }
-            state.last_bisect_tree = Some(outcome.tree.clone());
-            state.active_batch = None;
-            Ok(())
-        })?;
-
-        for (it, _) in &outcome.quarantined {
-            let _ = wt::on_item_settled(repo, paths, &cfg, it, false, Some(&it.id), &base_sha);
-        }
-
-        let conflicts = outcome
-            .quarantined
-            .iter()
-            .filter(|(_, detail)| matches!(detail.reason, QuarantineReason::RebaseConflict))
-            .count();
-        crate::engine::metrics::record(
-            &crate::engine::metrics::repo_metrics_path(&paths.root),
-            &crate::engine::metrics::MetricsEvent::Batch {
-                ts: crate::engine::metrics::now_unix(),
-                repo: repo.repo_name(),
-                batch_number,
-                batch_size: batch_items.len(),
-                landed: outcome.landed.len(),
-                quarantined: outcome.quarantined.len(),
-                conflicts,
-                bisects: usize::from(outcome.verify_calls > 1),
-                verify_secs: batch_started.elapsed().as_secs_f64(),
-                verify_mode: initial_verify_mode.to_string(),
-                barrier_class: initial_barrier_class.as_str().to_string(),
-                impact_secs,
-                gate_secs: total_gate_secs,
-                coalesce_secs: coalesce_slept_secs,
-                targets_run: initial_targets_run,
-                verify_calls: outcome.verify_calls,
-                scope_quarantines: outcome.scope_quarantines,
-                gate_retries: total_gate_retries,
-            },
-        );
+        settle_batch_outcome(
+            repo,
+            paths,
+            &cfg,
+            queue_remote.as_deref(),
+            &target_branch,
+            &base_sha,
+            batch_number,
+            &batch_items,
+            &outcome,
+            batch_started.elapsed().as_secs_f64(),
+            initial_verify_mode,
+            initial_barrier_class,
+            impact_secs,
+            total_gate_secs,
+            coalesce_slept_secs,
+            initial_targets_run,
+            total_gate_retries,
+            &mut total_quarantined,
+        )?;
         coalesce_slept_secs = 0.0;
 
         if stale_lease_hit {
@@ -699,6 +392,424 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         pending_approval,
         next_action: final_state.next_action(),
     })
+}
+
+enum Phase1 {
+    Paused(u64, String),
+    Coalesce { wait_secs: u64, eff_batch: usize },
+    Empty,
+    Batch { batch_number: u64, batch_items: Vec<QueueItem> },
+}
+
+fn pre_analyze_impact(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    wt_path: &std::path::Path,
+    target_branch: &str,
+    base_sha: &str,
+) -> (f64, HashMap<String, Vec<String>>, HashMap<String, ItemImpact>) {
+    let Some(impact_cfg) = cfg
+        .impact
+        .as_ref()
+        .filter(|c| c.schedule == ImpactScheduleMode::Auto)
+    else {
+        return (0.0, HashMap::new(), HashMap::new());
+    };
+    let snap = load_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size);
+    if snap.paused {
+        return (0.0, HashMap::new(), HashMap::new());
+    }
+    let snap_leases = wt::build_lease_dep_context(paths, &snap.items);
+    let preview = select_batch_with_leases(&snap.items, usize::MAX, &snap_leases);
+    if preview.batch.len() <= 1 {
+        return (0.0, HashMap::new(), HashMap::new());
+    }
+    let pre_start = std::time::Instant::now();
+    let _ = repo.prepare_warm_worktree(wt_path, base_sha);
+    let by_id: HashMap<&str, &QueueItem> =
+        snap.items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let candidates: Vec<&QueueItem> = preview
+        .batch
+        .iter()
+        .take(64)
+        .filter_map(|id| by_id.get(id.as_str()).copied())
+        .collect();
+    let mut pmap = HashMap::with_capacity(candidates.len());
+    let mut changes = Vec::with_capacity(candidates.len());
+    for it in candidates {
+        let paths_changed = item_changed_paths(repo, wt_path, base_sha, it);
+        pmap.insert(it.id.clone(), paths_changed.clone());
+        changes.push((it.id.clone(), paths_changed));
+    }
+    let imap = analyze_batch(impact_cfg, wt_path, base_sha, &changes);
+    (pre_start.elapsed().as_secs_f64(), pmap, imap)
+}
+
+fn select_plan(
+    cfg: &MqConfig,
+    state: &QueueState,
+    eff_batch: usize,
+    lease_ctx: &LeaseDepContext,
+    pre_impact_map: &HashMap<String, ItemImpact>,
+) -> crate::core::scheduler::SchedulePlan {
+    match cfg.impact.as_ref() {
+        Some(imp_cfg) if imp_cfg.schedule == ImpactScheduleMode::Auto && !pre_impact_map.is_empty() => {
+            let policy = ImpactSchedulePolicy {
+                fast_lane_max_targets: imp_cfg.fast_lane_max_targets,
+                max_defer_secs: imp_cfg.max_defer_secs,
+            };
+            select_batch_with_impact(
+                &state.items,
+                eff_batch,
+                lease_ctx,
+                pre_impact_map,
+                &policy,
+                now_unix(),
+            )
+        }
+        _ => select_batch_with_leases(&state.items, eff_batch, lease_ctx),
+    }
+}
+
+fn wait_coalesce(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    target_branch: &str,
+    base_sha: &str,
+    batch_size: usize,
+    wait_secs: u64,
+    eff_batch: usize,
+) -> f64 {
+    let cw = std::time::Instant::now();
+    let deadline = cw + std::time::Duration::from_secs(wait_secs);
+    while std::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(rem.min(std::time::Duration::from_millis(250)));
+        let snap = load_state(paths, repo, target_branch, base_sha, batch_size);
+        let snap_leases = wt::build_lease_dep_context(paths, &snap.items);
+        if coalesce_should_wake_early(snap.paused, eff_batch, &snap.items, &snap_leases) {
+            break;
+        }
+    }
+    cw.elapsed().as_secs_f64()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_batch_impact(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    wt_path: &std::path::Path,
+    target_branch: &str,
+    base_sha: &str,
+    batch_items: &[QueueItem],
+    pre_impact_secs: f64,
+    pre_paths_map: &mut HashMap<String, Vec<String>>,
+    pre_impact_map: &mut HashMap<String, ItemImpact>,
+) -> (f64, HashMap<String, Vec<String>>, HashMap<String, ItemImpact>) {
+    let Some(ref impact_cfg) = cfg.impact else {
+        return (pre_impact_secs, HashMap::new(), HashMap::new());
+    };
+    let mut impact_secs = pre_impact_secs;
+    let mut pmap: HashMap<String, Vec<String>> = HashMap::with_capacity(batch_items.len());
+    let mut imap: HashMap<String, ItemImpact> = HashMap::with_capacity(batch_items.len());
+    let mut missing_changes: Vec<(String, Vec<String>)> = Vec::new();
+    let mut delta_start: Option<std::time::Instant> = None;
+
+    for it in batch_items {
+        if let (Some(paths_changed), Some(imp)) =
+            (pre_paths_map.remove(&it.id), pre_impact_map.remove(&it.id))
+        {
+            pmap.insert(it.id.clone(), paths_changed);
+            imap.insert(it.id.clone(), imp);
+        } else {
+            if delta_start.is_none() {
+                delta_start = Some(std::time::Instant::now());
+                let _ = repo.prepare_warm_worktree(wt_path, base_sha);
+            }
+            let paths_changed = item_changed_paths(repo, wt_path, base_sha, it);
+            pmap.insert(it.id.clone(), paths_changed.clone());
+            missing_changes.push((it.id.clone(), paths_changed));
+        }
+    }
+    if !missing_changes.is_empty() {
+        imap.extend(analyze_batch(impact_cfg, wt_path, base_sha, &missing_changes));
+    }
+    if let Some(ds) = delta_start {
+        impact_secs += ds.elapsed().as_secs_f64();
+    }
+    let _ = update_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size, |state| {
+        for (id, imp) in &imap {
+            if let Some(rec) = state.items.iter_mut().find(|i| &i.id == id) {
+                rec.impact = Some(imp.summary());
+            }
+        }
+        Ok(())
+    });
+    (impact_secs, pmap, imap)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_and_land_sub_batch(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    opts: &DrainOptions,
+    wt_path: &std::path::Path,
+    remote: Option<&str>,
+    target_branch: &str,
+    batch_number: u64,
+    allow_push: bool,
+    cfg: &MqConfig,
+    batch_impact_map: &HashMap<String, ItemImpact>,
+    sub: &[QueueItem],
+    base_sha: &mut String,
+    quarantined_in_bisect: &mut HashSet<String>,
+    total_gate_secs: &mut f64,
+    total_gate_retries: &mut usize,
+    pending_approval: &mut bool,
+    stale_lease_hit: &mut bool,
+    cached_exec: &mut Option<(String, MqConfig, Box<dyn GateExecutor>)>,
+) -> BatchCheck<BatchFailDetail> {
+    let dep_snapshot = load_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size);
+    let lease_ctx = wt::build_lease_dep_context(paths, &dep_snapshot.items);
+    if !deps_respected(sub, &dep_snapshot, &lease_ctx, quarantined_in_bisect) {
+        return BatchCheck::Deferred;
+    }
+
+    // Cache trusted config + executor per base_sha so bisect probes avoid repeated git show/toml parse.
+    if !cached_exec.as_ref().is_some_and(|(sha, _, _)| sha == base_sha) {
+        let (trusted_cfg, _) = match load_trusted_config(
+            repo,
+            Some(base_sha),
+            opts.config_override.as_deref(),
+            opts.verify_cmd.as_deref(),
+        ) {
+            Ok(v) => v,
+            Err(e) => return fail_simple(QuarantineReason::Unknown, "config", e.to_string(), base_sha),
+        };
+        let executor = match build_executor(&trusted_cfg.executor) {
+            Ok(ex) => ex,
+            Err(e) => {
+                return fail_simple(QuarantineReason::Unknown, "executor", e.to_string(), base_sha);
+            }
+        };
+        *cached_exec = Some((base_sha.clone(), trusted_cfg, executor));
+    }
+    let Some((_, trusted_cfg, executor)) = cached_exec.as_ref() else {
+        return fail_simple(QuarantineReason::Unknown, "executor", "missing executor cache".into(), base_sha);
+    };
+
+    if let Err(e) = repo.prepare_warm_worktree(wt_path, base_sha) {
+        return fail_simple(QuarantineReason::Unknown, "worktree", e.to_string(), base_sha);
+    }
+
+    let mut candidate_sha = base_sha.clone();
+    for item in sub {
+        match repo.apply_item(wt_path, &item.sha, item.base_sha.as_deref(), &trusted_cfg.queue.strategy) {
+            Ok(ApplyResult::Applied { head_sha, .. }) => candidate_sha = head_sha,
+            Ok(ApplyResult::Conflict { files, stderr }) => {
+                if sub.len() == 1 {
+                    quarantined_in_bisect.insert(item.id.clone());
+                }
+                let summary = if !files.is_empty() {
+                    format!("rebase conflict in {}", files.join(", "))
+                } else if stderr.contains("stale base_sha") {
+                    stderr.clone()
+                } else {
+                    "conflict during apply".into()
+                };
+                return BatchCheck::Failed(BatchFailDetail {
+                    reason: QuarantineReason::RebaseConflict,
+                    gate: "rebase".into(),
+                    exit_code: None,
+                    summary,
+                    tail: stderr,
+                    log_path: String::new(),
+                    base_sha: base_sha.clone(),
+                    failed_targets: Vec::new(),
+                    passed_targets: Vec::new(),
+                });
+            }
+            Err(e) => return fail_simple(QuarantineReason::RebaseConflict, "rebase", e.to_string(), base_sha),
+        }
+    }
+
+    let changed = repo.changed_paths(wt_path, base_sha, &candidate_sha).unwrap_or_default();
+    let (verify_mode, scoped_targets_vec, full_targets_vec) =
+        resolve_sub_gate_scope(sub, trusted_cfg.impact.as_ref(), batch_impact_map);
+    let dag = match run_gates(
+        &trusted_cfg.gates,
+        wt_path,
+        &paths.logs_dir,
+        &paths.current_log,
+        &GateRunContext {
+            batch_number,
+            changed_paths: &changed,
+            verify_mode,
+            scoped_targets: scoped_targets_vec.as_deref(),
+            full_targets: full_targets_vec.as_deref(),
+            base_sha: Some(base_sha),
+            candidate_sha: Some(&candidate_sha),
+            trust_tier: TrustTier::Speculative,
+        },
+        executor.as_ref(),
+    ) {
+        Ok(d) => {
+            *total_gate_secs += d.total_secs;
+            *total_gate_retries += d
+                .results
+                .iter()
+                .map(|r| r.attempts.saturating_sub(1) as usize)
+                .sum::<usize>();
+            d
+        }
+        Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", format!("{e:#}"), base_sha),
+    };
+
+    let gate_progress: Vec<GateProgress> = dag
+        .results
+        .iter()
+        .map(|r| GateProgress {
+            name: r.name.clone(),
+            status: if r.skipped { "skipped" } else if r.passed { "passed" } else { "failed" }.into(),
+            elapsed_secs: r.elapsed_secs.round() as u64,
+        })
+        .collect();
+    let _ = update_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size, |state| {
+        if let Some(active) = state.active_batch.as_mut() {
+            active.gates = gate_progress;
+        }
+        Ok(())
+    });
+
+    if let DagVerdict::Failed(fg) = dag.verdict {
+        if sub.len() == 1 {
+            quarantined_in_bisect.insert(sub[0].id.clone());
+        }
+        return BatchCheck::Failed(BatchFailDetail {
+            reason: if fg.timed_out { QuarantineReason::Timeout } else { QuarantineReason::GateFailed },
+            gate: fg.name,
+            exit_code: fg.exit_code,
+            summary: fg.summary,
+            tail: fg.tail,
+            log_path: fg.log_path.display().to_string(),
+            base_sha: base_sha.clone(),
+            failed_targets: fg.failed_targets,
+            passed_targets: fg.passed_targets,
+        });
+    }
+
+    if !allow_push {
+        *pending_approval = true;
+        return BatchCheck::Aborted;
+    }
+
+    let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
+    match repo.atomic_push_and_cleanup(
+        wt_path,
+        remote,
+        target_branch,
+        base_sha,
+        &candidate_sha,
+        &del_refs,
+        trusted_cfg.queue.sync_queue_refs(),
+    ) {
+        Ok(PushOutcome::Pushed) => {
+            let _ = update_state(paths, repo, target_branch, &candidate_sha, cfg.queue.batch_size, |state| {
+                record_landed(repo, paths, trusted_cfg, target_branch, batch_number, sub, &candidate_sha, dag.total_secs, state);
+                Ok(())
+            });
+            for it in sub {
+                let _ = wt::on_item_settled(repo, paths, trusted_cfg, it, true, None, &candidate_sha);
+            }
+            *base_sha = candidate_sha;
+            BatchCheck::PassedAndLanded
+        }
+        Ok(PushOutcome::StaleLease(_)) => {
+            *stale_lease_hit = true;
+            BatchCheck::Aborted
+        }
+        Err(e) => fail_simple(QuarantineReason::Unknown, "push", e.to_string(), base_sha),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_batch_outcome(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    queue_remote: Option<&str>,
+    target_branch: &str,
+    base_sha: &str,
+    batch_number: u64,
+    batch_items: &[QueueItem],
+    outcome: &crate::core::bisect::BisectOutcome<QueueItem, BatchFailDetail>,
+    verify_secs: f64,
+    initial_verify_mode: &str,
+    initial_barrier_class: BarrierClass,
+    impact_secs: f64,
+    total_gate_secs: f64,
+    coalesce_slept_secs: f64,
+    initial_targets_run: usize,
+    total_gate_retries: usize,
+    total_quarantined: &mut Vec<String>,
+) -> Result<()> {
+    update_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size, |state| {
+        for (it, detail) in &outcome.quarantined {
+            quarantine_item(repo, paths, cfg, queue_remote, state, &it.id, detail)?;
+            total_quarantined.push(it.id.clone());
+        }
+        for it in outcome.remaining.iter().chain(outcome.deferred.iter()) {
+            if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
+                if matches!(rec.state, ItemState::Testing) {
+                    rec.state = ItemState::Queued;
+                }
+            }
+        }
+        if !outcome.quarantined.is_empty() {
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        } else if !outcome.landed.is_empty() {
+            state.consecutive_failures = 0;
+        }
+        state.last_bisect_tree = Some(outcome.tree.clone());
+        state.active_batch = None;
+        Ok(())
+    })?;
+
+    for (it, _) in &outcome.quarantined {
+        let _ = wt::on_item_settled(repo, paths, cfg, it, false, Some(&it.id), base_sha);
+    }
+
+    let conflicts = outcome
+        .quarantined
+        .iter()
+        .filter(|(_, detail)| matches!(detail.reason, QuarantineReason::RebaseConflict))
+        .count();
+    crate::engine::metrics::record(
+        &crate::engine::metrics::repo_metrics_path(&paths.root),
+        &crate::engine::metrics::MetricsEvent::Batch {
+            ts: now_unix(),
+            repo: repo.repo_name(),
+            batch_number,
+            batch_size: batch_items.len(),
+            landed: outcome.landed.len(),
+            quarantined: outcome.quarantined.len(),
+            conflicts,
+            bisects: usize::from(outcome.verify_calls > 1),
+            verify_secs,
+            verify_mode: initial_verify_mode.to_string(),
+            barrier_class: initial_barrier_class.as_str().to_string(),
+            impact_secs,
+            gate_secs: total_gate_secs,
+            coalesce_secs: coalesce_slept_secs,
+            targets_run: initial_targets_run,
+            verify_calls: outcome.verify_calls,
+            scope_quarantines: outcome.scope_quarantines,
+            gate_retries: total_gate_retries,
+        },
+    );
+    Ok(())
 }
 
 fn resolve_worktree_path(opts: &DrainOptions, cfg: &MqConfig, paths: &MqPaths) -> PathBuf {

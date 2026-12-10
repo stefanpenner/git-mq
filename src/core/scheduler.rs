@@ -110,12 +110,11 @@ pub fn coalesce_should_wake_early(
     if plan.batch.is_empty() || plan.ready_count >= eff_batch.max(1) {
         return true;
     }
-    plan.batch.iter().any(|id| {
-        items
-            .iter()
-            .find(|it| &it.id == id)
-            .is_some_and(|it| it.priority > Priority::Normal)
-    })
+    let by_id: HashMap<&str, Priority> =
+        items.iter().map(|it| (it.id.as_str(), it.priority)).collect();
+    plan.batch
+        .iter()
+        .any(|id| by_id.get(id.as_str()).is_some_and(|p| *p > Priority::Normal))
 }
 
 /// Resolution context mapping workspace/lease names in `after` to live queue items or lease states.

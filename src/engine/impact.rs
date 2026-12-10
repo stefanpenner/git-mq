@@ -3,12 +3,11 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use crate::engine::config::ImpactConfig;
+use crate::engine::proc::{run_isolated, run_json_plugin};
 
 /// Scope classification for a single commit/item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -273,22 +272,8 @@ fn run_external_cmd(
             })
             .collect(),
     };
-    let payload = serde_json::to_vec(&req)?;
-    let out = if cfg!(windows) {
-        exec_with_timeout("cmd", &["/C", cmd], worktree, timeout_secs, Some(&payload))?
-    } else {
-        exec_with_timeout("sh", &["-c", cmd], worktree, timeout_secs, Some(&payload))?
-    };
-
-    if out.timed_out {
-        bail!("timed out after {}s", timeout_secs);
-    }
-    if out.code != Some(0) {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("exit {:?}: {}", out.code, err);
-    }
-    let resp: ImpactResponse =
-        serde_json::from_slice(&out.stdout).context("invalid impact JSON response")?;
+    let stem = std::env::temp_dir().join(format!("git-mq-impact-{}", std::process::id()));
+    let resp: ImpactResponse = run_json_plugin(cmd, worktree, &stem, timeout_secs, &req)?;
     if resp.schema_version != 1 {
         bail!("unsupported impact schema_version {}", resp.schema_version);
     }
@@ -649,22 +634,31 @@ fn nearest_nonroot_pkg(worktree: &Path, rel: &str) -> Option<String> {
     None
 }
 
-fn query_labels(bazel: &str, worktree: &Path, timeout: u64, expr: &str) -> Result<HashSet<String>> {
-    let out = exec_with_timeout(
-        bazel,
-        &["query", "--noshow_progress", expr],
-        worktree,
-        timeout,
-        None,
-    )?;
+fn run_bazel_cmd(
+    bazel: &str,
+    worktree: &Path,
+    timeout: u64,
+    args: &[&str],
+) -> Result<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    let mut cmd = Command::new(bazel);
+    cmd.args(args).current_dir(worktree);
+    let stem = std::env::temp_dir().join(format!("git-mq-bazel-{}", std::process::id()));
+    let out = run_isolated(&mut cmd, &stem, None, timeout, false)
+        .with_context(|| format!("failed spawning '{bazel}'"))?;
     if out.timed_out {
-        bail!("bazel query timed out after {timeout}s: {expr}");
+        bail!("bazel query timed out after {timeout}s: {}", args.join(" "));
     }
-    if out.code != Some(0) {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("bazel query `{expr}` failed (exit {:?}): {err}", out.code);
+    Ok((out.exit_code, out.stdout, out.stderr))
+}
+
+fn query_labels(bazel: &str, worktree: &Path, timeout: u64, expr: &str) -> Result<HashSet<String>> {
+    let (code, stdout, stderr) =
+        run_bazel_cmd(bazel, worktree, timeout, &["query", "--noshow_progress", expr])?;
+    if code != Some(0) {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
+        bail!("bazel query `{expr}` failed (exit {:?}): {err}", code);
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     Ok(text
         .lines()
         .map(str::trim)
@@ -679,20 +673,12 @@ fn query_labels_allow_missing(
     timeout: u64,
     expr: &str,
 ) -> Result<Result<Vec<String>, ()>> {
-    let out = exec_with_timeout(
-        bazel,
-        &["query", "--noshow_progress", expr],
-        worktree,
-        timeout,
-        None,
-    )?;
-    if out.timed_out {
-        bail!("bazel query timed out after {timeout}s: {expr}");
-    }
-    if out.code != Some(0) {
+    let (code, stdout, _stderr) =
+        run_bazel_cmd(bazel, worktree, timeout, &["query", "--noshow_progress", expr])?;
+    if code != Some(0) {
         return Ok(Err(()));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let labels: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -708,21 +694,17 @@ fn run_bazel_label_kind_query(
     timeout: u64,
     expr: &str,
 ) -> Result<Vec<(String, String)>> {
-    let res = exec_with_timeout(
+    let (code, stdout, stderr) = run_bazel_cmd(
         bazel,
-        &["query", "--noshow_progress", "--output=label_kind", expr],
         worktree,
         timeout,
-        None,
+        &["query", "--noshow_progress", "--output=label_kind", expr],
     )?;
-    if res.timed_out {
-        bail!("bazel query timed out after {timeout}s: {expr}");
+    if code != Some(0) {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
+        bail!("bazel query `{expr}` failed (exit {:?}): {err}", code);
     }
-    if res.code != Some(0) {
-        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
-        bail!("bazel query `{expr}` failed (exit {:?}): {err}", res.code);
-    }
-    let text = String::from_utf8_lossy(&res.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -738,115 +720,6 @@ fn run_bazel_label_kind_query(
         }
     }
     Ok(out)
-}
-
-struct CmdOutput {
-    code: Option<i32>,
-    timed_out: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-fn exec_with_timeout(
-    program: &str,
-    args: &[&str],
-    worktree: &Path,
-    timeout_secs: u64,
-    stdin_bytes: Option<&[u8]>,
-) -> Result<CmdOutput> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(worktree)
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to spawn '{program}'"))?;
-
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(bytes);
-        }
-    }
-
-    let stdout_handle = child.stdout.take().map(|mut r| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut r| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-    let mut timed_out = false;
-    let mut exit_code = None;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            exit_code = status.code();
-            break;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            kill_group(&mut child);
-            let _ = child.wait();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    Ok(CmdOutput {
-        code: exit_code,
-        timed_out,
-        stdout,
-        stderr,
-    })
-}
-
-#[cfg(unix)]
-fn kill_group(child: &mut std::process::Child) {
-    let pgid = child.id() as libc::pid_t;
-    unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
-    }
-    std::thread::sleep(Duration::from_millis(100));
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group(child: &mut std::process::Child) {
-    let _ = child.kill();
 }
 
 #[cfg(test)]

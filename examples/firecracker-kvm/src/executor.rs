@@ -1,7 +1,6 @@
 use anyhow::{bail, Result};
 use git_mq::engine::executor::{
-    ExecAttestation, ExecutorRequestV1, ExecutorResponseV1, GateExecOutput, GateExecRequest,
-    GateExecutor, TrustTier,
+    ExecAttestation, ExecutorRequestV1, ExecutorResponseV1, GateExecutor, TrustTier,
 };
 use std::path::Path;
 use std::process::Command;
@@ -26,20 +25,12 @@ impl GateExecutor for FirecrackerVsockExecutor {
     }
 
     #[cfg(unix)]
-    fn execute(&self, req: &GateExecRequest<'_>) -> Result<GateExecOutput> {
-        let wire_req = ExecutorRequestV1::from_gate_request(req);
-        let resp = execute_executor_request_v1(&self.cfg, &wire_req)?;
-        Ok(GateExecOutput {
-            exit_code: resp.exit_code,
-            timed_out: resp.timed_out,
-            output: resp.output.into_bytes(),
-            summary_bytes: resp.summary_json.map(String::into_bytes),
-            attestation: resp.attestation,
-        })
+    fn execute(&self, req: &ExecutorRequestV1) -> Result<ExecutorResponseV1> {
+        execute_executor_request_v1(&self.cfg, req)
     }
 
     #[cfg(not(unix))]
-    fn execute(&self, _req: &GateExecRequest<'_>) -> Result<GateExecOutput> {
+    fn execute(&self, _req: &ExecutorRequestV1) -> Result<ExecutorResponseV1> {
         bail!("firecracker_vsock executor requires a Unix host with AF_UNIX sockets")
     }
 }

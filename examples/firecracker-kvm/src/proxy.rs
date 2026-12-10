@@ -120,13 +120,8 @@ fn handle_rbe_proxy_conn(
     }
     let _ = client.set_read_timeout(None);
 
+    const READ_BUF_BYTES: usize = 8192;
     let overlap_cap = AC_UPDATE_NEEDLE_LEN.saturating_sub(1);
-    let initial_tail = if inspect_writes && overlap_cap > 0 {
-        let start = first_chunk.len().saturating_sub(overlap_cap);
-        first_chunk[start..].to_vec()
-    } else {
-        Vec::new()
-    };
 
     let Ok(mut client_r) = client.try_clone() else {
         return;
@@ -134,31 +129,38 @@ fn handle_rbe_proxy_conn(
     let Ok(mut upstream_w) = upstream.try_clone() else {
         return;
     };
+    // Pre-allocate a single reusable overlap+read scratch buffer (zero per-chunk allocs in hot loop).
+    let mut scratch = vec![0u8; overlap_cap + READ_BUF_BYTES];
+    let mut overlap_len = if inspect_writes && overlap_cap > 0 {
+        let start = first_chunk.len().saturating_sub(overlap_cap);
+        let len = first_chunk.len() - start;
+        scratch[..len].copy_from_slice(&first_chunk[start..]);
+        len
+    } else {
+        0
+    };
+
     std::thread::scope(|s| {
         let t1 = s.spawn(move || {
-            let mut overlap = initial_tail;
-            let mut buf = [0u8; 8192];
-            while let Ok(n) = client_r.read(&mut buf) {
+            while let Ok(n) = client_r.read(&mut scratch[overlap_len..overlap_len + READ_BUF_BYTES])
+            {
                 if n == 0 {
                     break;
                 }
-                let chunk = &buf[..n];
-                if inspect_writes {
-                    let mut combined = Vec::with_capacity(overlap.len() + chunk.len());
-                    combined.extend_from_slice(&overlap);
-                    combined.extend_from_slice(chunk);
-                    if payload_contains_ac_update(&combined) {
-                        blocked_ac_writes.fetch_add(1, Ordering::Relaxed);
-                        let _ = upstream_w.shutdown(Shutdown::Both);
-                        let _ = client_r.shutdown(Shutdown::Both);
-                        return;
-                    }
-                    let tail_len = combined.len().min(overlap_cap);
-                    overlap.clear();
-                    overlap.extend_from_slice(&combined[combined.len() - tail_len..]);
+                let total = overlap_len + n;
+                if inspect_writes && payload_contains_ac_update(&scratch[..total]) {
+                    blocked_ac_writes.fetch_add(1, Ordering::Relaxed);
+                    let _ = upstream_w.shutdown(Shutdown::Both);
+                    let _ = client_r.shutdown(Shutdown::Both);
+                    return;
                 }
-                if upstream_w.write_all(chunk).is_err() {
+                if upstream_w.write_all(&scratch[overlap_len..total]).is_err() {
                     break;
+                }
+                if inspect_writes && overlap_cap > 0 {
+                    let tail_len = total.min(overlap_cap);
+                    scratch.copy_within(total - tail_len..total, 0);
+                    overlap_len = tail_len;
                 }
             }
             let _ = upstream_w.shutdown(Shutdown::Write);

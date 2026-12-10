@@ -6,12 +6,10 @@ use std::time::{Duration, Instant};
 use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs, WtAction};
 use crate::core::failure::CARD_KIND_ABANDONED_WORKTREE;
 use crate::core::state::{ItemState, Priority};
-use crate::engine::config::{load_trusted_config, load_trusted_target_config, render_default_config};
-use crate::engine::daemon::{
-    blocked_items, cancel_item_cascade, claim_failure, reap_expired_owners, detect_inflight_overlaps, has_active_claim, latest_target_sha,
-    load_failures, load_state, maybe_spawn_auto_drain, now_unix, retry_item, run_daemon_loop,
-    set_queue_paused, submit_item, sync_worktree, PreflightConflictError, SubmitOptions,
+use crate::engine::claim::{
+    blocked_items, claim_failure, has_active_claim, reap_expired_owners,
 };
+use crate::engine::config::{load_trusted_config, load_trusted_target_config, render_default_config};
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
 use crate::engine::fixer::{run_detached_fixer, run_fix, FixOptions, WatchGuard};
 use crate::engine::git::GitRepo;
@@ -22,7 +20,13 @@ use crate::engine::hook::{
 };
 use crate::engine::impact::{analyze_batch, overlap_detail, ItemImpact};
 use crate::engine::lock::{DrainLock, MqPaths};
-use crate::engine::metrics::{self, MetricsEvent};
+use crate::engine::metrics::{self, now_unix, MetricsEvent};
+use crate::engine::queue::{
+    cancel_item, detect_inflight_overlaps, maybe_spawn_auto_drain, retry_item, submit_item,
+    PreflightConflictError, SubmitOptions,
+};
+use crate::engine::store::{load_failures, load_state, set_queue_paused};
+use crate::engine::sync::{latest_target_sha, run_daemon_loop, sync_worktree};
 use crate::engine::wt::{
     self, format_dag_human, wt_adopt_scan, wt_adopt_single, wt_dag, wt_new, wt_renew, wt_rm,
     WtNewOptions,
@@ -90,7 +94,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             Ok(0)
         }
         Command::Cancel { id, local_only } => {
-            let (item, cascaded) = cancel_item_cascade(&repo, &paths, &id, local_only)?;
+            let (item, cascaded) = cancel_item(&repo, &paths, &id, local_only)?;
             let mut payload = serde_json::to_value(&item)?;
             payload["cascaded"] = serde_json::json!(cascaded);
             emit(&payload, json, || {

@@ -1,0 +1,841 @@
+use anyhow::{anyhow, bail, Context, Result};
+use std::fs::{self, OpenOptions};
+use std::process::{Command, Stdio};
+
+use crate::core::failure::{FailureReport, CARD_KIND_QUARANTINED};
+use crate::core::scheduler::unlanded_descendants;
+use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
+use crate::engine::config::{load_trusted_config, load_trusted_target_config, MqConfig};
+use crate::engine::drain::{effective_queue_remote, effective_remote, BatchFailDetail};
+use crate::engine::git::{GitRepo, PreflightResult};
+use crate::engine::lock::{write_atomic, DrainLock, MqPaths};
+use crate::engine::metrics::now_unix;
+use crate::engine::store::{append_event, load_state, update_state};
+use crate::engine::sync::{latest_target_sha, run_hook, run_hook_envs};
+use crate::engine::wt;
+
+/// Options for `git mq submit`.
+#[derive(Debug, Clone)]
+pub struct SubmitOptions {
+    pub branch: Option<String>,
+    pub name: Option<String>,
+    pub priority: Priority,
+    pub after: Vec<String>,
+    pub replaces: Option<String>,
+    pub owner: Option<String>,
+    pub session: Option<String>,
+    pub local_only: bool,
+    pub allow_dirty: bool,
+    pub no_preflight: bool,
+    pub register_watcher_pid: Option<u32>,
+}
+
+/// Structured error returned when `git mq submit` rejects a conflicting branch during preflight.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
+#[error(
+    "preflight merge conflict against {target_branch} in {}: {next_action}",
+    conflicted_files.join(", ")
+)]
+pub struct PreflightConflictError {
+    pub target_branch: String,
+    pub target_sha: String,
+    pub conflicted_files: Vec<String>,
+    pub next_action: String,
+}
+
+/// Advisory warning when a submitted commit edits files also touched by an in-flight item.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OverlapWarning {
+    pub item_id: String,
+    pub state: String,
+    pub files: Vec<String>,
+}
+
+/// Check if `item` edits any files touched by other active `Queued` or `Testing` items.
+pub fn detect_inflight_overlaps(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    target_branch: &str,
+    batch_size: usize,
+    item: &QueueItem,
+) -> Vec<OverlapWarning> {
+    use std::collections::BTreeSet;
+
+    let state = load_state(paths, repo, target_branch, "", batch_size);
+    let my_base = item
+        .base_sha
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!state.target_sha.is_empty()).then_some(state.target_sha.as_str()));
+    let my_files: BTreeSet<String> = repo
+        .changed_files_between(my_base, &item.sha)
+        .into_iter()
+        .collect();
+    if my_files.is_empty() {
+        return Vec::new();
+    }
+
+    let mut warnings = Vec::new();
+    for other in &state.items {
+        if other.id == item.id || item.after.contains(&other.id) {
+            continue;
+        }
+        let state_label = match other.state {
+            ItemState::Queued => "queued",
+            ItemState::Testing => "testing",
+            _ => continue,
+        };
+        let other_base = other
+            .base_sha
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!state.target_sha.is_empty()).then_some(state.target_sha.as_str()));
+        let shared: Vec<String> = repo
+            .changed_files_between(other_base, &other.sha)
+            .into_iter()
+            .filter(|f| my_files.contains(f))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !shared.is_empty() {
+            warnings.push(OverlapWarning {
+                item_id: other.id.clone(),
+                state: state_label.into(),
+                files: shared,
+            });
+        }
+    }
+    warnings
+}
+
+/// Enqueue a commit (default HEAD) into `refs/mq/queue/<id>` and `state.json`.
+pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Result<QueueItem> {
+    paths.ensure_dirs()?;
+    let (cfg, _, target_remote, target_branch) =
+        load_trusted_target_config(repo, opts.local_only)?;
+
+    if !opts.allow_dirty && !repo.is_worktree_clean()? {
+        bail!("working tree has uncommitted changes (commit first or pass --allow-dirty)");
+    }
+
+    let spec = opts.branch.as_deref().unwrap_or("HEAD");
+    let sha = repo
+        .rev_parse(spec)
+        .with_context(|| format!("cannot resolve branch/commit '{spec}'"))?;
+    let branch_name = match &opts.branch {
+        Some(b) => b.clone(),
+        None => repo.current_branch().unwrap_or_else(|_| "HEAD".into()),
+    };
+
+    // If running inside a managed leased worktree, validate base ancestry + linearity and inherit metadata.
+    let leased_meta = wt::prepare_leased_submit(repo, paths, &sha, opts.branch.as_deref())?;
+
+    let mut effective_after: Vec<String> = Vec::new();
+    if let Some(ref meta) = leased_meta {
+        for dep in &meta.deps {
+            if !effective_after.contains(dep) {
+                effective_after.push(dep.clone());
+            }
+        }
+    }
+    for dep in &opts.after {
+        if !effective_after.contains(dep) {
+            effective_after.push(dep.clone());
+        }
+    }
+
+    let queue_remote = effective_queue_remote(repo, &cfg, opts.local_only);
+    let target_sha = latest_target_sha(repo, target_remote.as_deref(), &target_branch);
+
+    // Pure-Git ~50 ms conflict preflight when there are no unlanded --after dependencies.
+    if !opts.no_preflight
+        && !target_sha.is_empty()
+        && !has_unlanded_deps(repo, paths, &target_branch, cfg.queue.batch_size, &effective_after)
+    {
+        if let PreflightResult::Conflict { files } = repo.preflight_merge_clean(
+            &target_sha,
+            &sha,
+            leased_meta.as_ref().map(|m| m.base_sha.as_str()),
+        )? {
+            return Err(anyhow::Error::new(PreflightConflictError {
+                next_action: format!(
+                    "Run git mq sync to rebase onto {target_branch} and resolve conflicts"
+                ),
+                target_branch,
+                target_sha,
+                conflicted_files: files,
+            }));
+        }
+    }
+
+    let raw_slug = opts.name.clone().unwrap_or_else(|| {
+        if let Some(ref meta) = leased_meta {
+            meta.lease_name.clone()
+        } else if branch_name == "HEAD" {
+            format!("commit-{}", &sha[..8.min(sha.len())])
+        } else {
+            branch_name.clone()
+        }
+    });
+    let slug = sanitize_slug(&raw_slug);
+    let short_sha = &sha[..8.min(sha.len())];
+    let ts = now_unix();
+    let id = format!("{slug}-{short_sha}");
+    let ref_name = format!("{}{id}", cfg.queue.normalized_ref_prefix());
+
+    if !cfg.hooks.pre_submit.trim().is_empty() {
+        run_hook(&cfg.hooks.pre_submit, repo.root(), "MQ_SUBMIT_SHA", &sha)?;
+    }
+
+    repo.publish_queue_ref(queue_remote.as_deref(), &ref_name, &sha)?;
+
+    let effective_replaces = opts
+        .replaces
+        .clone()
+        .or_else(|| leased_meta.as_ref().and_then(|m| m.replaces_failure_id.clone()));
+
+    let effective_owner = opts
+        .owner
+        .clone()
+        .or_else(|| leased_meta.as_ref().and_then(|m| m.owner.clone()));
+    let effective_session = opts
+        .session
+        .clone()
+        .or_else(|| leased_meta.as_ref().and_then(|m| m.session.clone()));
+
+    let item = QueueItem {
+        id: id.clone(),
+        slug: slug.clone(),
+        sha: sha.clone(),
+        branch: branch_name,
+        ref_name,
+        priority: opts.priority,
+        after: effective_after,
+        submitted_at: ts,
+        state: ItemState::Queued,
+        landed_sha: None,
+        finished_at: None,
+        verify_secs: None,
+        failure_summary: None,
+        repro_cmd: None,
+        submitted_by: effective_owner,
+        session: effective_session,
+        base_sha: leased_meta.as_ref().map(|m| m.base_sha.clone()),
+        lease_id: leased_meta.as_ref().map(|m| m.lease_name.clone()),
+        title: repo.commit_title_and_body(&sha).0,
+        impact: None,
+        owner: None,
+        owner_expires_at: None,
+        owner_transfers: 0,
+    };
+
+    // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.
+    let new_ref_name = item.ref_name.clone();
+    let mut reaped_on_replace: Vec<QueueItem> = Vec::new();
+    if let Err(err) = update_state(
+        paths,
+        repo,
+        &target_branch,
+        &target_sha,
+        cfg.queue.batch_size,
+        |state| {
+            if let Some(ref old_id) = effective_replaces {
+                let now = now_unix();
+                let old_snapshot = state.items.iter().find(|i| i.id == *old_id).cloned();
+                if let Some(ref old_item) = old_snapshot {
+                    if matches!(old_item.state, ItemState::Testing) {
+                        bail!(
+                            "item '{old_id}' is currently testing in an active batch; wait for completion before replacing"
+                        );
+                    }
+                }
+                // No resurrection (StackOwnership.tla): replacing a failure whose owner window already
+                // lapsed is a FRESH submission. The old item is reaped first (its blocked dependents
+                // get `parent_cancelled`) and nothing is rewired onto the new item.
+                let expired = old_snapshot.as_ref().is_some_and(|o| {
+                    o.state.is_active_failure()
+                        && o.owner_expires_at.is_some()
+                        && !o.owner_alive(now)
+                });
+                if expired && *old_id != id {
+                    let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+                    let mut plan = vec![(
+                        old_id.clone(),
+                        QuarantineReason::Abandoned,
+                        format!("owner window expired; superseded by fresh submission {id}"),
+                    )];
+                    for d in unlanded_descendants(&state.items, old_id, &lease_ctx) {
+                        plan.push((
+                            d,
+                            QuarantineReason::Cancelled,
+                            format!("parent {old_id} abandoned: owner window expired"),
+                        ));
+                    }
+                    reaped_on_replace =
+                        cancel_in_state(repo, paths, &cfg, queue_remote.as_deref(), state, &plan)?;
+                } else {
+                    if *old_id != id {
+                        let old_queue_ref =
+                            format!("{}{old_id}", cfg.queue.normalized_ref_prefix());
+                        let _ = repo.delete_ref(queue_remote.as_deref(), &old_queue_ref);
+                    }
+                    let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
+                    let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
+                    let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
+                    let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
+                    let _ = fs::remove_file(paths.failure_path(old_id));
+
+                    // Retarget EVERY unlanded dependent of `old_id` onto the replacement `id`.
+                    for dep_item in state.items.iter_mut().filter(|i| {
+                        !matches!(i.state, ItemState::Landed) && i.id != *old_id && i.id != id
+                    }) {
+                        if dep_item.after.iter().any(|d| d == old_id) {
+                            let mut rewritten = Vec::with_capacity(dep_item.after.len());
+                            for dep in &dep_item.after {
+                                let next_dep = if dep == old_id { &id } else { dep };
+                                if !rewritten.iter().any(|existing: &String| existing == next_dep) {
+                                    rewritten.push(next_dep.clone());
+                                }
+                            }
+                            dep_item.after = rewritten;
+                        }
+                    }
+
+                    if *old_id != id {
+                        if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
+                            if !matches!(old_item.state, ItemState::Quarantined(r) if r.is_cancellation()) {
+                                old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
+                                old_item.finished_at = Some(ts);
+                                old_item.failure_summary = Some(format!("replaced by {id}"));
+                                old_item.owner_expires_at = None;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(existing) = state.items.iter_mut().find(|i| i.id == id) {
+                *existing = item.clone();
+            } else {
+                state.items.push(item.clone());
+            }
+            if let Some(pid) = opts.register_watcher_pid {
+                crate::engine::fixer::write_watcher_pid(&paths.root, &id, pid);
+            }
+            Ok(())
+        },
+    ) {
+        if effective_replaces.as_deref() != Some(id.as_str()) {
+            let _ = repo.delete_ref(queue_remote.as_deref(), &new_ref_name);
+        }
+        return Err(err);
+    }
+    for it in &reaped_on_replace {
+        let _ = wt::on_item_cancelled(paths, &cfg, it);
+    }
+    let post_submit = (|| -> Result<()> {
+        if let Some(ref meta) = leased_meta {
+            wt::mark_lease_submitted(repo, paths, &meta.lease_name, &id, &sha)?;
+        }
+        append_event(
+            paths,
+            &EventRecord {
+                ts,
+                kind: "submitted".into(),
+                item_id: Some(id.clone()),
+                batch_number: None,
+                sha: Some(sha),
+                duration_secs: None,
+                detail: Some(format!("priority={}", opts.priority)),
+            },
+        )?;
+        Ok(())
+    })();
+    if let Err(err) = post_submit {
+        if opts.register_watcher_pid.is_some() {
+            let _ = fs::remove_file(crate::engine::fixer::watcher_pid_path(&paths.root, &id));
+        }
+        return Err(err);
+    }
+
+    Ok(item)
+}
+
+/// True when any dependency in `deps` is not yet `Landed` (as a queue item or worktree lease).
+fn has_unlanded_deps(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    target_branch: &str,
+    batch_size: usize,
+    deps: &[String],
+) -> bool {
+    if deps.is_empty() {
+        return false;
+    }
+    let state = load_state(paths, repo, target_branch, "", batch_size);
+    let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+    deps.iter().any(|dep| {
+        if lease_ctx.is_landed(dep) {
+            return false;
+        }
+        let resolved = lease_ctx.resolve_id(dep);
+        !state
+            .items
+            .iter()
+            .any(|it| it.id == resolved && matches!(it.state, ItemState::Landed))
+    })
+}
+
+/// Non-blocking background auto-drain: spawns a detached `drain --once --until-empty` process if unlocked.
+pub fn maybe_spawn_auto_drain(repo: &GitRepo, paths: &MqPaths, local_only: bool) -> Result<bool> {
+    if paths.is_paused() || DrainLock::is_held(paths) {
+        return Ok(false);
+    }
+    paths.ensure_dirs()?;
+    let exe = std::env::current_exe().context("cannot locate current git-mq executable")?;
+    let log_path = paths.logs_dir.join("auto-drain.log");
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open {}", log_path.display()))?;
+    let stderr_file = stdout_file.try_clone()?;
+
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(repo.main_root())
+        .args(["drain", "--once", "--until-empty"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    if local_only {
+        cmd.arg("--local-only");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let _child = cmd
+        .spawn()
+        .context("failed to spawn detached background git-mq drain")?;
+    Ok(true)
+}
+
+/// Re-enqueue a quarantined item back to `Queued` and restore its queue ref.
+pub fn retry_item(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    item_id: &str,
+    local_only: bool,
+) -> Result<QueueItem> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let target_remote = effective_remote(repo, &cfg, local_only);
+    let queue_remote = effective_queue_remote(repo, &cfg, local_only);
+    let target_branch =
+        repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
+
+    let cloned = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let item = state
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+        if matches!(item.state, ItemState::Testing) {
+            bail!("item '{item_id}' is currently testing in an active batch");
+        }
+        if let ItemState::Quarantined(r) = &item.state {
+            if r.is_cancellation() {
+                bail!("item '{item_id}' was {r}; submit a new item instead of retrying");
+            }
+            if !item.owner_alive(now_unix()) && item.owner_expires_at.is_some() {
+                bail!("owner window for '{item_id}' expired; ownership is never revived (submit a new item)");
+            }
+        }
+        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
+        repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &item.sha)?;
+        repo.delete_ref(queue_remote.as_deref(), &failed_ref)?;
+        let _ = repo.delete_ref(queue_remote.as_deref(), &claimed_ref);
+        let _ = fs::remove_file(paths.failure_path(&item.id));
+
+        item.state = ItemState::Queued;
+        item.finished_at = None;
+        item.failure_summary = None;
+        item.owner_expires_at = None;
+        item.submitted_at = now_unix();
+        Ok(item.clone())
+    })?;
+
+    append_event(
+        paths,
+        &EventRecord {
+            ts: now_unix(),
+            kind: "retried".into(),
+            item_id: Some(cloned.id.clone()),
+            batch_number: None,
+            sha: Some(cloned.sha.clone()),
+            duration_secs: None,
+            detail: None,
+        },
+    )?;
+    Ok(cloned)
+}
+
+/// Cancel a queued or quarantined item AND every unlanded descendant (`CancelFrom` in
+/// `formal/tla/StackOwnership.tla`), returning `(root, cascaded_descendant_ids)`.
+pub fn cancel_item(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    item_id: &str,
+    local_only: bool,
+) -> Result<(QueueItem, Vec<String>)> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let target_remote = effective_remote(repo, &cfg, local_only);
+    let queue_remote = effective_queue_remote(repo, &cfg, local_only);
+    let target_branch =
+        repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
+
+    let cancelled = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let root = state
+            .items
+            .iter()
+            .find(|i| i.id == item_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+        if matches!(root.state, ItemState::Testing) {
+            bail!("item '{item_id}' is currently testing in an active batch; wait for completion or pause queue");
+        }
+        if matches!(root.state, ItemState::Landed) {
+            bail!("item '{item_id}' already landed");
+        }
+        let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+        let descendants = unlanded_descendants(&state.items, item_id, &lease_ctx);
+        if let Some(t) = descendants.iter().find(|d| {
+            state
+                .items
+                .iter()
+                .any(|i| &i.id == *d && matches!(i.state, ItemState::Testing))
+        }) {
+            bail!("dependent '{t}' of '{item_id}' is currently testing; wait for completion or pause queue");
+        }
+        let mut plan = vec![(
+            item_id.to_string(),
+            QuarantineReason::Cancelled,
+            "cancelled by user".to_string(),
+        )];
+        for d in &descendants {
+            plan.push((
+                d.clone(),
+                QuarantineReason::Cancelled,
+                format!("parent {item_id} cancelled"),
+            ));
+        }
+        cancel_in_state(repo, paths, &cfg, queue_remote.as_deref(), state, &plan)
+    })?;
+    for it in &cancelled {
+        let _ = wt::on_item_cancelled(paths, &cfg, it);
+    }
+    let root = cancelled
+        .iter()
+        .find(|i| i.id == item_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+    let cascaded = cancelled
+        .iter()
+        .filter(|i| i.id != item_id)
+        .map(|i| i.id.clone())
+        .collect();
+    Ok((root, cascaded))
+}
+
+/// Mark items cancelled inside an open `update_state` RMW.
+pub fn cancel_in_state(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    remote: Option<&str>,
+    state: &mut QueueState,
+    plan: &[(String, QuarantineReason, String)],
+) -> Result<Vec<QueueItem>> {
+    let ts = now_unix();
+    let mut out = Vec::new();
+    for (id, reason, summary) in plan {
+        let Some(item) = state.items.iter_mut().find(|i| &i.id == id) else {
+            continue;
+        };
+        match &item.state {
+            ItemState::Landed | ItemState::Testing => continue,
+            ItemState::Quarantined(r) if r.is_cancellation() => continue,
+            _ => {}
+        }
+        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
+        let _ = repo.delete_ref(remote, &item.ref_name);
+        let _ = repo.delete_ref(remote, &failed_ref);
+        let _ = repo.delete_ref(remote, &claimed_ref);
+        let _ = fs::remove_file(paths.failure_path(&item.id));
+        item.state = ItemState::Quarantined(*reason);
+        item.finished_at = Some(ts);
+        item.failure_summary = Some(summary.clone());
+        item.owner_expires_at = None;
+        out.push(item.clone());
+        append_event(
+            paths,
+            &EventRecord {
+                ts,
+                kind: if *reason == QuarantineReason::Abandoned {
+                    "abandoned"
+                } else {
+                    "cancelled"
+                }
+                .into(),
+                item_id: Some(id.clone()),
+                batch_number: None,
+                sha: Some(item.sha.clone()),
+                duration_secs: None,
+                detail: Some(summary.clone()),
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+/// Bump an item's priority (used by TUI `[P]` control).
+pub fn bump_item_priority(repo: &GitRepo, paths: &MqPaths, item_id: &str) -> Result<Priority> {
+    let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let target_branch = repo.detect_target_branch(None, &cfg.queue.target_branch)?;
+    update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {
+        let item = state
+            .items
+            .iter_mut()
+            .find(|i| i.id == item_id)
+            .ok_or_else(|| anyhow!("item '{item_id}' not found"))?;
+        item.priority = item.priority.bump();
+        Ok(item.priority)
+    })
+}
+
+/// Persist landed state, emit audit events, and run the `post_land` hook if configured.
+#[allow(clippy::too_many_arguments)]
+pub fn record_landed(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    target_branch: &str,
+    batch_number: u64,
+    sub: &[QueueItem],
+    candidate_sha: &str,
+    verify_secs: f64,
+    state: &mut QueueState,
+) {
+    let fin = now_unix();
+    state.target_sha = candidate_sha.to_string();
+    for it in sub {
+        if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
+            rec.state = ItemState::Landed;
+            rec.landed_sha = Some(candidate_sha.to_string());
+            rec.finished_at = Some(fin);
+            rec.verify_secs = Some(verify_secs);
+        }
+        let _ = append_event(
+            paths,
+            &EventRecord {
+                ts: fin,
+                kind: "landed".into(),
+                item_id: Some(it.id.clone()),
+                batch_number: Some(batch_number),
+                sha: Some(candidate_sha.to_string()),
+                duration_secs: Some(verify_secs),
+                detail: None,
+            },
+        );
+    }
+    if !cfg.hooks.post_land.trim().is_empty() {
+        let payload_path = paths.root.join("last_landed.json");
+        let payload = serde_json::json!({
+            "target_branch": target_branch,
+            "sha": candidate_sha,
+            "items": sub.iter().map(|i| &i.id).collect::<Vec<_>>(),
+        });
+        if let Ok(b) = serde_json::to_vec(&payload) {
+            let _ = write_atomic(&payload_path, &b);
+            let _ = run_hook(
+                &cfg.hooks.post_land,
+                repo.root(),
+                "MQ_LANDED_JSON",
+                &payload_path.display().to_string(),
+            );
+        }
+    }
+}
+
+/// Quarantine an item, write its `<=2 KB` `failure.json`, move its ref, and run `on_fail`.
+pub fn quarantine_item(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    remote: Option<&str>,
+    state: &mut QueueState,
+    item_id: &str,
+    detail: &BatchFailDetail,
+) -> Result<()> {
+    let ts = now_unix();
+    let blocked: Vec<String> = {
+        let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+        unlanded_descendants(&state.items, item_id, &lease_ctx)
+            .into_iter()
+            .filter(|d| state.items.iter().any(|i| &i.id == d && matches!(i.state, ItemState::Queued)))
+            .collect()
+    };
+    let Some(item) = state.items.iter_mut().find(|i| i.id == item_id) else {
+        return Ok(());
+    };
+    let owner = item.owner.clone().or_else(|| item.submitted_by.clone());
+    let owner_expires_at = ts.saturating_add(cfg.queue.owner_ttl_secs.max(1));
+
+    let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+    let short_sha = &item.sha[..8.min(item.sha.len())];
+    let short_base = &detail.base_sha[..8.min(detail.base_sha.len())];
+    let lease_info = item
+        .lease_id
+        .as_deref()
+        .and_then(|lname| wt::read_lease_unlocked(paths, lname));
+    let lease_dependents = if let Some(ref l) = lease_info {
+        let all = wt::load_all_leases_unlocked(paths);
+        wt::live_dependents(&all, &l.name)
+    } else {
+        Vec::new()
+    };
+    let retry_command = if let Some(ref l) = lease_info {
+        format!(
+            "cd {} && git mq sync && git mq submit --replaces {} --wait",
+            l.path, item.id
+        )
+    } else {
+        format!(
+            "git mq wt new fix-{} --owner agent # cherry-pick {} onto {}, then: git mq submit --replaces {} --wait",
+            item.slug, short_sha, short_base, item.id
+        )
+    };
+    let what = match detail.reason {
+        QuarantineReason::RebaseConflict => format!("Resolve the rebase conflict on {short_base}"),
+        QuarantineReason::DepCycle => "Break the --after dependency cycle".to_string(),
+        _ => format!("Fix failing gate '{}'", detail.gate),
+    };
+    let held = if blocked.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} blocked item(s) wait on you: {})", blocked.len(), blocked.join(", "))
+    };
+    let next_action = format!(
+        "You own this failure until unix {owner_expires_at}{held}. {what}, then `git mq submit --replaces {id} --wait`; or `git mq cancel {id}` (cascades to blocked items). Extend with `git mq claim {id}`; if it lapses, a blocked waiter reaps it.",
+        id = item.id
+    );
+
+    let report = FailureReport {
+        schema_version: 1,
+        kind: CARD_KIND_QUARANTINED.into(),
+        item_id: item.id.clone(),
+        slug: item.slug.clone(),
+        sha: item.sha.clone(),
+        base_sha: detail.base_sha.clone(),
+        reason: detail.reason,
+        gate: detail.gate.clone(),
+        exit_code: detail.exit_code,
+        summary: detail.summary.clone(),
+        tail: detail.tail.clone(),
+        retry_command: retry_command.clone(),
+        next_action,
+        log_path: detail.log_path.clone(),
+        failed_ref: failed_ref.clone(),
+        submitted_by: item.submitted_by.clone(),
+        session: item.session.clone(),
+        origin_session: lease_info
+            .as_ref()
+            .and_then(|l| l.origin_session.clone())
+            .or_else(|| item.session.clone()),
+        worktree_path: lease_info.as_ref().map(|l| l.path.clone()),
+        branch: lease_info
+            .as_ref()
+            .map(|l| l.branch.clone())
+            .or_else(|| Some(item.branch.clone())),
+        lease_id: item.lease_id.clone(),
+        deps: item.after.clone(),
+        dependents: lease_dependents,
+        commits: Vec::new(),
+        diff_stat: None,
+        timestamp: ts,
+        owner: owner.clone(),
+        owner_expires_at: Some(owner_expires_at),
+        blocked: blocked.clone(),
+    };
+
+    let json = report.to_bounded_json();
+    let fail_path = paths.failure_path(&item.id);
+    write_atomic(&fail_path, json.as_bytes())?;
+    repo.move_to_failed_ref(remote, &item.ref_name, &failed_ref, &item.sha)?;
+
+    item.state = ItemState::Quarantined(detail.reason);
+    item.finished_at = Some(ts);
+    item.failure_summary = Some(detail.summary.clone());
+    item.repro_cmd = Some(retry_command);
+    item.owner = owner;
+    item.owner_expires_at = Some(owner_expires_at);
+
+    state.lifetime_quarantined += 1;
+    if detail.reason == QuarantineReason::RebaseConflict {
+        state.lifetime_conflicts += 1;
+    } else if matches!(detail.reason, QuarantineReason::GateFailed | QuarantineReason::Timeout) {
+        state.lifetime_gate_failures += 1;
+    }
+
+    append_event(
+        paths,
+        &EventRecord {
+            ts,
+            kind: "quarantined".into(),
+            item_id: Some(item.id.clone()),
+            batch_number: Some(state.batch_counter),
+            sha: Some(item.sha.clone()),
+            duration_secs: None,
+            detail: Some(format!("{}: {}", detail.reason, detail.summary)),
+        },
+    )?;
+
+    if !cfg.hooks.on_fail.trim().is_empty() {
+        let fail_path_str = fail_path.display().to_string();
+        let mut envs: Vec<(&str, &str)> = vec![
+            ("MQ_FAILURE_JSON", &fail_path_str),
+            ("MQ_ITEM_ID", &item.id),
+        ];
+        if let Some(ref owner) = item.submitted_by {
+            envs.push(("MQ_SUBMITTED_BY", owner));
+        }
+        if let Some(ref session) = item.session {
+            envs.push(("MQ_SESSION", session));
+        }
+        let _ = run_hook_envs(&cfg.hooks.on_fail, repo.root(), &envs);
+    }
+    Ok(())
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c.to_ascii_lowercase());
+        } else if (c == '/' || c == ' ' || c == '.') && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "item".into()
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}

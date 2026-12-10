@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::core::state::QueueItem;
-use crate::engine::daemon::load_failures;
 use crate::engine::lock::MqPaths;
+use crate::engine::store::load_failures;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayMode {

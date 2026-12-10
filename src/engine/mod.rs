@@ -1,5 +1,5 @@
+pub mod claim;
 pub mod config;
-pub mod daemon;
 pub mod drain;
 pub mod executor;
 pub mod fixer;
@@ -8,5 +8,9 @@ pub mod hook;
 pub mod impact;
 pub mod lock;
 pub mod metrics;
+pub mod proc;
+pub mod queue;
 pub mod runner;
+pub mod store;
+pub mod sync;
 pub mod wt;

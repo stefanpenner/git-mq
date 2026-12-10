@@ -1,7 +1,7 @@
 #[cfg(unix)]
 mod unix_tests {
     use git_mq::engine::executor::{
-        ExecutorRequestV1, ExecutorResponseV1, GateExecRequest, GateExecutor, TrustTier,
+        ExecutorRequestV1, ExecutorResponseV1, GateExecutor, TrustTier,
     };
     use git_mq_firecracker::{
         execute_guest_control_request, firecracker_put_unix, payload_contains_ac_update,
@@ -121,21 +121,22 @@ mod unix_tests {
         let summary_path = dir.path().join("summary.json");
         let targets = vec!["//site:smoke_test".to_string()];
         let out = exec
-            .execute(&GateExecRequest {
-                gate_name: "verify",
-                cmd: "echo hi",
-                worktree: &repo_dir,
-                base_sha: Some(&base_sha),
-                candidate_sha: Some(&cand_sha),
+            .execute(&ExecutorRequestV1 {
+                schema_version: 1,
+                gate_name: "verify".into(),
+                cmd: "echo hi".into(),
+                worktree: repo_dir.display().to_string(),
+                base_sha: Some(base_sha.clone()),
+                candidate_sha: Some(cand_sha),
                 timeout_secs: 10,
-                summary_env_key: "MQ_SUMMARY_JSON",
-                summary_path: &summary_path,
+                summary_env_key: "MQ_SUMMARY_JSON".into(),
+                summary_path: summary_path.display().to_string(),
                 workers: 2,
                 batch_number: 42,
-                verify_mode: "scoped",
+                verify_mode: "scoped".into(),
                 targets_file: None,
-                verify_targets: &targets,
-                changed_paths: &[],
+                verify_targets: targets,
+                changed_paths: Vec::new(),
                 trust_tier: TrustTier::Speculative,
             })
             .unwrap();
@@ -143,10 +144,10 @@ mod unix_tests {
         server.join().unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert!(!out.timed_out);
-        assert_eq!(out.output, b"guest ok\n");
+        assert_eq!(out.output, "guest ok\n");
         assert_eq!(
-            out.summary_bytes.as_deref(),
-            Some(br#"{"passed_targets":["//site:smoke_test"]}"#.as_slice())
+            out.summary_json.as_deref(),
+            Some(r#"{"passed_targets":["//site:smoke_test"]}"#)
         );
         let att = out.attestation.unwrap();
         assert_eq!(att.executor, "firecracker_vsock");
@@ -724,21 +725,22 @@ summary_format = "bazel_bep"
         let exec = FirecrackerVsockExecutor::new(cfg);
         let summary = dir.path().join("summary.json");
         let err = exec
-            .execute(&GateExecRequest {
-                gate_name: "verify",
-                cmd: "true",
-                worktree: dir.path(),
-                base_sha: Some("0000000000000000000000000000000000000001"),
-                candidate_sha: Some("0000000000000000000000000000000000000002"),
+            .execute(&ExecutorRequestV1 {
+                schema_version: 1,
+                gate_name: "verify".into(),
+                cmd: "true".into(),
+                worktree: dir.path().display().to_string(),
+                base_sha: Some("0000000000000000000000000000000000000001".into()),
+                candidate_sha: Some("0000000000000000000000000000000000000002".into()),
                 timeout_secs: 5,
-                summary_env_key: "MQ_SUMMARY_JSON",
-                summary_path: &summary,
+                summary_env_key: "MQ_SUMMARY_JSON".into(),
+                summary_path: summary.display().to_string(),
                 workers: 1,
                 batch_number: 1,
-                verify_mode: "full",
+                verify_mode: "full".into(),
                 targets_file: None,
-                verify_targets: &[],
-                changed_paths: &[],
+                verify_targets: Vec::new(),
+                changed_paths: Vec::new(),
                 trust_tier: TrustTier::Speculative,
             })
             .unwrap_err();
