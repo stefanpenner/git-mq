@@ -14,6 +14,7 @@ pub enum OverlayMode {
     LiveLog,
     FailureJson,
     DiffPreview,
+    Decisions,
 }
 
 /// Read the last `max_lines` lines of the live gate output log.

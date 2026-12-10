@@ -1,4 +1,5 @@
 pub mod inspect;
+pub mod swimlanes;
 pub mod widgets;
 
 use anyhow::Result;
@@ -21,6 +22,7 @@ use crate::engine::queue::{bump_item_priority, cancel_item, retry_item};
 use crate::engine::store::{load_state, set_queue_paused};
 use crate::engine::wt::{self, DagNode, DagReport};
 use crate::tui::inspect::{copy_to_clipboard, OverlayMode};
+use crate::tui::swimlanes::{load_flywheel_snapshot, FlywheelSnapshot, UiView};
 
 #[derive(Clone)]
 pub enum SelectableRow {
@@ -31,6 +33,10 @@ pub enum SelectableRow {
 pub struct AppState {
     pub queue: QueueState,
     pub dag: DagReport,
+    pub flywheel: FlywheelSnapshot,
+    pub view: UiView,
+    pub active_lane: usize,
+    pub lane_selected: [usize; 4],
     pub selected: usize,
     pub overlay: OverlayMode,
     pub search_mode: bool,
@@ -122,6 +128,9 @@ impl AppState {
     }
 
     pub fn current_row(&self) -> Option<SelectableRow> {
+        if self.view == UiView::Swimlanes {
+            return swimlanes::selected_lane_entry(self).and_then(|e| e.as_selectable_row());
+        }
         let list = self.selectable_rows();
         if list.is_empty() {
             return None;
@@ -248,6 +257,10 @@ fn run_loop(
     let mut app = AppState {
         queue: load_state(paths, repo, &target_branch, "", cfg.queue.batch_size),
         dag: wt::wt_dag(repo, paths).unwrap_or_default(),
+        flywheel: load_flywheel_snapshot(repo.root()),
+        view: UiView::Swimlanes,
+        active_lane: 1,
+        lane_selected: [0; 4],
         selected: 0,
         overlay: OverlayMode::None,
         search_mode: false,
@@ -267,6 +280,7 @@ fn run_loop(
         if last_refresh.elapsed() >= Duration::from_millis(500) {
             app.queue = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
             app.dag = wt::wt_dag(repo, paths).unwrap_or_default();
+            app.flywheel = load_flywheel_snapshot(repo.root());
             if app.overlay == OverlayMode::LiveLog {
                 app.log_cache = inspect::read_tail_log(&paths.current_log, 40);
             }
@@ -323,13 +337,41 @@ fn run_loop(
                         app.search_mode = true;
                         app.overlay = OverlayMode::None;
                     }
+                    KeyCode::Char('v') => {
+                        app.view = match app.view {
+                            UiView::Swimlanes => UiView::Classic,
+                            UiView::Classic => UiView::Swimlanes,
+                        };
+                    }
+                    KeyCode::Char('D') => {
+                        app.overlay = toggle(app.overlay, OverlayMode::Decisions);
+                    }
+                    KeyCode::Left | KeyCode::Char('h') if app.view == UiView::Swimlanes => {
+                        app.active_lane = app.active_lane.saturating_sub(1);
+                    }
+                    KeyCode::Right | KeyCode::Char('l') if app.view == UiView::Swimlanes && app.overlay == OverlayMode::None => {
+                        app.active_lane = (app.active_lane + 1).min(3);
+                    }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        app.selected = app.selected.saturating_sub(1);
+                        if app.view == UiView::Swimlanes {
+                            let l = app.active_lane.min(3);
+                            app.lane_selected[l] = app.lane_selected[l].saturating_sub(1);
+                        } else {
+                            app.selected = app.selected.saturating_sub(1);
+                        }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        let len = app.selectable_rows().len();
-                        if len > 0 {
-                            app.selected = (app.selected + 1).min(len - 1);
+                        if app.view == UiView::Swimlanes {
+                            let l = app.active_lane.min(3);
+                            let len = swimlanes::build_lanes(&app)[l].len();
+                            if len > 0 {
+                                app.lane_selected[l] = (app.lane_selected[l] + 1).min(len - 1);
+                            }
+                        } else {
+                            let len = app.selectable_rows().len();
+                            if len > 0 {
+                                app.selected = (app.selected + 1).min(len - 1);
+                            }
                         }
                     }
                     KeyCode::Char('b') => {

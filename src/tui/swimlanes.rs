@@ -1,0 +1,584 @@
+//! Mission Control Swimlanes view for `git mq ui`.
+//! Unifies optional repo flywheel state (`local/flywheel/backlog.json` + `decisions.md`)
+//! with live `git-mq` worktrees (`DagReport`) and queue items (`QueueState`) into one
+//! 4-stage horizontal Kanban pipeline (OPEN -> ACTIVE -> VERIFYING -> LANDED) + full-width
+//! bottom Inspector.
+
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::Frame;
+use serde::Deserialize;
+use std::fs;
+use std::path::Path;
+
+use crate::core::state::{ItemState, QueueItem};
+use crate::engine::wt::{DagNode, LeaseState};
+use crate::tui::{AppState, SelectableRow};
+
+const BLUE: Color = Color::Rgb(122, 162, 247);
+const CYAN: Color = Color::Rgb(125, 207, 255);
+const PURPLE: Color = Color::Rgb(187, 154, 247);
+const GREEN: Color = Color::Rgb(158, 206, 106);
+const RED: Color = Color::Rgb(247, 118, 142);
+const YELLOW: Color = Color::Rgb(224, 175, 104);
+const WHITE: Color = Color::Rgb(192, 202, 245);
+const OFF_WHITE: Color = Color::Rgb(169, 177, 214);
+const GRAY: Color = Color::Rgb(86, 95, 137);
+const BORDER: Color = Color::Rgb(59, 66, 97);
+const SURFACE_0: Color = Color::Rgb(26, 27, 38);
+const SELECTION_BG: Color = Color::Rgb(40, 52, 87);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiView {
+    Swimlanes,
+    Classic,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FlywheelCard {
+    pub id: String,
+    #[serde(default)]
+    pub track: u8,
+    #[serde(default)]
+    pub priority: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub repro_cmd: String,
+    #[serde(default)]
+    pub metric: String,
+    #[serde(default)]
+    pub acceptance: String,
+    #[serde(default)]
+    pub artifact_path: String,
+    #[serde(default)]
+    pub owner: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecisionItem {
+    pub title: String,
+    pub context: String,
+    pub options: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FlywheelSnapshot {
+    pub cards: Vec<FlywheelCard>,
+    pub decisions: Vec<DecisionItem>,
+}
+
+#[derive(Deserialize)]
+struct BacklogFile {
+    #[serde(default)]
+    cards: Vec<FlywheelCard>,
+}
+
+/// Best-effort loader for optional `local/flywheel/` state. Returns empty if absent.
+pub fn load_flywheel_snapshot(repo_root: &Path) -> FlywheelSnapshot {
+    let dir = repo_root.join("local").join("flywheel");
+    let cards = fs::read_to_string(dir.join("backlog.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BacklogFile>(&raw).ok())
+        .map(|b| b.cards)
+        .unwrap_or_default();
+
+    let decisions = fs::read_to_string(dir.join("decisions.md"))
+        .ok()
+        .map(|raw| parse_decisions(&raw))
+        .unwrap_or_default();
+
+    FlywheelSnapshot { cards, decisions }
+}
+
+fn parse_decisions(text: &str) -> Vec<DecisionItem> {
+    let mut out = Vec::new();
+    let mut cur: Option<DecisionItem> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("## [OPEN]") {
+            if let Some(prev) = cur.take() {
+                out.push(prev);
+            }
+            cur = Some(DecisionItem {
+                title: rest.trim().to_string(),
+                context: String::new(),
+                options: String::new(),
+            });
+        } else if let Some(ref mut d) = cur {
+            if let Some(c) = line.strip_prefix("- **Context:**") {
+                d.context = c.trim().to_string();
+            } else if let Some(o) = line.strip_prefix("- **Options:**") {
+                d.options = o.trim().to_string();
+            }
+        }
+    }
+    if let Some(last) = cur {
+        out.push(last);
+    }
+    out
+}
+
+#[derive(Clone)]
+pub enum LaneEntry {
+    Card(FlywheelCard),
+    Worktree(DagNode, Option<FlywheelCard>),
+    Item(QueueItem),
+}
+
+impl LaneEntry {
+    pub fn as_selectable_row(&self) -> Option<SelectableRow> {
+        match self {
+            LaneEntry::Item(it) => Some(SelectableRow::Item(it.clone())),
+            LaneEntry::Worktree(n, _) => Some(SelectableRow::Stack(n.clone())),
+            LaneEntry::Card(_) => None,
+        }
+    }
+}
+
+/// Partition live repo state into the 4 Mission Control lanes:
+/// 0 = OPEN / QUARANTINED, 1 = ACTIVE (wt-slot), 2 = VERIFYING (RBE), 3 = LANDED.
+pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
+    let query = app.search_query.trim().to_lowercase();
+    let matches_text = |s: &str| query.is_empty() || s.to_lowercase().contains(&query);
+
+    let mut open_lane = Vec::new();
+    for it in app.queue.items.iter().filter(|i| i.state.is_active_failure()) {
+        if matches_text(&it.id)
+            || matches_text(&it.branch)
+            || it.title.as_deref().is_some_and(&matches_text)
+        {
+            open_lane.push(LaneEntry::Item(it.clone()));
+        }
+    }
+    for card in app
+        .flywheel
+        .cards
+        .iter()
+        .filter(|c| c.status == "open" || c.status == "blocked")
+    {
+        if matches_text(&card.id) || matches_text(&card.title) || matches_text(&card.owner) {
+            open_lane.push(LaneEntry::Card(card.clone()));
+        }
+    }
+
+    let mut active_lane = Vec::new();
+    for node in app
+        .dag
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.state, LeaseState::Active))
+    {
+        if matches_text(&node.name) || matches_text(&node.branch) {
+            let linked_card = app
+                .flywheel
+                .cards
+                .iter()
+                .find(|c| c.title.contains(&node.name) || c.artifact_path.ends_with(&node.name))
+                .cloned();
+            active_lane.push(LaneEntry::Worktree(node.clone(), linked_card));
+        }
+    }
+
+    let mut verifying_lane = Vec::new();
+    for it in app
+        .queue
+        .items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
+    {
+        if matches_text(&it.id)
+            || matches_text(&it.branch)
+            || it.title.as_deref().is_some_and(&matches_text)
+        {
+            verifying_lane.push(LaneEntry::Item(it.clone()));
+        }
+    }
+
+    let mut landed_lane = Vec::new();
+    for it in app
+        .queue
+        .items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Landed))
+        .rev()
+        .take(15)
+    {
+        if matches_text(&it.id)
+            || matches_text(&it.branch)
+            || it.title.as_deref().is_some_and(&matches_text)
+        {
+            landed_lane.push(LaneEntry::Item(it.clone()));
+        }
+    }
+
+    [open_lane, active_lane, verifying_lane, landed_lane]
+}
+
+pub fn selected_lane_entry(app: &AppState) -> Option<LaneEntry> {
+    let lanes = build_lanes(app);
+    let lane = &lanes[app.active_lane.min(3)];
+    if lane.is_empty() {
+        return None;
+    }
+    let idx = app.lane_selected[app.active_lane.min(3)].min(lane.len() - 1);
+    Some(lane[idx].clone())
+}
+
+pub fn render_swimlanes_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let has_decisions = !app.flywheel.decisions.is_empty();
+    let constraints = if has_decisions {
+        vec![
+            Constraint::Length(1),
+            Constraint::Percentage(55),
+            Constraint::Min(6),
+        ]
+    } else {
+        vec![Constraint::Percentage(58), Constraint::Min(6)]
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    let (lanes_area, detail_area) = if has_decisions {
+        render_decisions_banner(f, rows[0], &app.flywheel.decisions);
+        (rows[1], rows[2])
+    } else {
+        (rows[0], rows[1])
+    };
+
+    let lanes = build_lanes(app);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+        ])
+        .split(lanes_area);
+
+    let titles = [
+        (" OPEN / FAIL ", YELLOW),
+        (" ACTIVE (wt) ", CYAN),
+        (" VERIFYING ", BLUE),
+        (" LANDED ", GREEN),
+    ];
+
+    for lane_idx in 0..4 {
+        let (title, accent) = titles[lane_idx];
+        let is_active_lane = app.active_lane == lane_idx;
+        let items = &lanes[lane_idx];
+        let sel = app.lane_selected[lane_idx].min(items.len().saturating_sub(1));
+
+        let border_col = if is_active_lane { accent } else { BORDER };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_col))
+            .title(Span::styled(
+                format!("{title}({}) ", items.len()),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ));
+
+        let list_items: Vec<ListItem<'_>> = if items.is_empty() {
+            vec![ListItem::new(Line::from(Span::styled(
+                " (empty)",
+                Style::default().fg(GRAY),
+            )))]
+        } else {
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| format_lane_item(entry, is_active_lane && i == sel))
+                .collect()
+        };
+
+        f.render_widget(List::new(list_items).block(block), cols[lane_idx]);
+    }
+
+    render_bottom_inspector(f, detail_area, app, selected_lane_entry(app).as_ref());
+}
+
+fn render_decisions_banner(f: &mut Frame<'_>, area: Rect, decisions: &[DecisionItem]) {
+    let first = decisions.first().map(|d| d.title.as_str()).unwrap_or("");
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" ⚠ {} PENDING DECISION(S) ", decisions.len()),
+            Style::default()
+                .fg(SURFACE_0)
+                .bg(YELLOW)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {first}  "), Style::default().fg(YELLOW)),
+        Span::styled("[press D to review]", Style::default().fg(GRAY)),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn format_lane_item(entry: &LaneEntry, selected: bool) -> ListItem<'static> {
+    let (prefix, primary, meta, accent) = match entry {
+        LaneEntry::Card(c) => {
+            let tag = if c.track > 0 {
+                format!("T{}/{}", c.track, c.priority)
+            } else {
+                c.priority.clone()
+            };
+            let glyph = if c.status == "blocked" { "!" } else { "○" };
+            (
+                glyph,
+                format!("{} {}", c.id, c.title),
+                format!("  {tag} · {}", if c.owner.is_empty() { "-" } else { &c.owner }),
+                if c.status == "blocked" { RED } else { YELLOW },
+            )
+        }
+        LaneEntry::Worktree(n, card) => {
+            let slot = n.slot.as_deref().unwrap_or("wt");
+            let tag = card
+                .as_ref()
+                .map(|c| format!("T{} · ", c.track))
+                .unwrap_or_default();
+            let owner = n.owner.as_deref().unwrap_or("-");
+            (
+                "●",
+                n.name.clone(),
+                format!("  {tag}{slot} · {owner}"),
+                CYAN,
+            )
+        }
+        LaneEntry::Item(it) => {
+            let (glyph, col) = match it.state {
+                ItemState::Testing => ("◐", BLUE),
+                ItemState::Queued => ("○", BLUE),
+                ItemState::Landed => ("✓", GREEN),
+                ItemState::Quarantined(_) => ("✗", RED),
+            };
+            let label = it
+                .title
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&it.slug)
+                .to_string();
+            let meta = match it.verify_secs {
+                Some(s) => format!("  {} · {:.1}s", &it.sha[..8.min(it.sha.len())], s),
+                None => format!("  {}", &it.sha[..8.min(it.sha.len())]),
+            };
+            (glyph, label, meta, col)
+        }
+    };
+
+    let bg = if selected { SELECTION_BG } else { Color::Reset };
+    let line1 = Line::from(vec![
+        Span::styled(
+            if selected { "▸" } else { " " },
+            Style::default().fg(WHITE).bg(bg),
+        ),
+        Span::styled(
+            format!("{prefix} "),
+            Style::default().fg(accent).bg(bg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(primary, Style::default().fg(WHITE).bg(bg)),
+    ]);
+    let line2 = Line::from(Span::styled(meta, Style::default().fg(GRAY).bg(bg)));
+    ListItem::new(vec![line1, line2])
+}
+
+fn render_bottom_inspector(
+    f: &mut Frame<'_>,
+    area: Rect,
+    app: &AppState,
+    entry: Option<&LaneEntry>,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BORDER))
+        .title(Span::styled(
+            " INSPECTOR (Enter fullscreen diff · ←/→ lane · ↑/↓ item · v classic) ",
+            Style::default().fg(OFF_WHITE).add_modifier(Modifier::BOLD),
+        ));
+
+    let lines = match entry {
+        None => vec![Line::from(Span::styled(
+            " No item selected in this lane. Use ← / → to switch lanes.",
+            Style::default().fg(GRAY),
+        ))],
+        Some(LaneEntry::Card(c)) => vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", c.id),
+                    Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(c.title.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+            ]),
+            Line::from(vec![
+                Span::styled(" track/prio: ", Style::default().fg(GRAY)),
+                Span::styled(format!("T{} / {}", c.track, c.priority), Style::default().fg(CYAN)),
+                Span::styled("   owner: ", Style::default().fg(GRAY)),
+                Span::styled(c.owner.clone(), Style::default().fg(WHITE)),
+                Span::styled("   metric: ", Style::default().fg(GRAY)),
+                Span::styled(c.metric.clone(), Style::default().fg(YELLOW)),
+            ]),
+            Line::from(vec![
+                Span::styled(" repro:      ", Style::default().fg(GRAY)),
+                Span::styled(c.repro_cmd.clone(), Style::default().fg(BLUE)),
+            ]),
+            Line::from(vec![
+                Span::styled(" acceptance: ", Style::default().fg(GRAY)),
+                Span::styled(c.acceptance.clone(), Style::default().fg(OFF_WHITE)),
+            ]),
+            Line::from(vec![
+                Span::styled(" artifact:   ", Style::default().fg(GRAY)),
+                Span::styled(c.artifact_path.clone(), Style::default().fg(GRAY)),
+            ]),
+        ],
+        Some(LaneEntry::Worktree(n, card)) => {
+            let mut out = vec![
+                Line::from(vec![
+                    Span::styled(" WORKTREE ", Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+                    Span::styled(n.name.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("  branch={}  slot={}", n.branch, n.slot.as_deref().unwrap_or("-")),
+                        Style::default().fg(GRAY),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(" path:       ", Style::default().fg(GRAY)),
+                    Span::styled(n.display_path().to_string(), Style::default().fg(OFF_WHITE)),
+                    Span::styled("   owner: ", Style::default().fg(GRAY)),
+                    Span::styled(n.owner.clone().unwrap_or_else(|| "-".into()), Style::default().fg(WHITE)),
+                ]),
+            ];
+            if let Some(c) = card {
+                out.push(Line::from(vec![
+                    Span::styled(" card:       ", Style::default().fg(GRAY)),
+                    Span::styled(format!("{} [T{}/{}] ", c.id, c.track, c.priority), Style::default().fg(PURPLE)),
+                    Span::styled(c.metric.clone(), Style::default().fg(YELLOW)),
+                ]));
+                if !c.acceptance.is_empty() {
+                    out.push(Line::from(vec![
+                        Span::styled(" acceptance: ", Style::default().fg(GRAY)),
+                        Span::styled(c.acceptance.clone(), Style::default().fg(OFF_WHITE)),
+                    ]));
+                }
+            }
+            out
+        }
+        Some(LaneEntry::Item(it)) => {
+            let title = app
+                .title_cache
+                .clone()
+                .or_else(|| it.title.clone())
+                .unwrap_or_else(|| it.slug.clone());
+            let mut out = vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", it.id),
+                        Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(title, Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" branch: ", Style::default().fg(GRAY)),
+                    Span::styled(it.branch.clone(), Style::default().fg(OFF_WHITE)),
+                    Span::styled("   sha: ", Style::default().fg(GRAY)),
+                    Span::styled(it.sha[..8.min(it.sha.len())].to_string(), Style::default().fg(CYAN)),
+                    Span::styled("   verify: ", Style::default().fg(GRAY)),
+                    Span::styled(
+                        it.verify_secs
+                            .map(|s| format!("{s:.2}s"))
+                            .unwrap_or_else(|| "-".into()),
+                        Style::default().fg(GREEN),
+                    ),
+                ]),
+            ];
+            if let Some(fail) = &it.failure_summary {
+                out.push(Line::from(vec![
+                    Span::styled(" failure: ", Style::default().fg(RED)),
+                    Span::styled(fail.clone(), Style::default().fg(RED)),
+                ]));
+            }
+            for diff_line in app.diff_cache.lines().take(6) {
+                let col = if diff_line.starts_with('+') {
+                    GREEN
+                } else if diff_line.starts_with('-') {
+                    RED
+                } else {
+                    GRAY
+                };
+                out.push(Line::from(Span::styled(
+                    format!(" {diff_line}"),
+                    Style::default().fg(col),
+                )));
+            }
+            out
+        }
+    };
+
+    f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
+pub fn render_decisions_overlay(f: &mut Frame<'_>, app: &AppState) {
+    let area = centered_rect(82, 70, f.area());
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(YELLOW))
+        .title(Span::styled(
+            " HUMAN DECISIONS (local/flywheel/decisions.md · Esc close) ",
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+        ));
+
+    let mut lines = Vec::new();
+    if app.flywheel.decisions.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " ✓ No pending human decisions.",
+            Style::default().fg(GREEN),
+        )));
+    } else {
+        for (i, d) in app.flywheel.decisions.iter().enumerate() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" [{}] ", i + 1),
+                    Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(d.title.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+            ]));
+            if !d.context.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("     Context: {}", d.context),
+                    Style::default().fg(OFF_WHITE),
+                )));
+            }
+            if !d.options.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("     Options: {}", d.options),
+                    Style::default().fg(CYAN),
+                )));
+            }
+            lines.push(Line::from(""));
+        }
+    }
+    f.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
+fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - pct_y) / 2),
+            Constraint::Percentage(pct_y),
+            Constraint::Percentage((100 - pct_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - pct_x) / 2),
+            Constraint::Percentage(pct_x),
+            Constraint::Percentage((100 - pct_x) / 2),
+        ])
+        .split(vert[1])[1]
+}

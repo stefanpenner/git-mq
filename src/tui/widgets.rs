@@ -8,6 +8,7 @@ use crate::core::state::{BisectNode, ItemState, Priority, QuarantineReason, Queu
 use crate::engine::metrics::now_unix;
 use crate::engine::wt::{DagNode, LeaseState};
 use crate::tui::inspect::OverlayMode;
+use crate::tui::swimlanes::{self, UiView};
 use crate::tui::{AppState, SelectableRow};
 
 // Tokyo Night inspired palette (matching otel-explorer).
@@ -37,10 +38,15 @@ pub fn render(f: &mut Frame<'_>, app: &AppState) {
 
     render_header(f, chunks[0], app);
     render_active_batch(f, chunks[1], app);
-    render_split_body(f, chunks[2], app);
+    match app.view {
+        UiView::Swimlanes => swimlanes::render_swimlanes_body(f, chunks[2], app),
+        UiView::Classic => render_split_body(f, chunks[2], app),
+    }
     render_footer(f, chunks[3], app);
 
-    if app.overlay != OverlayMode::None {
+    if app.overlay == OverlayMode::Decisions {
+        swimlanes::render_decisions_overlay(f, app);
+    } else if app.overlay != OverlayMode::None {
         render_overlay(f, app);
     }
 }
@@ -708,7 +714,7 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         OverlayMode::LiveLog => (" Live Verify Log [l / Esc] ", app.log_cache.clone()),
         OverlayMode::FailureJson => (" Failure Card <=2 KB [f / Esc] ", app.failure_cache.clone()),
         OverlayMode::DiffPreview => (" Commit Diff Preview [Enter / Esc] ", app.diff_cache.clone()),
-        OverlayMode::None => return,
+        OverlayMode::None | OverlayMode::Decisions => return,
     };
 
     let lines: Vec<Line<'_>> = match app.overlay {
@@ -877,6 +883,10 @@ mod tests {
                 ],
                 ..Default::default()
             },
+            flywheel: crate::tui::swimlanes::FlywheelSnapshot::default(),
+            view: UiView::Classic,
+            active_lane: 1,
+            lane_selected: [0; 4],
             selected: 0,
             overlay: OverlayMode::None,
             search_mode: false,
@@ -893,10 +903,13 @@ mod tests {
 
     #[test]
     fn renders_cleanly_on_standard_and_compact_terminals() {
-        let app = sample_app();
-        for (w, h) in [(120, 36), (60, 18)] {
-            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            terminal.draw(|f| render(f, &app)).unwrap();
+        let mut app = sample_app();
+        for view in [UiView::Classic, UiView::Swimlanes] {
+            app.view = view;
+            for (w, h) in [(120, 36), (60, 18)] {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                terminal.draw(|f| render(f, &app)).unwrap();
+            }
         }
     }
 
