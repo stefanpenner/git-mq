@@ -3,7 +3,7 @@
 [![CI](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml/badge.svg)](https://github.com/stefanpenner/git-mq/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Thousands of PRs/hr from one Git-native merge queue** — `~37–106 ms` queue overhead (`~3,650 / hr` on 15 s incremental tests, `~20,000+ / hr` on warm caches), scaling from laptop multi-agent to Firecracker + GitHub PRs.
+**Thousands of PRs/hr with ~40 ms queue overhead.** One Git-native merge queue that scales from a single laptop with many agents to a company with many laptops and even more agents.
 
 Same scheduler, build-graph scoping, fast-lane ordering, bisect, Git refs, and Lean 4 + TLA+ core at every scale:
 - **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait` (or MCP), and return small (`<= 2 KB`) failure cards when a check fails.
