@@ -6,9 +6,9 @@
 One Git-native merge queue: laptop multi-agent to Firecracker + GitHub PRs.
 
 Same scheduler, same bisect, same Git refs, same Lean 4 + TLA+ core at every scale:
-- **Laptop / multi-agent:** warm worktree pool, `git mq submit --wait`, MCP, `<= 2 KB` failure cards.
-- **Build cluster:** `[impact]` build-graph scoping, fast-lane jumping, RBE.
-- **Production PR queue:** ephemeral Firecracker microVMs (`[executor]`) + native GitHub **Approve / Enable auto-merge** (`mq-gh-bridge`, poll or HMAC webhooks).
+- **On your laptop:** Run parallel coding agents in reused worktrees, submit commits with `git mq submit --wait` (or MCP), and return small (`<= 2 KB`) failure cards when a check fails.
+- **With a build cluster:** Test only the targets each change affects, let small changes pass ahead of full rebuilds, and share one remote build cache.
+- **In production on GitHub:** Verify untrusted pull requests inside disposable Firecracker microVMs, and land them through GitHub's native **Approve** and **Enable auto-merge** buttons via polling or webhooks.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/flow-dark.svg">
@@ -18,9 +18,9 @@ Same scheduler, same bisect, same Git refs, same Lean 4 + TLA+ core at every sca
 
 | Scale | Submitters | Gate Execution | Added Pieces |
 |---|---|---|---|
-| **Local** | Parallel agents / devs (`CLI` / `MCP`) | Local warm worktree (`kind = "local"`) | `git mq init` |
-| **Cluster** | Local + LAN agents | Scoped targets + remote build cache (`[impact]`) | `[impact] driver = "bazel"` (or `cmd`) |
-| **Production** | Local agents **+** GitHub PRs (including forks) | Ephemeral Firecracker microVMs + read-only RBE proxy | `mq-fc-executor` + `mq-gh-bridge` (poll or webhooks) |
+| **On your laptop** | Parallel agents / devs (`CLI` / `MCP`) | Local warm worktree (`kind = "local"`) | `git mq init` |
+| **With a build cluster** | Local + LAN agents | Affected targets only + shared remote cache | `[impact] driver = "bazel"` (or `cmd`) |
+| **In production on GitHub** | Local agents **+** GitHub PRs (including forks) | Disposable Firecracker microVMs + read-only cache proxy | `mq-fc-executor` + `mq-gh-bridge` (poll or webhooks) |
 
 Queue overhead is **~37–106 ms per commit** across `4–64` branch batches ([benchmark](examples/bench.rs)), so gate speed sets throughput:
 
