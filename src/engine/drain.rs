@@ -426,7 +426,7 @@ fn pre_analyze_impact(
         return (0.0, HashMap::new(), HashMap::new());
     }
     let pre_start = std::time::Instant::now();
-    let _ = repo.prepare_warm_worktree(wt_path, base_sha);
+    let _ = repo.prepare_warm_worktree(wt_path, base_sha, cfg.worktrees.backend);
     let by_id: HashMap<&str, &QueueItem> =
         snap.items.iter().map(|i| (i.id.as_str(), i)).collect();
     let candidates: Vec<&QueueItem> = preview
@@ -526,7 +526,7 @@ fn resolve_batch_impact(
         } else {
             if delta_start.is_none() {
                 delta_start = Some(std::time::Instant::now());
-                let _ = repo.prepare_warm_worktree(wt_path, base_sha);
+                let _ = repo.prepare_warm_worktree(wt_path, base_sha, cfg.worktrees.backend);
             }
             let paths_changed = item_changed_paths(repo, wt_path, base_sha, it);
             pmap.insert(it.id.clone(), paths_changed.clone());
@@ -600,7 +600,7 @@ fn verify_and_land_sub_batch(
         return fail_simple(QuarantineReason::Unknown, "executor", "missing executor cache".into(), base_sha);
     };
 
-    if let Err(e) = repo.prepare_warm_worktree(wt_path, base_sha) {
+    if let Err(e) = repo.prepare_warm_worktree(wt_path, base_sha, trusted_cfg.worktrees.backend) {
         return fail_simple(QuarantineReason::Unknown, "worktree", e.to_string(), base_sha);
     }
 

@@ -68,6 +68,17 @@ Local CLI/MCP workflows need no external forge; opt in via `mq-gh-bridge` to dri
 | Guide | Covers |
 |---|---|
 | [Agents & Worktrees](docs/agents-and-worktrees.md) | `AGENTS.md` template, MCP (`git mq mcp`), stacked `git mq wt`, warm `pool_size` slots |
+
+### Optional CoW Worktrees (`git-twig`)
+
+Want near-instant, space-saving Copy-on-Write worktrees on APFS / Btrfs / ReFS? Huge shoutout to [`leostera/git-twig`](https://github.com/leostera/git-twig) — `git-mq` supports it as an opt-in worktree backend (defaulting to standard `git worktree add`):
+
+```toml
+[worktrees]
+backend = "twig" # "git" (default) | "twig" | "auto" (or override via MQ_WORKTREE_BACKEND)
+```
+
+When `git-twig` is unavailable or unsupported on a filesystem, `git-mq` falls back cleanly to `git worktree add`.
 | [Failures & Stacks](docs/failures-and-stacks.md) | Bisection, `<= 2 KB` failure card JSON, and `StackOwnership` TTL rules |
 | [Configuration & Impact Scoping](docs/configuration.md) | `.mq.toml`, `[impact]` build-graph scoping, `[executor]`, hooks, `queue_sync` |
 | [Executor Protocol](docs/executor-protocol.md) | JSON v1 `ExecutorRequestV1` / `ExecutorResponseV1` wire spec and trust-tier attestation |

@@ -139,9 +139,12 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         let wt_str = wt_path
             .to_str()
             .ok_or_else(|| anyhow!("non-utf8 worktree path"))?;
-        GitRepo::run_git(
+        GitRepo::add_worktree_with_backend(
             &main_root,
-            &["worktree", "add", "-B", &branch, wt_str, &base_sha],
+            cfg.worktrees.backend,
+            Some(&branch),
+            wt_str,
+            &base_sha,
         )
         .with_context(|| format!("failed to create worktree '{}'", opts.name))?;
     }
