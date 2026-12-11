@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod bep;
 pub mod inspect;
 pub mod swimlanes;
 pub mod widgets;
@@ -336,6 +337,8 @@ pub struct AppState {
     pub lease_dirty: std::collections::HashMap<String, usize>,
     /// Live activity for the selected worktree: `(lease name, activity)`.
     pub activity: Option<(String, activity::Activity)>,
+    /// Live Bazel BEP snapshot for the active/verifying batch.
+    pub bep: Option<bep::BepSnapshot>,
     pub flywheel: FlywheelSnapshot,
     pub view: UiView,
     pub active_lane: usize,
@@ -599,6 +602,7 @@ fn run_loop(
         extra_worktrees: Vec::new(),
         lease_dirty: Default::default(),
         activity: None,
+        bep: None,
         flywheel: load_flywheel_snapshot(repo.root()),
         view: UiView::Swimlanes,
         active_lane: 1,
@@ -662,6 +666,13 @@ fn run_loop(
                     }
                 }
                 None => app.activity = None,
+            }
+            if let Some(ref active) = app.queue.active_batch {
+                if app.bep.is_none() || last_activity.elapsed() >= Duration::from_secs(2) {
+                    app.bep = bep::load_batch_bep(paths, active.batch_number);
+                }
+            } else if app.queue.batch_counter > 0 && app.bep.is_none() {
+                app.bep = bep::load_batch_bep(paths, app.queue.batch_counter);
             }
             last_refresh = Instant::now();
         }
@@ -782,27 +793,40 @@ fn run_loop(
                                 } else {
                                     inspect::read_tail_log(&paths.current_log, 30)
                                 };
-                                OverlayMode::LiveLog
+                                if app.bep.is_some() {
+                                    OverlayMode::LiveBep
+                                } else {
+                                    OverlayMode::LiveLog
+                                }
                             }
                             OverlayMode::None if app.current_activity_log().is_some() => {
                                 OverlayMode::Activity
                             }
                             OverlayMode::None => OverlayMode::DiffPreview,
-                            OverlayMode::Activity | OverlayMode::DiffPreview | OverlayMode::LiveLog => {
-                                OverlayMode::None
-                            }
+                            OverlayMode::Activity
+                            | OverlayMode::DiffPreview
+                            | OverlayMode::LiveLog
+                            | OverlayMode::LiveBep => OverlayMode::None,
                             _ => OverlayMode::DiffPreview,
                         };
                     }
+                    KeyCode::Char('o') => {
+                        app.status_msg = pop_out_rex_pane(&app, paths);
+                    }
                     KeyCode::Tab => {
                         match app.overlay {
+                            OverlayMode::LiveBep => app.overlay = OverlayMode::LiveLog,
                             OverlayMode::LiveLog => app.overlay = OverlayMode::DiffPreview,
                             OverlayMode::DiffPreview
                                 if app.current_item().is_some_and(|it| {
                                     matches!(it.state, ItemState::Testing | ItemState::Quarantined(_))
                                 }) =>
                             {
-                                app.overlay = OverlayMode::LiveLog;
+                                app.overlay = if app.bep.is_some() {
+                                    OverlayMode::LiveBep
+                                } else {
+                                    OverlayMode::LiveLog
+                                };
                             }
                             OverlayMode::Activity if app.current_activity_log().is_some() => {
                                 app.overlay = OverlayMode::DiffPreview;
@@ -922,5 +946,37 @@ fn toggle(curr: OverlayMode, target: OverlayMode) -> OverlayMode {
         OverlayMode::None
     } else {
         target
+    }
+}
+
+/// Non-blocking `o` pop-out: splits a native scrollable Rex pane below `$REX_BLOCK` tailing
+/// the selected worktree's `activity_log` or the active batch's live log.
+fn pop_out_rex_pane(app: &AppState, paths: &MqPaths) -> String {
+    let Ok(block) = std::env::var("REX_BLOCK") else {
+        return "o pop-out requires Rex ($REX_BLOCK unset)".into();
+    };
+    let target_log = if let Some(act_log) = app.current_activity_log() {
+        act_log
+    } else if let Some(ref active) = app.queue.active_batch {
+        let p = paths
+            .logs_dir
+            .join(format!("batch-{}-verify.log", active.batch_number));
+        if p.exists() {
+            p.to_string_lossy().into_owned()
+        } else {
+            paths.current_log.to_string_lossy().into_owned()
+        }
+    } else {
+        paths.current_log.to_string_lossy().into_owned()
+    };
+    match std::process::Command::new("rex")
+        .args(["split", "-b", &block, "--split=below", "--", "tail", "-F", &target_log])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => format!("Popped out Rex pane tailing {target_log}"),
+        Err(e) => format!("rex split failed: {e}"),
     }
 }

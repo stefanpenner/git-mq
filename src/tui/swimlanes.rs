@@ -840,6 +840,15 @@ fn render_bottom_inspector(
                     Span::styled(fail.clone(), Style::default().fg(RED)),
                 ]));
             }
+            if matches!(it.state, ItemState::Testing) || it.state.is_active_failure() {
+                if let Some(ref bep) = app.bep {
+                    out.push(Line::from(vec![
+                        Span::styled(" live:    ", Style::default().fg(GRAY)),
+                        Span::styled(bep.summary_line(), Style::default().fg(CYAN)),
+                        Span::styled("   [Enter] BEP · [o] pop-out", Style::default().fg(GRAY)),
+                    ]));
+                }
+            }
             if let Some(c) = card_for_item(&app.flywheel.cards, it) {
                 out.extend(card_lines(c));
             }

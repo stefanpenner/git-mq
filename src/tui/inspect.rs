@@ -17,6 +17,7 @@ pub enum OverlayMode {
     LiveLog,
     FailureJson,
     DiffPreview,
+    LiveBep,
     Activity,
     Decisions,
 }

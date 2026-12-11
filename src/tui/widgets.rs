@@ -750,6 +750,11 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         return;
     }
 
+    if app.overlay == OverlayMode::LiveBep {
+        render_bep_overlay(f, area, app);
+        return;
+    }
+
     let (title, content) = match app.overlay {
         OverlayMode::BisectTree => {
             let tree = app
@@ -790,8 +795,8 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
             (" Live Gate Log [Tab: diff · Enter / Esc close] ", body)
         }
         OverlayMode::FailureJson => (" Failure Card <=2 KB [f / Esc] ", app.failure_cache.clone()),
-        OverlayMode::DiffPreview => (" Commit Diff Preview [Tab: activity · Enter / Esc] ", app.diff_cache.clone()),
-        OverlayMode::None | OverlayMode::Decisions | OverlayMode::Activity => return,
+        OverlayMode::DiffPreview => (" Commit Diff Preview [Tab: BEP/activity · Enter / Esc] ", app.diff_cache.clone()),
+        OverlayMode::None | OverlayMode::Decisions | OverlayMode::Activity | OverlayMode::LiveBep => return,
     };
 
     let lines: Vec<Line<'_>> = match app.overlay {
@@ -811,6 +816,71 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         .title(Span::styled(title, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)));
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block);
     f.render_widget(widget, area);
+}
+
+fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(BLUE))
+        .style(Style::default().bg(SURFACE_0).fg(WHITE))
+        .title(Span::styled(
+            " Live BEP [Tab: raw log -> diff · o: pop-out · Esc close] ",
+            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let Some(ref bep) = app.bep else {
+        f.render_widget(
+            Paragraph::new(" No live BEP summary yet. Press Tab for raw log."),
+            inner,
+        );
+        return;
+    };
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(3)])
+        .split(inner);
+
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(if bep.failed > 0 { RED } else { GREEN }).bg(SURFACE_0))
+        .ratio(bep.progress_ratio())
+        .label(format!(
+            "{} · {}/{} targets · {} pass · {} fail · {} cached",
+            bep.phase, bep.completed, bep.targets_total, bep.passed, bep.failed, bep.cached
+        ));
+    f.render_widget(gauge, rows[0]);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !bep.errors.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " ERRORS",
+            Style::default().fg(RED).add_modifier(Modifier::BOLD),
+        )));
+        for err in &bep.errors {
+            lines.push(Line::from(Span::styled(format!("   ✗ {err}"), Style::default().fg(RED))));
+        }
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled(
+        " RECENT TESTS",
+        Style::default().fg(CYAN_ACCENT).add_modifier(Modifier::BOLD),
+    )));
+    if bep.tests.is_empty() {
+        lines.push(Line::from(Span::styled("   (waiting for test results…)", Style::default().fg(GRAY))));
+    }
+    for t in bep.tests.iter().rev() {
+        let (sym, col) = if t.passed { ("✓", GREEN) } else { ("✗", RED) };
+        let dur = t.duration_s.map(|s| format!(" ({s:.1}s)")).unwrap_or_default();
+        let cache = if t.cached { " [cached]" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(format!("   {sym} "), Style::default().fg(col).add_modifier(Modifier::BOLD)),
+            Span::styled(t.label.clone(), Style::default().fg(WHITE)),
+            Span::styled(format!("{dur}{cache}"), Style::default().fg(GRAY)),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[2]);
 }
 
 pub fn format_bisect_tree(node: &BisectNode, depth: usize) -> String {
@@ -965,6 +1035,7 @@ mod tests {
             extra_worktrees: vec![],
             lease_dirty: Default::default(),
             activity: None,
+            bep: None,
             flywheel: crate::tui::swimlanes::FlywheelSnapshot::default(),
             view: UiView::Classic,
             active_lane: 1,
@@ -1364,7 +1435,28 @@ mod tests {
         // Tab flips to diff preview title.
         app.overlay = OverlayMode::DiffPreview;
         term.draw(|f| render(f, &app)).unwrap();
-        assert!(screen_text(&term).join("\n").contains("Tab: activity"));
+        assert!(screen_text(&term).join("\n").contains("Tab: BEP/activity"));
+    }
+
+    #[test]
+    fn live_bep_overlay_renders_progress_tests_and_errors() {
+        let mut app = sample_app();
+        app.bep = Some(crate::tui::bep::parse_bep_ndjson(
+            &[
+                r#"{"id":{"targetConfigured":{"label":"//a:t1"}},"configured":{}}"#,
+                r#"{"id":{"targetCompleted":{"label":"//a:t1"}},"completed":{"success":true}}"#,
+                r#"{"id":{"testResult":{"label":"//a:t1"}},"testResult":{"status":"PASSED","testAttemptDurationMillis":"1200"}}"#,
+                r#"{"progress":{"stderr":"ERROR: //a:t2 failed\n"}}"#,
+            ]
+            .join("\n"),
+        ));
+        app.overlay = OverlayMode::LiveBep;
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&term).join("\n");
+        assert!(text.contains("Live BEP"), "{text}");
+        assert!(text.contains("//a:t1"), "{text}");
+        assert!(text.contains("ERROR: //a:t2 failed"), "{text}");
     }
 
     #[test]
