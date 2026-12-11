@@ -818,6 +818,22 @@ fn render_bottom_inspector(
                     ),
                 ]),
             ];
+            if it.state == ItemState::Testing {
+                if let Some(ref status_line) = app.live_verify.status_line {
+                    let targets_suffix = app
+                        .live_verify
+                        .target_count
+                        .map(|n| format!(" ({n} targets)"))
+                        .unwrap_or_default();
+                    out.push(Line::from(vec![
+                        Span::styled(" live:   ", Style::default().fg(CYAN)),
+                        Span::styled(
+                            format!("{status_line}{targets_suffix}"),
+                            Style::default().fg(WHITE),
+                        ),
+                    ]));
+                }
+            }
             if let Some(fail) = &it.failure_summary {
                 out.push(Line::from(vec![
                     Span::styled(" failure: ", Style::default().fg(RED)),

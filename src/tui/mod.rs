@@ -351,6 +351,7 @@ pub struct AppState {
     pub diff_cache: String,
     pub failure_cache: String,
     pub log_cache: String,
+    pub live_verify: inspect::LiveVerifyStatus,
 }
 
 impl AppState {
@@ -591,6 +592,7 @@ fn run_loop(
         diff_cache: String::new(),
         failure_cache: String::new(),
         log_cache: String::new(),
+        live_verify: inspect::LiveVerifyStatus::default(),
     };
 
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
@@ -607,8 +609,16 @@ fn run_loop(
                 app.lease_dirty = load_lease_dirty(&app.dag);
                 last_extras = Instant::now();
             }
-            if app.overlay == OverlayMode::LiveLog {
-                app.log_cache = inspect::read_tail_log(&paths.current_log, 40);
+            if app.queue.active_batch.is_some() || app.overlay == OverlayMode::LiveLog {
+                app.live_verify =
+                    inspect::load_live_verify_status(paths, app.queue.active_batch.as_ref());
+                if !app.live_verify.tail_lines.is_empty() {
+                    app.log_cache = app.live_verify.tail_lines.join("\n");
+                } else if app.overlay == OverlayMode::LiveLog {
+                    app.log_cache = inspect::read_tail_log(&paths.current_log, 30);
+                }
+            } else {
+                app.live_verify = inspect::LiveVerifyStatus::default();
             }
             let max_len = app.selectable_rows().len();
             if max_len > 0 && app.selected >= max_len {
@@ -721,29 +731,65 @@ fn run_loop(
                     }
                     KeyCode::Char('l') => {
                         app.overlay = toggle(app.overlay, OverlayMode::LiveLog);
-                        app.log_cache = inspect::read_tail_log(&paths.current_log, 40);
+                        app.live_verify = inspect::load_live_verify_status(
+                            paths,
+                            app.queue.active_batch.as_ref(),
+                        );
+                        app.log_cache = if !app.live_verify.tail_lines.is_empty() {
+                            app.live_verify.tail_lines.join("\n")
+                        } else {
+                            inspect::read_tail_log(&paths.current_log, 30)
+                        };
                     }
                     KeyCode::Char('f') => {
                         app.overlay = toggle(app.overlay, OverlayMode::FailureJson);
                         app.failure_cache = inspect::read_failure_card(paths, app.current_item().as_ref());
                     }
                     KeyCode::Enter => {
+                        let is_verifying_or_quarantined = app
+                            .current_item()
+                            .is_some_and(|it| matches!(it.state, ItemState::Testing | ItemState::Quarantined(_)))
+                            || (app.view == UiView::Swimlanes && app.active_lane == 2);
                         app.overlay = match app.overlay {
+                            OverlayMode::None if is_verifying_or_quarantined => {
+                                app.live_verify = inspect::load_live_verify_status(
+                                    paths,
+                                    app.queue.active_batch.as_ref(),
+                                );
+                                app.log_cache = if !app.live_verify.tail_lines.is_empty() {
+                                    app.live_verify.tail_lines.join("\n")
+                                } else {
+                                    inspect::read_tail_log(&paths.current_log, 30)
+                                };
+                                OverlayMode::LiveLog
+                            }
                             OverlayMode::None if app.current_activity_log().is_some() => {
                                 OverlayMode::Activity
                             }
                             OverlayMode::None => OverlayMode::DiffPreview,
-                            OverlayMode::Activity | OverlayMode::DiffPreview => OverlayMode::None,
+                            OverlayMode::Activity | OverlayMode::DiffPreview | OverlayMode::LiveLog => {
+                                OverlayMode::None
+                            }
                             _ => OverlayMode::DiffPreview,
                         };
                     }
                     KeyCode::Tab => {
-                        if app.current_activity_log().is_some() {
-                            match app.overlay {
-                                OverlayMode::Activity => app.overlay = OverlayMode::DiffPreview,
-                                OverlayMode::DiffPreview => app.overlay = OverlayMode::Activity,
-                                _ => {}
+                        match app.overlay {
+                            OverlayMode::LiveLog => app.overlay = OverlayMode::DiffPreview,
+                            OverlayMode::DiffPreview
+                                if app.current_item().is_some_and(|it| {
+                                    matches!(it.state, ItemState::Testing | ItemState::Quarantined(_))
+                                }) =>
+                            {
+                                app.overlay = OverlayMode::LiveLog;
                             }
+                            OverlayMode::Activity if app.current_activity_log().is_some() => {
+                                app.overlay = OverlayMode::DiffPreview;
+                            }
+                            OverlayMode::DiffPreview if app.current_activity_log().is_some() => {
+                                app.overlay = OverlayMode::Activity;
+                            }
+                            _ => {}
                         }
                     }
                     KeyCode::Char('p') => {

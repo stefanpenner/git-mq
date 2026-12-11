@@ -764,7 +764,31 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
             };
             (" Bisect Tree [b / Esc] ", rendered)
         }
-        OverlayMode::LiveLog => (" Live Verify Log [l / Esc] ", app.log_cache.clone()),
+        OverlayMode::LiveLog => {
+            let mut header_parts = Vec::new();
+            if let Some(ref b) = app.queue.active_batch {
+                header_parts.push(format!("Batch #{}", b.batch_number));
+                if let Some(ref g) = app.live_verify.gate_name {
+                    header_parts.push(format!("gate={g}"));
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let elapsed = now.saturating_sub(b.started_at);
+                header_parts.push(format!("elapsed={elapsed}s"));
+                if let Some(n) = app.live_verify.target_count {
+                    header_parts.push(format!("targets={n}"));
+                }
+                header_parts.push(format!("items={}", b.items.join(", ")));
+            }
+            let body = if header_parts.is_empty() {
+                app.log_cache.clone()
+            } else {
+                format!("{}\n{}\n{}", header_parts.join(" · "), "─".repeat(60), app.log_cache)
+            };
+            (" Live Gate Log [Tab: diff · Enter / Esc close] ", body)
+        }
         OverlayMode::FailureJson => (" Failure Card <=2 KB [f / Esc] ", app.failure_cache.clone()),
         OverlayMode::DiffPreview => (" Commit Diff Preview [Tab: activity · Enter / Esc] ", app.diff_cache.clone()),
         OverlayMode::None | OverlayMode::Decisions | OverlayMode::Activity => return,
@@ -956,6 +980,7 @@ mod tests {
             diff_cache: "+ added line\n- removed line".into(),
             failure_cache: String::new(),
             log_cache: String::new(),
+            live_verify: crate::tui::inspect::LiveVerifyStatus::default(),
         }
     }
 
