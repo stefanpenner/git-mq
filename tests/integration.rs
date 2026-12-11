@@ -3814,3 +3814,163 @@ run = "true"
         t0.elapsed()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn t45_opt_in_twig_backend_invokes_stub_and_falls_back_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 2
+
+[worktrees]
+backend = "twig"
+
+[[gates]]
+name = "ok"
+run = "true"
+"#,
+    );
+
+    let stub_dir = f._tmp.path().join("stub-bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let log_file = f._tmp.path().join("twig-calls.log");
+    let fail_flag = f._tmp.path().join("twig-fail");
+    let stub_path = stub_dir.join("git-twig");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+if [ -f "{fail}" ]; then
+  echo "simulated twig failure" >&2
+  exit 42
+fi
+# Delegate to git worktree add so the created worktree is real.
+shift # drop "new"
+exec git worktree add "$@"
+"#,
+        log = log_file.display(),
+        fail = fail_flag.display()
+    );
+    std::fs::write(&stub_path, script).unwrap();
+    let mut perms = std::fs::metadata(&stub_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub_path, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let bin = env!("CARGO_BIN_EXE_git-mq");
+
+    // 1. `wt new` with backend = "twig" invokes `git-twig new -b ...`
+    let out = Command::new(bin)
+        .current_dir(&f.work)
+        .env("PATH", &path_env)
+        .env_remove("MQ_WORKTREE_BACKEND")
+        .args(["wt", "new", "twig-wt", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "wt new failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wt_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let wt_path = PathBuf::from(wt_json["lease"]["path"].as_str().unwrap());
+    assert!(wt_path.join(".git").exists());
+
+    // 2. `submit` + `drain --once` with backend = "twig" invokes `git-twig new --detach ...`
+    std::fs::write(wt_path.join("twig.txt"), "hello\n").unwrap();
+    assert!(Command::new("git")
+        .current_dir(&wt_path)
+        .args(["add", "twig.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&wt_path)
+        .args(["commit", "-m", "twig commit"])
+        .status()
+        .unwrap()
+        .success());
+    let sub = Command::new(bin)
+        .current_dir(&wt_path)
+        .env("PATH", &path_env)
+        .env_remove("MQ_WORKTREE_BACKEND")
+        .args(["submit", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        sub.status.success(),
+        "submit failed: {}",
+        String::from_utf8_lossy(&sub.stderr)
+    );
+    let dr = Command::new(bin)
+        .current_dir(&f.work)
+        .env("PATH", &path_env)
+        .env_remove("MQ_WORKTREE_BACKEND")
+        .args(["drain", "--once", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        dr.status.success(),
+        "drain failed: {}",
+        String::from_utf8_lossy(&dr.stderr)
+    );
+    let dr_json: Value = serde_json::from_slice(&dr.stdout).unwrap();
+    assert_eq!(dr_json["landed"].as_array().unwrap().len(), 1, "{dr_json}");
+
+    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_text.contains("new -b "),
+        "expected `git-twig new -b ...` call, got:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("new --detach "),
+        "expected `git-twig new --detach ...` call for warm drain worktree, got:\n{log_text}"
+    );
+
+    // 3. `MQ_WORKTREE_BACKEND=git` must NOT invoke `git-twig` even when on PATH.
+    let before_lines = log_text.lines().count();
+    let out_git = Command::new(bin)
+        .current_dir(&f.work)
+        .env("PATH", &path_env)
+        .env("MQ_WORKTREE_BACKEND", "git")
+        .args(["wt", "new", "git-only-wt", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_git.status.success(),
+        "wt new (git backend) failed: {}",
+        String::from_utf8_lossy(&out_git.stderr)
+    );
+    let after_git_lines = std::fs::read_to_string(&log_file).unwrap().lines().count();
+    assert_eq!(
+        before_lines, after_git_lines,
+        "backend=git unexpectedly invoked git-twig"
+    );
+
+    // 4. Failing `git-twig` falls back cleanly to `git worktree add`.
+    std::fs::write(&fail_flag, "1").unwrap();
+    let out_fb = Command::new(bin)
+        .current_dir(&f.work)
+        .env("PATH", &path_env)
+        .env_remove("MQ_WORKTREE_BACKEND")
+        .args(["wt", "new", "fallback-wt", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_fb.status.success(),
+        "wt new fallback failed: {}",
+        String::from_utf8_lossy(&out_fb.stderr)
+    );
+    let fb_json: Value = serde_json::from_slice(&out_fb.stdout).unwrap();
+    assert!(PathBuf::from(fb_json["lease"]["path"].as_str().unwrap())
+        .join(".git")
+        .exists());
+}

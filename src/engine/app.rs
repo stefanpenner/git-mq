@@ -266,7 +266,7 @@ pub fn build_impact_json(
     } else {
         PathBuf::from(&cfg.worktree.path)
     };
-    repo.prepare_warm_worktree(&wt_path, &base_sha)?;
+    repo.prepare_warm_worktree(&wt_path, &base_sha, cfg.worktrees.backend)?;
 
     let diff_against_base = |sha: &str| -> Vec<String> {
         let spec = format!("{base_sha}...{sha}");
