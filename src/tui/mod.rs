@@ -2,6 +2,7 @@ pub mod activity;
 pub mod bep;
 pub mod inspect;
 pub mod swimlanes;
+pub mod timeline;
 pub mod widgets;
 
 use anyhow::Result;
@@ -339,6 +340,10 @@ pub struct AppState {
     pub activity: Option<(String, activity::Activity)>,
     /// Live Bazel BEP snapshot for the active/verifying batch.
     pub bep: Option<bep::BepSnapshot>,
+    /// Lazily-loaded Waterfall Timeline (loaded on-demand ONLY when viewing Timeline).
+    pub timeline: Option<timeline::Timeline>,
+    /// Waterfall sort mode: `true` = by duration descending, `false` = by start time ascending.
+    pub timeline_sort_by_dur: bool,
     pub flywheel: FlywheelSnapshot,
     pub view: UiView,
     pub active_lane: usize,
@@ -603,6 +608,8 @@ fn run_loop(
         lease_dirty: Default::default(),
         activity: None,
         bep: None,
+        timeline: None,
+        timeline_sort_by_dur: true,
         flywheel: load_flywheel_snapshot(repo.root()),
         view: UiView::Swimlanes,
         active_lane: 1,
@@ -806,16 +813,32 @@ fn run_loop(
                             OverlayMode::Activity
                             | OverlayMode::DiffPreview
                             | OverlayMode::LiveLog
-                            | OverlayMode::LiveBep => OverlayMode::None,
+                            | OverlayMode::LiveBep
+                            | OverlayMode::Timeline => OverlayMode::None,
                             _ => OverlayMode::DiffPreview,
                         };
                     }
                     KeyCode::Char('o') => {
                         app.status_msg = pop_out_rex_pane(&app, paths);
                     }
+                    KeyCode::Char('s') if app.overlay == OverlayMode::Timeline => {
+                        app.timeline_sort_by_dur = !app.timeline_sort_by_dur;
+                    }
                     KeyCode::Tab => {
                         match app.overlay {
-                            OverlayMode::LiveBep => app.overlay = OverlayMode::LiveLog,
+                            OverlayMode::LiveBep => {
+                                let bn = app
+                                    .queue
+                                    .active_batch
+                                    .as_ref()
+                                    .map(|b| b.batch_number)
+                                    .unwrap_or(app.queue.batch_counter);
+                                if bn > 0 {
+                                    app.timeline = timeline::load_batch_timeline(paths, bn);
+                                }
+                                app.overlay = OverlayMode::Timeline;
+                            }
+                            OverlayMode::Timeline => app.overlay = OverlayMode::LiveLog,
                             OverlayMode::LiveLog => app.overlay = OverlayMode::DiffPreview,
                             OverlayMode::DiffPreview
                                 if app.current_item().is_some_and(|it| {
@@ -825,8 +848,24 @@ fn run_loop(
                                 app.overlay = if app.bep.is_some() {
                                     OverlayMode::LiveBep
                                 } else {
-                                    OverlayMode::LiveLog
+                                    let bn = app
+                                        .queue
+                                        .active_batch
+                                        .as_ref()
+                                        .map(|b| b.batch_number)
+                                        .unwrap_or(app.queue.batch_counter);
+                                    if bn > 0 {
+                                        app.timeline = timeline::load_batch_timeline(paths, bn);
+                                    }
+                                    OverlayMode::Timeline
                                 };
+                            }
+                            OverlayMode::DiffPreview if app.current_item().is_some() => {
+                                let bn = app.queue.batch_counter;
+                                if bn > 0 {
+                                    app.timeline = timeline::load_batch_timeline(paths, bn);
+                                }
+                                app.overlay = OverlayMode::Timeline;
                             }
                             OverlayMode::Activity if app.current_activity_log().is_some() => {
                                 app.overlay = OverlayMode::DiffPreview;

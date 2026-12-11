@@ -754,6 +754,10 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         render_bep_overlay(f, area, app);
         return;
     }
+    if app.overlay == OverlayMode::Timeline {
+        render_timeline_overlay(f, area, app);
+        return;
+    }
 
     let (title, content) = match app.overlay {
         OverlayMode::BisectTree => {
@@ -796,7 +800,11 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         }
         OverlayMode::FailureJson => (" Failure Card <=2 KB [f / Esc] ", app.failure_cache.clone()),
         OverlayMode::DiffPreview => (" Commit Diff Preview [Tab: BEP/activity · Enter / Esc] ", app.diff_cache.clone()),
-        OverlayMode::None | OverlayMode::Decisions | OverlayMode::Activity | OverlayMode::LiveBep => return,
+        OverlayMode::None
+        | OverlayMode::Decisions
+        | OverlayMode::Activity
+        | OverlayMode::LiveBep
+        | OverlayMode::Timeline => return,
     };
 
     let lines: Vec<Line<'_>> = match app.overlay {
@@ -881,6 +889,78 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         ]));
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[2]);
+}
+
+fn render_timeline_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let sort_lbl = if app.timeline_sort_by_dur { "duration" } else { "start" };
+    let title = match &app.timeline {
+        Some(tl) => format!(
+            " Waterfall Timeline · Batch #{} · {:.1}s ({}) · sort:{sort_lbl} [s toggle · Tab next · Esc close] ",
+            tl.batch_number, tl.total_s, tl.source
+        ),
+        None => " Waterfall Timeline [Tab next · Esc close] ".into(),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(CYAN_ACCENT))
+        .style(Style::default().bg(SURFACE_0).fg(WHITE))
+        .title(Span::styled(title, Style::default().fg(CYAN_ACCENT).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let Some(ref tl) = app.timeline else {
+        f.render_widget(
+            Paragraph::new(" No profile.gz or BEP timeline available for this batch."),
+            inner,
+        );
+        return;
+    };
+
+    let bar_w = (inner.width as usize).saturating_sub(52).clamp(12, 48);
+    let mid_s = tl.total_s / 2.0;
+    let ruler = format!(
+        " [0.0s{:^w$}{:.1}s]  span",
+        format!("{mid_s:.1}s"),
+        tl.total_s,
+        w = bar_w.saturating_sub(10).max(4)
+    );
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(ruler, Style::default().fg(GRAY)))];
+
+    let mut spans = tl.spans.clone();
+    if app.timeline_sort_by_dur {
+        spans.sort_by(|a, b| b.dur_s.partial_cmp(&a.dur_s).unwrap_or(std::cmp::Ordering::Equal));
+    } else {
+        spans.sort_by(|a, b| a.start_s.partial_cmp(&b.start_s).unwrap_or(std::cmp::Ordering::Equal));
+    }
+
+    let max_rows = (inner.height as usize).saturating_sub(1);
+    for sp in spans.into_iter().take(max_rows) {
+        let s_col = ((sp.start_s / tl.total_s) * bar_w as f64).floor() as usize;
+        let e_col = (((sp.start_s + sp.dur_s) / tl.total_s) * bar_w as f64).ceil() as usize;
+        let s_idx = s_col.min(bar_w.saturating_sub(1));
+        let e_idx = e_col.max(s_idx + 1).min(bar_w);
+
+        let pre = "░".repeat(s_idx);
+        let mid = "█".repeat(e_idx - s_idx);
+        let post = "░".repeat(bar_w - e_idx);
+
+        let col = match sp.kind {
+            crate::tui::timeline::SpanKind::Compile => CYAN_ACCENT,
+            crate::tui::timeline::SpanKind::QueueWait => YELLOW,
+            crate::tui::timeline::SpanKind::TestPass => GREEN,
+            crate::tui::timeline::SpanKind::TestFail => RED,
+            crate::tui::timeline::SpanKind::Analysis => GRAY,
+        };
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(pre, Style::default().fg(BORDER)),
+            Span::styled(mid, Style::default().fg(col)),
+            Span::styled(post, Style::default().fg(BORDER)),
+            Span::styled(format!(" {:>5.1}s ", sp.dur_s), Style::default().fg(WHITE)),
+            Span::styled(sp.label, Style::default().fg(OFF_WHITE)),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 pub fn format_bisect_tree(node: &BisectNode, depth: usize) -> String {
@@ -1036,6 +1116,8 @@ mod tests {
             lease_dirty: Default::default(),
             activity: None,
             bep: None,
+            timeline: None,
+            timeline_sort_by_dur: true,
             flywheel: crate::tui::swimlanes::FlywheelSnapshot::default(),
             view: UiView::Classic,
             active_lane: 1,
@@ -1457,6 +1539,26 @@ mod tests {
         assert!(text.contains("Live BEP"), "{text}");
         assert!(text.contains("//a:t1"), "{text}");
         assert!(text.contains("ERROR: //a:t2 failed"), "{text}");
+    }
+
+    #[test]
+    fn waterfall_timeline_overlay_renders_gantt_bars_and_sort_toggle() {
+        let mut app = sample_app();
+        app.timeline = crate::tui::timeline::parse_chrome_trace(
+            r#"{"traceEvents":[
+                {"cat":"action processing","name":"Compiling Rust rlib starlift_emit (36 files)","ts":0,"dur":38500000},
+                {"cat":"Remote execution queuing time","name":"queue","ts":5000000,"dur":12000000}
+            ]}"#,
+            360,
+        );
+        app.overlay = OverlayMode::Timeline;
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| render(f, &app)).unwrap();
+        let text = screen_text(&term).join("\n");
+        assert!(text.contains("Waterfall Timeline"), "{text}");
+        assert!(text.contains("Batch #360"), "{text}");
+        assert!(text.contains("38.5s"), "{text}");
+        assert!(text.contains("█"), "{text}");
     }
 
     #[test]
