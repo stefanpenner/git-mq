@@ -355,6 +355,28 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Move selection up (`delta < 0`) or down (`delta > 0`) in Swimlanes view, seamlessly
+    /// crossing lane boundaries to the next/previous non-empty lane.
+    pub fn step_swimlane_selection(&mut self, lane_lens: [usize; 4], delta: isize) {
+        let l = self.active_lane.min(3);
+        let len = lane_lens[l];
+        if delta > 0 {
+            if len > 0 && self.lane_selected[l] + 1 < len {
+                self.lane_selected[l] += 1;
+            } else if let Some(next_l) = ((l + 1)..4).find(|&i| lane_lens[i] > 0) {
+                self.active_lane = next_l;
+                self.lane_selected[next_l] = 0;
+            }
+        } else if delta < 0 {
+            if len > 0 && self.lane_selected[l] > 0 {
+                self.lane_selected[l] -= 1;
+            } else if let Some(prev_l) = (0..l).rev().find(|&i| lane_lens[i] > 0) {
+                self.active_lane = prev_l;
+                self.lane_selected[prev_l] = lane_lens[prev_l] - 1;
+            }
+        }
+    }
+
     pub fn ordered_stack_nodes(&self) -> Vec<(DagNode, String, bool, usize)> {
         let query = self.search_query.trim().to_lowercase();
         let mut out = Vec::new();
@@ -706,19 +728,18 @@ fn run_loop(
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         if app.view == UiView::Swimlanes {
-                            let l = app.active_lane.min(3);
-                            app.lane_selected[l] = app.lane_selected[l].saturating_sub(1);
+                            let lanes = swimlanes::build_lanes(&app);
+                            let lens = [lanes[0].len(), lanes[1].len(), lanes[2].len(), lanes[3].len()];
+                            app.step_swimlane_selection(lens, -1);
                         } else {
                             app.selected = app.selected.saturating_sub(1);
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if app.view == UiView::Swimlanes {
-                            let l = app.active_lane.min(3);
-                            let len = swimlanes::build_lanes(&app)[l].len();
-                            if len > 0 {
-                                app.lane_selected[l] = (app.lane_selected[l] + 1).min(len - 1);
-                            }
+                            let lanes = swimlanes::build_lanes(&app);
+                            let lens = [lanes[0].len(), lanes[1].len(), lanes[2].len(), lanes[3].len()];
+                            app.step_swimlane_selection(lens, 1);
                         } else {
                             let len = app.selectable_rows().len();
                             if len > 0 {

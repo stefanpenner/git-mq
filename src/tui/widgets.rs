@@ -1366,4 +1366,28 @@ mod tests {
         term.draw(|f| render(f, &app)).unwrap();
         assert!(screen_text(&term).join("\n").contains("Tab: activity"));
     }
+
+    #[test]
+    fn swimlane_up_down_traverses_across_non_empty_lanes() {
+        let mut app = sample_app();
+        // Lane 0 has 2 items, lane 1 is empty, lane 2 has 1 item, lane 3 has 2 items.
+        let lens = [2, 0, 1, 2];
+        app.active_lane = 0;
+        app.lane_selected = [0, 0, 0, 0];
+
+        app.step_swimlane_selection(lens, 1);
+        assert_eq!((app.active_lane, app.lane_selected[0]), (0, 1));
+        // Down at end of lane 0 skips empty lane 1 -> lane 2 item 0.
+        app.step_swimlane_selection(lens, 1);
+        assert_eq!((app.active_lane, app.lane_selected[2]), (2, 0));
+        // Down at end of lane 2 -> lane 3 item 0.
+        app.step_swimlane_selection(lens, 1);
+        assert_eq!((app.active_lane, app.lane_selected[3]), (3, 0));
+        // Up at start of lane 3 -> lane 2 last item (0).
+        app.step_swimlane_selection(lens, -1);
+        assert_eq!((app.active_lane, app.lane_selected[2]), (2, 0));
+        // Up at start of lane 2 skips empty lane 1 -> lane 0 last item (1).
+        app.step_swimlane_selection(lens, -1);
+        assert_eq!((app.active_lane, app.lane_selected[0]), (0, 1));
+    }
 }
