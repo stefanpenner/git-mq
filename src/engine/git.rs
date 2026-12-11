@@ -565,7 +565,12 @@ impl GitRepo {
     }
 
     /// Ensure the persistent warm detached worktree exists and is cleanly reset to `base_sha`.
-    pub fn prepare_warm_worktree(&self, wt_path: &Path, base_sha: &str) -> Result<()> {
+    pub fn prepare_warm_worktree(
+        &self,
+        wt_path: &Path,
+        base_sha: &str,
+        backend: crate::engine::config::WorktreeBackend,
+    ) -> Result<()> {
         if !wt_path.join(".git").exists() {
             if let Some(parent) = wt_path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -578,7 +583,13 @@ impl GitRepo {
                 .args(["worktree", "prune"])
                 .output();
             let wt_str = wt_path.to_str().ok_or_else(|| anyhow!("non-utf8 worktree path"))?;
-            GitRepo::run_git(&self.root, &["worktree", "add", "--detach", "--force", wt_str, base_sha])?;
+            GitRepo::add_worktree_with_backend(
+                &self.root,
+                backend,
+                None,
+                wt_str,
+                base_sha,
+            )?;
         } else {
             let _ = Command::new("git")
                 .current_dir(wt_path)
@@ -1067,6 +1078,75 @@ impl GitRepo {
         cherry.lines().any(|line| line.starts_with("+ "))
     }
 
+    /// Build arguments for `git-twig` (`new -b <branch> <dest> <base>` or `new --detach <dest> <base>`).
+    pub fn build_twig_add_args(branch: Option<&str>, wt_path: &str, base_sha: &str) -> Vec<String> {
+        match branch {
+            Some(b) => vec![
+                "new".into(),
+                "-b".into(),
+                b.into(),
+                wt_path.into(),
+                base_sha.into(),
+            ],
+            None => vec![
+                "new".into(),
+                "--detach".into(),
+                wt_path.into(),
+                base_sha.into(),
+            ],
+        }
+    }
+
+    /// Locate `git-twig` on `PATH`, if installed.
+    pub fn find_git_twig_bin() -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["git-twig", "git-twig.exe"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    /// Materialize a linked worktree using the configured backend (`git` default, or opt-in
+    /// `twig` / `auto`), falling back cleanly to `git worktree add` if `git-twig` is unavailable
+    /// or fails on the target filesystem.
+    pub fn add_worktree_with_backend(
+        repo_root: &Path,
+        backend: crate::engine::config::WorktreeBackend,
+        branch: Option<&str>,
+        wt_path: &str,
+        base_sha: &str,
+    ) -> Result<()> {
+        use crate::engine::config::WorktreeBackend;
+        let eff = backend.effective();
+        if matches!(eff, WorktreeBackend::Twig | WorktreeBackend::Auto) {
+            if let Some(twig) = Self::find_git_twig_bin() {
+                let args = Self::build_twig_add_args(branch, wt_path, base_sha);
+                if let Ok(out) = Command::new(&twig).current_dir(repo_root).args(&args).output() {
+                    if out.status.success() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        match branch {
+            Some(b) => {
+                Self::run_git(repo_root, &["worktree", "add", "-B", b, wt_path, base_sha])?;
+            }
+            None => {
+                Self::run_git(
+                    repo_root,
+                    &["worktree", "add", "--detach", "--force", wt_path, base_sha],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
         let out = Command::new("git")
             .current_dir(dir)
@@ -1122,3 +1202,60 @@ fn is_lease_or_race_error(stderr: &str) -> bool {
         || lower.contains("cannot lock ref")
 }
 
+
+#[cfg(test)]
+mod twig_backend_tests {
+    use super::GitRepo;
+    use crate::engine::config::{MqConfig, WorktreeBackend};
+
+    #[test]
+    fn parses_worktree_backend_defaults_and_opt_in() {
+        let def: MqConfig = toml::from_str("").unwrap();
+        assert_eq!(def.worktrees.backend, WorktreeBackend::Git);
+        for (raw, exp) in [
+            ("git", WorktreeBackend::Git),
+            ("twig", WorktreeBackend::Twig),
+            ("auto", WorktreeBackend::Auto),
+        ] {
+            let c: MqConfig = toml::from_str(&format!("[worktrees]\nbackend = \"{raw}\"\n")).unwrap();
+            assert_eq!(c.worktrees.backend, exp);
+        }
+    }
+
+    #[test]
+    fn twig_add_args_constructs_branch_and_detached_forms() {
+        assert_eq!(
+            GitRepo::build_twig_add_args(Some("wt/feat"), "/tmp/w", "abc123"),
+            vec!["new", "-b", "wt/feat", "/tmp/w", "abc123"]
+        );
+        assert_eq!(
+            GitRepo::build_twig_add_args(None, "/tmp/w", "abc123"),
+            vec!["new", "--detach", "/tmp/w", "abc123"]
+        );
+    }
+
+    #[test]
+    fn add_worktree_with_twig_backend_falls_back_cleanly_to_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        GitRepo::run_git(&repo, &["init", "-b", "main"]).unwrap();
+        GitRepo::run_git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        GitRepo::run_git(&repo, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "hi\n").unwrap();
+        GitRepo::run_git(&repo, &["add", "a.txt"]).unwrap();
+        GitRepo::run_git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+        GitRepo::run_git(&repo, &["commit", "-m", "init"]).unwrap();
+        let sha = GitRepo::run_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let wt = tmp.path().join("wt1");
+        GitRepo::add_worktree_with_backend(
+            &repo,
+            WorktreeBackend::Twig,
+            Some("wt/fallback"),
+            wt.to_str().unwrap(),
+            sha.trim(),
+        )
+        .unwrap();
+        assert!(wt.join("a.txt").exists());
+    }
+}

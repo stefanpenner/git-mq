@@ -319,6 +319,34 @@ fn default_slot_prefix() -> String {
     "wt-slot-".into()
 }
 
+/// Backend used to materialize new linked worktrees (strictly opt-in; defaults to `git`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeBackend {
+    #[default]
+    Git,
+    Twig,
+    Auto,
+}
+
+impl WorktreeBackend {
+    /// Resolve effective backend, honoring the `MQ_WORKTREE_BACKEND` env override when set.
+    pub fn effective(self) -> Self {
+        match std::env::var("MQ_WORKTREE_BACKEND")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("git") => Self::Git,
+            Some("twig") => Self::Twig,
+            Some("auto") => Self::Auto,
+            _ => self,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorktreesConfig {
@@ -328,6 +356,7 @@ pub struct WorktreesConfig {
     pub pool_size: usize,
     pub slot_prefix: String,
     pub clean_ignored: bool,
+    pub backend: WorktreeBackend,
 }
 
 impl Default for WorktreesConfig {
@@ -339,6 +368,7 @@ impl Default for WorktreesConfig {
             pool_size: 0,
             slot_prefix: default_slot_prefix(),
             clean_ignored: false,
+            backend: WorktreeBackend::Git,
         }
     }
 }
