@@ -212,6 +212,94 @@ pub fn load_batch_timeline(paths: &MqPaths, batch_number: u64) -> Option<Timelin
     None
 }
 
+/// Convert a `Timeline` into standard OTLP `resourceSpans` JSON suitable for `otel-explorer`.
+pub fn to_otlp_json(tl: &Timeline) -> String {
+    let trace_id = format!("{:032x}", tl.batch_number.max(1));
+    let root_span_id = format!("{:016x}", 1u64);
+    let base_ns: u128 = 1_700_000_000_000_000_000;
+    let total_ns = (tl.total_s * 1e9) as u128;
+
+    let mut spans_json = vec![serde_json::json!({
+        "traceId": trace_id,
+        "spanId": root_span_id,
+        "name": format!("git-mq batch #{}", tl.batch_number),
+        "kind": 1,
+        "startTimeUnixNano": base_ns.to_string(),
+        "endTimeUnixNano": (base_ns + total_ns).to_string(),
+        "attributes": [
+            {"key": "git_mq.batch", "value": {"intValue": tl.batch_number.to_string()}},
+            {"key": "git_mq.source", "value": {"stringValue": tl.source}},
+        ],
+        "status": {"code": 1}
+    })];
+
+    for (idx, sp) in tl.spans.iter().enumerate() {
+        let s_ns = base_ns + (sp.start_s * 1e9) as u128;
+        let e_ns = s_ns + (sp.dur_s * 1e9) as u128;
+        let (kind_str, status_code) = match sp.kind {
+            SpanKind::Compile => ("compile", 1),
+            SpanKind::QueueWait => ("queue_wait", 1),
+            SpanKind::TestPass => ("test", 1),
+            SpanKind::TestFail => ("test_fail", 2),
+            SpanKind::Analysis => ("analysis", 1),
+        };
+        spans_json.push(serde_json::json!({
+            "traceId": trace_id,
+            "spanId": format!("{:016x}", (idx as u64) + 2),
+            "parentSpanId": root_span_id,
+            "name": sp.label,
+            "kind": 1,
+            "startTimeUnixNano": s_ns.to_string(),
+            "endTimeUnixNano": e_ns.to_string(),
+            "attributes": [
+                {"key": "git_mq.span.kind", "value": {"stringValue": kind_str}},
+            ],
+            "status": {"code": status_code}
+        }));
+    }
+
+    let doc = serde_json::json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    {"key": "service.name", "value": {"stringValue": "git-mq"}}
+                ]
+            },
+            "scopeSpans": [{
+                "scope": {"name": "git-mq.timeline"},
+                "spans": spans_json
+            }]
+        }]
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
+}
+
+/// Resolve an external trace viewer (`$MQ_TRACE_VIEWER` or `otel-explorer` on `PATH`).
+pub fn resolve_trace_viewer() -> Option<String> {
+    if let Ok(v) = std::env::var("MQ_TRACE_VIEWER") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join("otel-explorer");
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Export a batch's timeline to a temp OTLP JSON file for external viewers like `otel-explorer`.
+pub fn export_batch_otlp(paths: &MqPaths, batch_number: u64) -> Option<std::path::PathBuf> {
+    let tl = load_batch_timeline(paths, batch_number)?;
+    let out = std::env::temp_dir().join(format!("git-mq-batch-{batch_number}.otlp.json"));
+    std::fs::write(&out, to_otlp_json(&tl)).ok()?;
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +336,24 @@ mod tests {
         assert_eq!(tl.spans[0].kind, SpanKind::TestPass);
         assert_eq!(tl.spans[1].kind, SpanKind::TestFail);
         assert!((tl.total_s - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn converts_timeline_to_valid_otlp_json() {
+        let tl = parse_chrome_trace(
+            r#"{"traceEvents":[
+                {"cat":"action processing","name":"Compiling Rust rlib a (1 file)","ts":0,"dur":2000000}
+            ]}"#,
+            42,
+        )
+        .unwrap();
+        let otlp = to_otlp_json(&tl);
+        let v: Value = serde_json::from_str(&otlp).unwrap();
+        let spans = v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert_eq!(spans.len(), 2); // root batch span + 1 action span
+        assert_eq!(spans[0]["name"], "git-mq batch #42");
+        assert_eq!(spans[1]["name"], "rlib a (1 file)");
     }
 }

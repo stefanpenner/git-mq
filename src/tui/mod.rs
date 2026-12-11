@@ -821,6 +821,9 @@ fn run_loop(
                     KeyCode::Char('o') => {
                         app.status_msg = pop_out_rex_pane(&app, paths);
                     }
+                    KeyCode::Char('O') => {
+                        app.status_msg = open_external_trace_viewer(&app, paths, terminal);
+                    }
                     KeyCode::Char('s') if app.overlay == OverlayMode::Timeline => {
                         app.timeline_sort_by_dur = !app.timeline_sort_by_dur;
                     }
@@ -1017,5 +1020,54 @@ fn pop_out_rex_pane(app: &AppState, paths: &MqPaths) -> String {
     {
         Ok(_) => format!("Popped out Rex pane tailing {target_log}"),
         Err(e) => format!("rex split failed: {e}"),
+    }
+}
+
+/// Launch an external trace viewer (`$MQ_TRACE_VIEWER` or `otel-explorer`) on the batch's
+/// exported OTLP JSON via `rex split` (when in Rex) or terminal suspend-and-resume.
+fn open_external_trace_viewer(
+    app: &AppState,
+    paths: &MqPaths,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> String {
+    let Some(viewer) = timeline::resolve_trace_viewer() else {
+        return "No trace viewer found (install otel-explorer or set $MQ_TRACE_VIEWER)".into();
+    };
+    let bn = app
+        .timeline
+        .as_ref()
+        .map(|t| t.batch_number)
+        .or_else(|| app.queue.active_batch.as_ref().map(|b| b.batch_number))
+        .unwrap_or(app.queue.batch_counter);
+    if bn == 0 {
+        return "No batch trace available yet".into();
+    }
+    let Some(otlp_path) = timeline::export_batch_otlp(paths, bn) else {
+        return format!("No profile/BEP trace found for batch #{bn}");
+    };
+    let otlp_s = otlp_path.to_string_lossy().into_owned();
+    if let Ok(block) = std::env::var("REX_BLOCK") {
+        return match std::process::Command::new("rex")
+            .args(["split", "-b", &block, "--split=below", "--", &viewer, &otlp_s])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => format!("Opened batch #{bn} in {viewer} (Rex split)"),
+            Err(e) => format!("rex split failed: {e}"),
+        };
+    }
+    // Non-Rex terminal: suspend TUI, run viewer interactively, then resume cleanly.
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    let status = std::process::Command::new(&viewer).arg(&otlp_s).status();
+    let _ = enable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = terminal.clear();
+    match status {
+        Ok(_) => format!("Closed {viewer} for batch #{bn}"),
+        Err(e) => format!("failed to launch {viewer}: {e}"),
     }
 }
