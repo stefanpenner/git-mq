@@ -819,7 +819,7 @@ fn run_loop(
                         };
                     }
                     KeyCode::Char('o') => {
-                        app.status_msg = pop_out_rex_pane(&app, paths);
+                        app.status_msg = pop_out_rex_pane(&app, paths, terminal);
                     }
                     KeyCode::Char('O') => {
                         app.status_msg = open_external_trace_viewer(&app, paths, terminal);
@@ -991,15 +991,93 @@ fn toggle(curr: OverlayMode, target: OverlayMode) -> OverlayMode {
     }
 }
 
-/// Non-blocking `o` pop-out: splits a native scrollable Rex pane below `$REX_BLOCK` tailing
-/// the selected worktree's `activity_log` or the active batch's live log.
-fn pop_out_rex_pane(app: &AppState, paths: &MqPaths) -> String {
+/// Parse `rex session inspect --json` output and find the first block whose `label` matches
+/// `target_label` (case-sensitive, then case-insensitive fallback).
+pub fn find_rex_block_by_label(session_json: &str, target_label: &str) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_str(session_json).ok()?;
+    let mut ci_match: Option<String> = None;
+    for win in doc.get("windows")?.as_array()? {
+        for layer in win.get("layers")?.as_array()? {
+            for b in layer.get("blocks")?.as_array()? {
+                let lbl = b.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                let id = b.get("block_id").and_then(|v| v.as_str())?;
+                if lbl == target_label {
+                    return Some(id.to_string());
+                }
+                if ci_match.is_none() && lbl.eq_ignore_ascii_case(target_label) {
+                    ci_match = Some(id.to_string());
+                }
+            }
+        }
+    }
+    ci_match
+}
+
+/// Smart `o` pop-out / jump:
+/// - On a WORKTREE: focuses the existing Rex pane matching `owner` (switching windows if needed);
+///   never falls back to raw `tail -F *.jsonl`.
+/// - On a VERIFYING/QUARANTINED/LANDED item: opens `otel-explorer` / `$MQ_TRACE_VIEWER` if
+///   available with a trace, else tails the non-Bazel batch log in a Rex split.
+fn pop_out_rex_pane(
+    app: &AppState,
+    paths: &MqPaths,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> String {
+    if let Some(SelectableRow::Stack(node)) = app.current_row() {
+        let Ok(block) = std::env::var("REX_BLOCK") else {
+            return "o jump requires Rex ($REX_BLOCK unset)".into();
+        };
+        if let Some(owner) = node.owner.as_deref().filter(|o| !o.is_empty()) {
+            if let Ok(out) = std::process::Command::new("rex")
+                .args(["session", "inspect", "-s", &block, "--json"])
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    if let Some(target_id) = find_rex_block_by_label(&raw, owner) {
+                        return match std::process::Command::new("rex")
+                            .args(["block", "focus", "-s", &block, &target_id])
+                            .status()
+                        {
+                            Ok(s) if s.success() => format!("Focused Rex pane '{owner}'"),
+                            Ok(s) => format!("rex block focus exited {s}"),
+                            Err(e) => format!("rex block focus failed: {e}"),
+                        };
+                    }
+                }
+            }
+        }
+        // Fallback: open a clean shell in the worktree directory (never raw `tail -F *.jsonl`).
+        let wt_dir = node.display_path().to_string();
+        return match std::process::Command::new("rex")
+            .args(["split", "-b", &block, "--split=below", "--cwd", &wt_dir])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => format!("Opened Rex shell in {wt_dir}"),
+            Err(e) => format!("rex split failed: {e}"),
+        };
+    }
+
+    // On a queue item / batch: prefer external trace viewer (`otel-explorer` / `$MQ_TRACE_VIEWER`).
+    if timeline::resolve_trace_viewer().is_some() {
+        let bn = app
+            .timeline
+            .as_ref()
+            .map(|t| t.batch_number)
+            .or_else(|| app.queue.active_batch.as_ref().map(|b| b.batch_number))
+            .unwrap_or(app.queue.batch_counter);
+        if bn > 0 && timeline::load_batch_timeline(paths, bn).is_some() {
+            return open_external_trace_viewer(app, paths, terminal);
+        }
+    }
+
     let Ok(block) = std::env::var("REX_BLOCK") else {
         return "o pop-out requires Rex ($REX_BLOCK unset)".into();
     };
-    let target_log = if let Some(act_log) = app.current_activity_log() {
-        act_log
-    } else if let Some(ref active) = app.queue.active_batch {
+    let target_log = if let Some(ref active) = app.queue.active_batch {
         let p = paths
             .logs_dir
             .join(format!("batch-{}-verify.log", active.batch_number));
@@ -1020,6 +1098,27 @@ fn pop_out_rex_pane(app: &AppState, paths: &MqPaths) -> String {
     {
         Ok(_) => format!("Popped out Rex pane tailing {target_log}"),
         Err(e) => format!("rex split failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod rex_pane_tests {
+    use super::find_rex_block_by_label;
+
+    #[test]
+    fn finds_owner_pane_across_rex_windows() {
+        let json = r#"{
+          "windows": [
+            {"label": "Cockpit", "layers": [{"blocks": [{"block_id": "block:c1", "label": "coordinator"}]}]},
+            {"label": "Workers", "layers": [{"blocks": [
+              {"block_id": "block:w1", "label": "d3d9-bringup"},
+              {"block_id": "block:w2", "label": "perf-converge"}
+            ]}]}
+          ]
+        }"#;
+        assert_eq!(find_rex_block_by_label(json, "d3d9-bringup").as_deref(), Some("block:w1"));
+        assert_eq!(find_rex_block_by_label(json, "PERF-CONVERGE").as_deref(), Some("block:w2"));
+        assert_eq!(find_rex_block_by_label(json, "missing"), None);
     }
 }
 
