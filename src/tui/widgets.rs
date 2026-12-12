@@ -11,21 +11,22 @@ use crate::tui::inspect::OverlayMode;
 use crate::tui::swimlanes::{self, UiView};
 use crate::tui::{format_ttl_remaining, AppState, SelectableRow};
 
-// Tokyo Night inspired palette (matching otel-explorer).
-const BLUE: Color = Color::Rgb(122, 162, 247);
-const CYAN_ACCENT: Color = Color::Rgb(125, 207, 255);
-const PURPLE: Color = Color::Rgb(187, 154, 247);
-const GREEN: Color = Color::Rgb(158, 206, 106);
-const RED: Color = Color::Rgb(247, 118, 142);
-const YELLOW: Color = Color::Rgb(224, 175, 104);
-const WHITE: Color = Color::Rgb(192, 202, 245);
-const OFF_WHITE: Color = Color::Rgb(169, 177, 214);
-const GRAY: Color = Color::Rgb(86, 95, 137);
-const BORDER: Color = Color::Rgb(59, 66, 97);
-const SURFACE_0: Color = Color::Rgb(26, 27, 38);
-const SELECTION_BG: Color = Color::Rgb(40, 52, 87);
+use super::theme::*;
 
 pub fn render(f: &mut Frame<'_>, app: &AppState) {
+    if app.view == UiView::Overview {
+        super::overview::render(f, app);
+    } else {
+        render_legacy(f, app);
+    }
+    if app.overlay == OverlayMode::Decisions {
+        swimlanes::render_decisions_overlay(f, app);
+    } else if app.overlay != OverlayMode::None {
+        render_overlay(f, app);
+    }
+}
+
+fn render_legacy(f: &mut Frame<'_>, app: &AppState) {
     let batch_height = if app.queue.active_batch.is_some() { 3 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -39,17 +40,12 @@ pub fn render(f: &mut Frame<'_>, app: &AppState) {
 
     render_header(f, chunks[0], app);
     render_active_batch(f, chunks[1], app);
-    match app.view {
-        UiView::Swimlanes => swimlanes::render_swimlanes_body(f, chunks[2], app),
-        UiView::Classic => render_split_body(f, chunks[2], app),
+    if app.view == UiView::Swimlanes {
+        swimlanes::render_swimlanes_body(f, chunks[2], app);
+    } else {
+        render_split_body(f, chunks[2], app);
     }
     render_footer(f, chunks[3], app);
-
-    if app.overlay == OverlayMode::Decisions {
-        swimlanes::render_decisions_overlay(f, app);
-    } else if app.overlay != OverlayMode::None {
-        render_overlay(f, app);
-    }
 }
 
 fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -739,11 +735,11 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
     if app.overlay == OverlayMode::Activity {
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(CYAN_ACCENT))
+            .border_style(Style::default().fg(CYAN))
             .style(Style::default().bg(SURFACE_0).fg(WHITE))
             .title(Span::styled(
                 " Live Activity [Tab: git diff · Esc / Enter close] ",
-                Style::default().fg(CYAN_ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             ));
         let lines = swimlanes::activity_overlay_lines(app);
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
@@ -775,7 +771,7 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
         }
         OverlayMode::LiveLog => {
             let mut header_parts = Vec::new();
-            if let Some(ref b) = app.queue.active_batch {
+            if let Some(b) = app.selected_active() {
                 header_parts.push(format!("Batch #{}", b.batch_number));
                 if let Some(ref g) = app.live_verify.gate_name {
                     header_parts.push(format!("gate={g}"));
@@ -790,6 +786,9 @@ fn render_overlay(f: &mut Frame<'_>, app: &AppState) {
                     header_parts.push(format!("targets={n}"));
                 }
                 header_parts.push(format!("items={}", b.items.join(", ")));
+            }
+            if header_parts.is_empty() {
+                if let Some(number) = app.selected_batch { header_parts.push(format!("Batch #{number}")); }
             }
             let body = if header_parts.is_empty() {
                 app.log_cache.clone()
@@ -832,7 +831,9 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .border_style(Style::default().fg(BLUE))
         .style(Style::default().bg(SURFACE_0).fg(WHITE))
         .title(Span::styled(
-            " Live BEP [Tab: raw log -> diff · o: pop-out · Esc close] ",
+            format!(" {} BEP · Batch #{}  [Tab timeline · L log · o Rex · Esc] ",
+                if app.selected_active().is_some() { "Live" } else { "Selected" },
+                app.batch_number()),
             Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(area);
@@ -840,7 +841,7 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     let Some(ref bep) = app.bep else {
         f.render_widget(
-            Paragraph::new(" No live BEP summary yet. Press Tab for raw log."),
+            Paragraph::new(" No BEP summary yet. Press L for raw log."),
             inner,
         );
         return;
@@ -848,17 +849,43 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(3)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
         .split(inner);
+
+    let spin = match bep.success { Some(true) => "✓", Some(false) => "×", None => live_spinner() };
+    let pct = (bep.progress_ratio() * 100.0).round() as u32;
+    let status_line = Line::from(vec![
+        Span::styled(format!(" {spin} "), Style::default().fg(CYAN).add_modifier(Modifier::BOLD)),
+        Span::styled(bep.phase.clone(), Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!(" · {}/{} ({pct}%) · ", bep.accounted(), bep.targets_total),
+            Style::default().fg(GRAY),
+        ),
+        Span::styled(format!("{}✓", bep.passed), Style::default().fg(GREEN)),
+        Span::styled(" ", Style::default()),
+        Span::styled(
+            format!("{}✗", bep.failed),
+            Style::default().fg(if bep.failed > 0 { RED } else { GRAY }),
+        ),
+        Span::styled(format!(" {}⚡", bep.cached), Style::default().fg(GRAY)),
+    ]);
+    f.render_widget(Paragraph::new(status_line), rows[0]);
 
     let gauge = Gauge::default()
         .gauge_style(Style::default().fg(if bep.failed > 0 { RED } else { GREEN }).bg(SURFACE_0))
         .ratio(bep.progress_ratio())
-        .label(format!(
-            "{} · {}/{} targets · {} pass · {} fail · {} cached",
-            bep.phase, bep.completed, bep.targets_total, bep.passed, bep.failed, bep.cached
-        ));
-    f.render_widget(gauge, rows[0]);
+        .label(format!("{pct}%"));
+    if bep.targets_total > 0 {
+        f.render_widget(gauge, rows[1]);
+    }
+    if bep.skipped > 0 {
+        f.render_widget(Paragraph::new(format!(" {} completed · {} skipped", bep.completed,bep.skipped)).style(Style::default().fg(OFF_WHITE)),rows[2]);
+    }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if !bep.errors.is_empty() {
@@ -873,7 +900,7 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     }
     lines.push(Line::from(Span::styled(
         " RECENT TESTS",
-        Style::default().fg(CYAN_ACCENT).add_modifier(Modifier::BOLD),
+        Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
     )));
     if bep.tests.is_empty() {
         lines.push(Line::from(Span::styled("   (waiting for test results…)", Style::default().fg(GRAY))));
@@ -888,7 +915,7 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Span::styled(format!("{dur}{cache}"), Style::default().fg(GRAY)),
         ]));
     }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[2]);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[3]);
 }
 
 fn render_timeline_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -902,9 +929,9 @@ fn render_timeline_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(CYAN_ACCENT))
+        .border_style(Style::default().fg(CYAN))
         .style(Style::default().bg(SURFACE_0).fg(WHITE))
-        .title(Span::styled(title, Style::default().fg(CYAN_ACCENT).add_modifier(Modifier::BOLD)));
+        .title(Span::styled(title, Style::default().fg(CYAN).add_modifier(Modifier::BOLD)));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -919,7 +946,7 @@ fn render_timeline_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let bar_w = (inner.width as usize).saturating_sub(52).clamp(12, 48);
     let mid_s = tl.total_s / 2.0;
     let ruler = format!(
-        " [0.0s{:^w$}{:.1}s]  span",
+        " [0s {:^w$} {:.1}s]  span",
         format!("{mid_s:.1}s"),
         tl.total_s,
         w = bar_w.saturating_sub(10).max(4)
@@ -945,7 +972,7 @@ fn render_timeline_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         let post = "░".repeat(bar_w - e_idx);
 
         let col = match sp.kind {
-            crate::tui::timeline::SpanKind::Compile => CYAN_ACCENT,
+            crate::tui::timeline::SpanKind::Compile => CYAN,
             crate::tui::timeline::SpanKind::QueueWait => YELLOW,
             crate::tui::timeline::SpanKind::TestPass => GREEN,
             crate::tui::timeline::SpanKind::TestFail => RED,
@@ -1116,9 +1143,11 @@ mod tests {
             lease_dirty: Default::default(),
             activity: None,
             bep: None,
+            selected_batch: None,
             timeline: None,
             timeline_sort_by_dur: true,
             flywheel: crate::tui::swimlanes::FlywheelSnapshot::default(),
+            overview: Default::default(),
             view: UiView::Classic,
             active_lane: 1,
             lane_selected: [0; 4],
@@ -1357,6 +1386,170 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn overview_keeps_selection_when_items_move_and_searches_older_landings() {
+        use crate::tui::overview::Overview;
+        let mut app = sample_app();
+        app.view = UiView::Overview;
+        Overview::rebuild(&mut app, true);
+        assert_eq!(app.current_item().unwrap().id, "bad-2");
+        app.overview.step(1);
+        assert_eq!(app.current_item().unwrap().id, "api-1");
+        app.queue.items[0].state = ItemState::Landed;
+        app.queue.items[0].finished_at = Some(200);
+        Overview::rebuild(&mut app, false);
+        assert_eq!(app.current_item().unwrap().id, "api-1");
+        for i in 0..20 {
+            let mut it = app.queue.items[0].clone();
+            it.id = format!("other-{i}");
+            it.submitted_by = None;
+            it.finished_at = Some(300-i);
+            app.queue.items.push(it);
+        }
+        app.overview.tab = 3;
+        Overview::rebuild(&mut app, true);
+        assert_eq!(app.current_item().unwrap().id, "other-0");
+        app.search_query = "agent-1".into();
+        Overview::rebuild(&mut app, true);
+        assert_eq!(app.current_item().unwrap().id, "api-1");
+        app.search_query = "no-such-match".into();
+        Overview::rebuild(&mut app, true);
+        assert!(app.current_row().is_none());
+    }
+
+    #[test]
+    fn overview_shows_failures_blockers_and_verification_at_both_widths() {
+        use crate::core::state::{ActiveBatch, GateProgress};
+        use crate::tui::overview::Overview;
+        let mut app = sample_app();
+        app.view = UiView::Overview;
+        app.overview.read_only = true;
+        app.status_msg.clear();
+        app.selected_batch = Some(43);
+        app.queue.active_batch = Some(ActiveBatch {
+            batch_number: 43,
+            items: vec!["testing".into()],
+            started_at: now_unix(),
+            base_sha: "1234".into(),
+            current_gate: Some("unit".into()),
+            gates: vec![GateProgress { name: "unit".into(), status: "running".into(), elapsed_secs: 2 }],
+            bisect_tree: None,
+        });
+        app.overview.blocked.push(("api-1".into(), "bad-2".into()));
+        app.queue.items[0].title = Some("界".repeat(120));
+        Overview::rebuild(&mut app, true);
+        for (w, h) in [(80, 24), (136, 36), (36, 8), (22, 6)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render(f, &app)).unwrap();
+            if w >= 80 {
+                let text = screen_text(&term).join("\n");
+                for expected in ["Batch #43", "unit", "read only", "Blocked", "cargo test failed", "Enter failure"] {
+                    assert!(text.contains(expected), "missing {expected} at {w}×{h}\n{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_tracks_submission_and_shows_selected_bep() {
+        use crate::tui::overview::Overview;
+        let mut app = sample_app();
+        app.view = UiView::Overview;
+        app.status_msg.clear();
+        let mut submission = app.queue.items.remove(0);
+        submission.branch = "api".into();
+        app.queue.items.clear();
+        Overview::rebuild(&mut app, true);
+        assert!(matches!(app.current_row(), Some(SelectableRow::Stack(n)) if n.name == "api"));
+        app.dag.nodes[1].submitted_item_id = Some(submission.id.clone());
+        app.queue.items.push(submission);
+        app.selected_batch = Some(14);
+        app.bep = Some(crate::tui::bep::parse_bep_ndjson(
+            r#"{"configured":{}}
+{"configured":{}}
+{"completed":{"success":true}}
+{"id":{"testResult":{"label":"//lib:spec"}},"testResult":{"status":"PASSED"}}"#
+        ));
+        Overview::rebuild(&mut app, false);
+        assert_eq!(app.current_item().unwrap().id, "api-1");
+        app.queue.items[0].state = ItemState::Testing;
+        Overview::rebuild(&mut app, false);
+        assert_eq!(app.current_item().unwrap().state, ItemState::Testing);
+        for (width, height) in [(80,24),(135,35)] {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|f| render(f, &app)).unwrap();
+            let text = screen_text(&term).join("\n");
+            for needle in ["Queued  →  Verifying", "WORKTREES (1)", "QUEUED (0)", "VERIFYING (1)",
+                "LANDED (0)", "Batch #14", "BEP", "50%", "1 / 2 targets", "//lib:spec"] {
+                assert!(text.contains(needle), "missing {needle}\n{text}");
+            }
+        }
+        app.overview.move_stage(false);
+        assert!(matches!(app.current_row(), Some(SelectableRow::Stack(_))));
+        app.overview.move_stage(true);
+        assert_eq!(app.current_item().unwrap().id, "api-1");
+    }
+
+    #[test]
+    fn selected_batch_drives_bep_log_and_trace_even_with_a_different_live_batch() {
+        use crate::tui::{batch::BatchReader, overview::Overview, MqPaths};
+        use crate::core::state::ActiveBatch;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MqPaths::from_common_dir(dir.path());
+        paths.ensure_dirs().unwrap();
+        std::fs::write(&paths.events_file, concat!(
+            "{\"ts\":122,\"kind\":\"quarantined\",\"item_id\":\"bad-2\",\"batch_number\":4}\n",
+            "{\"ts\":123,\"kind\":\"landed\",\"item_id\":\"api-1\",\"batch_number\":5}\n",
+        )).unwrap();
+        for n in [4,5,6] {
+            let stem = format!("batch-{n}-verify");
+            std::fs::write(paths.logs_dir.join(format!("{stem}.log")), format!("log {n}\n")).unwrap();
+            let event = serde_json::json!({
+                "id":{"testResult":{"label":format!("//test:{n}")}},
+                "testResult":{"status":"PASSED","testAttemptDurationMillis":"100"}
+            });
+            std::fs::write(paths.logs_dir.join(format!("{stem}.summary.json")), event.to_string()).unwrap();
+        }
+        let mut app = sample_app();
+        app.view = UiView::Overview;
+        app.overlay = OverlayMode::Timeline;
+        app.queue.items[0].state = ItemState::Landed;
+        let mut testing = app.queue.items[0].clone();
+        testing.id = "testing".into();
+        testing.state = ItemState::Testing;
+        app.queue.items.push(testing);
+        app.queue.active_batch = Some(ActiveBatch {
+            batch_number: 6, items: vec!["testing".into()], started_at: 124,
+            gates: vec![], base_sha: "abc123".into(), current_gate: Some("verify".into()), bisect_tree: None,
+        });
+        let mut reader = BatchReader::default();
+        Overview::rebuild(&mut app,true);
+        for (expected,refresh) in [(4,true),(6,false),(5,false)] {
+            reader.sync(&mut app,&paths,refresh);
+            assert_eq!(app.selected_batch,Some(expected));
+            assert_eq!(app.bep.as_ref().unwrap().tests[0].label,format!("//test:{expected}"));
+            assert_eq!(app.log_cache,format!("log {expected}"));
+            assert_eq!(app.timeline.as_ref().unwrap().batch_number,expected);
+            if expected == 4 {
+                assert!(app.overview.jump_to_batch());
+            } else {
+                app.overview.move_stage(true);
+            }
+        }
+        // From quarantine jump once more to the worktree column.
+        app.overview.move_stage(true);
+        reader.sync(&mut app,&paths,false);
+        assert!(app.bep.is_none() && app.timeline.is_none() && app.log_cache.is_empty());
+        assert!(app.selected_batch.is_none());
+        app.overview.jump_to_batch();
+        reader.sync(&mut app,&paths,false);
+        assert_eq!(app.selected_batch,Some(6));
+        app.queue.items[2].state = ItemState::Queued;
+        Overview::rebuild(&mut app,false);
+        reader.sync(&mut app,&paths,false);
+        assert!(app.selected_batch.is_none());
+    }
+
     fn with_extras(app: &mut AppState) {
         use crate::tui::{ExtraKind, ExtraWorktree};
         app.extra_worktrees = vec![
@@ -1523,6 +1716,7 @@ mod tests {
     #[test]
     fn live_bep_overlay_renders_progress_tests_and_errors() {
         let mut app = sample_app();
+        app.selected_batch = Some(8);
         app.bep = Some(crate::tui::bep::parse_bep_ndjson(
             &[
                 r#"{"id":{"targetConfigured":{"label":"//a:t1"}},"configured":{}}"#,
@@ -1536,7 +1730,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| render(f, &app)).unwrap();
         let text = screen_text(&term).join("\n");
-        assert!(text.contains("Live BEP"), "{text}");
+        assert!(text.contains("Selected BEP"), "{text}");
         assert!(text.contains("//a:t1"), "{text}");
         assert!(text.contains("ERROR: //a:t2 failed"), "{text}");
     }

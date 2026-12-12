@@ -39,7 +39,13 @@ After `drain` updates `origin/main`, `git mq sync` rebases linked worktrees onto
 
 ## Live dashboard (`git mq ui`)
 
-`git mq ui` opens a live **Mission Control Swimlanes** TUI uniting open/quarantined items, active pooled worktrees (`wt-slot-*`), verifying RBE/CI batches, and recent landings in one interactive view (`←/→` switch lanes, `↑/↓` select, `Enter` fullscreen diff, `D` pending human decisions, `v` toggle Classic 2-column view, `/` search, `d` drain, `p` pause).
+The dashboard follows submissions from **Worktrees → Queued → Verifying → Landed**. Quarantined jobs appear below the stages. A brief notice shows observed moves, and the selection follows a submitted worktree into the queue. Use `←/→` to jump between occupied stages and `↑/↓` to select jobs. At widths below 72 columns the board collapses to a list.
+
+The BEP panel follows the selected submission. It shows progress for the entire batch, including skipped targets, test attempts, cache hits and recent errors. If the selection has no recorded batch, the panel says so. Press `g` to jump to a verifying submission or the most recent landing. Use `B` for BEP details, `t` for a waterfall timeline, `s` to change its sort order and `L` for gate output. In Rex, press `o` inside the log to follow it in a separate pane, or inside the timeline to open an available trace viewer.
+
+Use `1–5` to choose Dashboard, Queue, Worktrees, Recent or Backlog. Recent shows the latest 15 matching landings. The hourly graph uses five-minute intervals, newest on the right. Press `/` to filter, `i` to expand details, and `Enter` to inspect the failure, live verification, activity or diff. Press `?` for shortcuts, `Esc` to go back and `q` to quit.
+
+Set `GIT_MQ_UI_READ_ONLY=1 git mq ui` to disable queue and worktree mutations from the keyboard in all layouts. Press `v` to cycle through the overview, the swimlanes shown below and the classic split view.
 
 <img alt="Animated demo of git mq ui showing Mission Control Swimlanes stepping across ACTIVE worktrees, VERIFYING batch #42, LANDED commits, OPEN/FAIL items, the Decisions overlay, and toggling to the Classic 2-column view" src="docs/ui-demo.svg" width="974">
 

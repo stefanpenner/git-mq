@@ -3837,7 +3837,7 @@ fn t45_wt_meta_stamps_updates_clears_and_surfaces_in_dag_and_ui_json() {
 
     // Update one field, leave others; clear another with "".
     let upd = f.mq_json(&["wt", "meta", "meta-wt", "--goal", "ship it faster", "--acceptance", ""]);
-    assert_eq!(upd["meta"].is_null(), true, "flattened, no nested meta key");
+    assert!(upd["meta"].is_null(), "flattened, no nested meta key");
     assert_eq!(upd["goal"], "ship it faster");
     assert_eq!(upd["card"], "FW-9");
     assert!(upd.get("acceptance").is_none(), "cleared: {upd}");
@@ -3845,14 +3845,17 @@ fn t45_wt_meta_stamps_updates_clears_and_surfaces_in_dag_and_ui_json() {
     // Visible in `wt dag` and `ui --json` (with latest activity).
     let dag = f.mq_json(&["wt", "dag"]);
     assert_eq!(dag["nodes"][0]["card"], "FW-9");
-    let ui = f.mq_json(&["ui"]);
-    let row = &ui["worktrees"][0];
-    assert_eq!(row["slug"], "meta-wt");
-    assert_eq!(row["kind"], "leased");
-    assert_eq!(row["card"], "FW-9");
-    assert_eq!(row["activity"]["format"], "jsonl");
-    assert_eq!(row["activity"]["now"]["text"], "retry gate");
-    assert_eq!(row["activity"]["progress"][0]["text"], "wrote tests");
+    #[cfg(feature = "tui")]
+    {
+        let ui = f.mq_json(&["ui"]);
+        let row = &ui["worktrees"][0];
+        assert_eq!(row["slug"], "meta-wt");
+        assert_eq!(row["kind"], "leased");
+        assert_eq!(row["card"], "FW-9");
+        assert_eq!(row["activity"]["format"], "jsonl");
+        assert_eq!(row["activity"]["now"]["text"], "retry gate");
+        assert_eq!(row["activity"]["progress"][0]["text"], "wrote tests");
+    }
 
     // Unknown lease errors cleanly.
     let (code, _, _) = f.mq(&["wt", "meta", "nope", "--goal", "x"]);

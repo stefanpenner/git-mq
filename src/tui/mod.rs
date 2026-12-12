@@ -1,7 +1,11 @@
 pub mod activity;
 pub mod bep;
+mod batch;
 pub mod inspect;
+mod overview;
+use overview::Overview;
 pub mod swimlanes;
+mod theme;
 pub mod timeline;
 pub mod widgets;
 
@@ -338,13 +342,15 @@ pub struct AppState {
     pub lease_dirty: std::collections::HashMap<String, usize>,
     /// Live activity for the selected worktree: `(lease name, activity)`.
     pub activity: Option<(String, activity::Activity)>,
-    /// Live Bazel BEP snapshot for the active/verifying batch.
+    /// Batch associated with the selected submission, if it has entered verification.
+    selected_batch: Option<u64>,
     pub bep: Option<bep::BepSnapshot>,
     /// Lazily-loaded Waterfall Timeline (loaded on-demand ONLY when viewing Timeline).
     pub timeline: Option<timeline::Timeline>,
     /// Waterfall sort mode: `true` = by duration descending, `false` = by start time ascending.
     pub timeline_sort_by_dur: bool,
     pub flywheel: FlywheelSnapshot,
+    overview: Overview,
     pub view: UiView,
     pub active_lane: usize,
     pub lane_selected: [usize; 4],
@@ -467,6 +473,9 @@ impl AppState {
     }
 
     pub fn current_row(&self) -> Option<SelectableRow> {
+        if self.view == UiView::Overview {
+            return self.overview.current()?.as_selectable_row();
+        }
         if self.view == UiView::Swimlanes {
             return swimlanes::selected_lane_entry(self).and_then(|e| e.as_selectable_row());
         }
@@ -554,7 +563,7 @@ pub fn run_tui(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
 fn sync_inspector_cache(app: &mut AppState, repo: &GitRepo, paths: &MqPaths) {
     let curr = app.current_row();
     let key = match &curr {
-        Some(SelectableRow::Item(it)) => Some(format!("item:{}", it.id)),
+        Some(SelectableRow::Item(it)) => Some(format!("item:{}:{}", it.id, it.state.label())),
         Some(SelectableRow::Stack(n)) => Some(format!("stack:{}", n.name)),
         None => None,
     };
@@ -608,10 +617,12 @@ fn run_loop(
         lease_dirty: Default::default(),
         activity: None,
         bep: None,
+        selected_batch: None,
         timeline: None,
         timeline_sort_by_dur: true,
         flywheel: load_flywheel_snapshot(repo.root()),
-        view: UiView::Swimlanes,
+        overview: Overview::default(),
+        view: UiView::Overview,
         active_lane: 1,
         lane_selected: [0; 4],
         selected: 0,
@@ -628,12 +639,16 @@ fn run_loop(
         live_verify: inspect::LiveVerifyStatus::default(),
     };
 
+    app.overview.read_only = std::env::var_os("GIT_MQ_UI_READ_ONLY").is_some();
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     let mut last_extras = Instant::now() - Duration::from_secs(60);
+    let mut batches = batch::BatchReader::default();
+    let mut initial = true;
     let mut last_activity = Instant::now() - Duration::from_secs(60);
 
     loop {
-        if last_refresh.elapsed() >= Duration::from_millis(500) {
+        let refresh = last_refresh.elapsed() >= Duration::from_millis(500);
+        if refresh {
             app.queue = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
             app.dag = wt::wt_dag(repo, paths).unwrap_or_default();
             app.flywheel = load_flywheel_snapshot(repo.root());
@@ -642,18 +657,17 @@ fn run_loop(
                 app.lease_dirty = load_lease_dirty(&app.dag);
                 last_extras = Instant::now();
             }
-            if app.queue.active_batch.is_some() || app.overlay == OverlayMode::LiveLog {
-                app.live_verify =
-                    inspect::load_live_verify_status(paths, app.queue.active_batch.as_ref());
-                if !app.live_verify.tail_lines.is_empty() {
-                    app.log_cache = app.live_verify.tail_lines.join("\n");
-                } else if app.overlay == OverlayMode::LiveLog {
-                    app.log_cache = inspect::read_tail_log(&paths.current_log, 30);
+            if app.view == UiView::Overview {
+                app.overview.blocked = if app.queue.items.iter().any(|i| i.state == ItemState::Queued) {
+                    crate::engine::claim::blocked_items(paths, &app.queue)
+                } else { vec![] };
+                Overview::rebuild(&mut app, false);
+                if initial && !app.queue.items.iter().any(|i| !i.state.is_terminal() || i.state.is_active_failure()) {
+                    app.overview.jump_to_batch();
                 }
-            } else {
-                app.live_verify = inspect::LiveVerifyStatus::default();
+                initial = false;
             }
-            let max_len = app.selectable_rows().len();
+            let max_len = if app.view == UiView::Classic { app.selectable_rows().len() } else { 0 };
             if max_len > 0 && app.selected >= max_len {
                 app.selected = max_len - 1;
             }
@@ -674,21 +688,32 @@ fn run_loop(
                 }
                 None => app.activity = None,
             }
-            if let Some(ref active) = app.queue.active_batch {
-                if app.bep.is_none() || last_activity.elapsed() >= Duration::from_secs(2) {
-                    app.bep = bep::load_batch_bep(paths, active.batch_number);
-                }
-            } else if app.queue.batch_counter > 0 && app.bep.is_none() {
-                app.bep = bep::load_batch_bep(paths, app.queue.batch_counter);
-            }
+
             last_refresh = Instant::now();
         }
 
+        batches.sync(&mut app,paths,refresh);
         terminal.draw(|f| widgets::render(f, &app))?;
 
-        if event::poll(Duration::from_millis(100))? {
+        if event::poll(if app.view == UiView::Overview { Duration::from_millis(500).saturating_sub(last_refresh.elapsed()) } else { Duration::from_millis(100) })? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if app.overview.expanded {
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('i') => app.overview.expanded = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                if app.overview.help {
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Esc | KeyCode::Char('?') => app.overview.help = false,
+                        _ => {}
+                    }
                     continue;
                 }
                 if app.search_mode {
@@ -711,18 +736,51 @@ fn run_loop(
                         }
                         _ => {}
                     }
+                    if app.view == UiView::Overview && key.code != KeyCode::Enter {
+                        Overview::rebuild(&mut app, true);
+                    }
                     sync_inspector_cache(&mut app, repo, paths);
                     continue;
                 }
-
+                app.status_msg.clear();
+                if app.overview.read_only && matches!(key.code, KeyCode::Char('p' | 'd' | 'r' | 'x' | 'P')) {
+                    app.status_msg = "Read only · queue changes disabled".into();
+                    continue;
+                }
+                let overview = app.view == UiView::Overview;
                 match key.code {
                     KeyCode::Char('q') => break,
+                    KeyCode::Char('i') if overview && app.overlay == OverlayMode::None => {
+                        app.overview.expanded = app.overview.current().is_some();
+                    }
+                    KeyCode::Char('?') if overview => {
+                        app.overlay = OverlayMode::None;
+                        app.overview.help = true;
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Char('h'|'l')
+                        if overview && app.overview.tab == 0 && app.search_query.is_empty()
+                        && app.overlay == OverlayMode::None => {
+                        app.overview.move_stage(matches!(key.code, KeyCode::Right | KeyCode::Char('l')));
+                    }
+                    KeyCode::Char('1'..='5') | KeyCode::Left | KeyCode::Right | KeyCode::Char('h'|'l') if overview && app.overlay == OverlayMode::None => {
+                        app.overview.tab = match key.code {
+                            KeyCode::Char(c @ '1'..='5') => c as usize - '1' as usize,
+                            KeyCode::Left | KeyCode::Char('h') => (app.overview.tab + 4) % 5,
+                            _ => (app.overview.tab+1) % 5,
+                        };
+                        Overview::rebuild(&mut app, true);
+                    }
+                    KeyCode::Home if overview => app.overview.index = 0,
+                    KeyCode::End if overview => app.overview.step(isize::MAX),
+                    KeyCode::Up | KeyCode::Char('k') if overview => app.overview.step(-1),
+                    KeyCode::Down | KeyCode::Char('j') if overview => app.overview.step(1),
                     KeyCode::Esc => {
                         if app.overlay != OverlayMode::None {
                             app.overlay = OverlayMode::None;
                         } else if !app.search_query.is_empty() {
                             app.search_query.clear();
                             app.selected = 0;
+                            if overview { Overview::rebuild(&mut app, true); }
                         }
                     }
                     KeyCode::Char('/') => {
@@ -732,8 +790,11 @@ fn run_loop(
                     KeyCode::Char('v') => {
                         app.view = match app.view {
                             UiView::Swimlanes => UiView::Classic,
-                            UiView::Classic => UiView::Swimlanes,
+                            UiView::Classic => UiView::Overview,
+                            UiView::Overview => UiView::Swimlanes,
                         };
+                        app.overlay = OverlayMode::None;
+                        if app.view == UiView::Overview { Overview::rebuild(&mut app, false); }
                     }
                     KeyCode::Char('D') => {
                         app.overlay = toggle(app.overlay, OverlayMode::Decisions);
@@ -765,20 +826,29 @@ fn run_loop(
                             }
                         }
                     }
+                    KeyCode::Char('g') if overview => {
+                        app.overlay = OverlayMode::None;
+                        app.search_query.clear();
+                        app.overview.tab = 0;
+                        Overview::rebuild(&mut app, true);
+                        if !app.overview.jump_to_batch() {
+                            app.status_msg = "No verifying or landed submission".into();
+                        }
+                    }
+                    KeyCode::Char('B'|'t'|'L'|'O') if app.selected_batch.is_none() => {
+                        app.status_msg = "No batch for this selection · g jumps to live or latest".into();
+                    }
+                    KeyCode::Char('B') => {
+                        app.overlay = toggle(app.overlay, OverlayMode::LiveBep);
+                    }
+                    KeyCode::Char('t') => {
+                        app.overlay = toggle(app.overlay, OverlayMode::Timeline);
+                    }
                     KeyCode::Char('b') => {
                         app.overlay = toggle(app.overlay, OverlayMode::BisectTree);
                     }
-                    KeyCode::Char('l') => {
+                    KeyCode::Char('l' | 'L') => {
                         app.overlay = toggle(app.overlay, OverlayMode::LiveLog);
-                        app.live_verify = inspect::load_live_verify_status(
-                            paths,
-                            app.queue.active_batch.as_ref(),
-                        );
-                        app.log_cache = if !app.live_verify.tail_lines.is_empty() {
-                            app.live_verify.tail_lines.join("\n")
-                        } else {
-                            inspect::read_tail_log(&paths.current_log, 30)
-                        };
                     }
                     KeyCode::Char('f') => {
                         app.overlay = toggle(app.overlay, OverlayMode::FailureJson);
@@ -790,16 +860,12 @@ fn run_loop(
                             .is_some_and(|it| matches!(it.state, ItemState::Testing | ItemState::Quarantined(_)))
                             || (app.view == UiView::Swimlanes && app.active_lane == 2);
                         app.overlay = match app.overlay {
+                            OverlayMode::None if overview && app.current_item().is_some_and(|it| it.state.is_active_failure()) => OverlayMode::FailureJson,
+                            OverlayMode::None if overview && app.current_row().is_none() => {
+                                app.overview.expanded = app.overview.current().is_some();
+                                OverlayMode::None
+                            }
                             OverlayMode::None if is_verifying_or_quarantined => {
-                                app.live_verify = inspect::load_live_verify_status(
-                                    paths,
-                                    app.queue.active_batch.as_ref(),
-                                );
-                                app.log_cache = if !app.live_verify.tail_lines.is_empty() {
-                                    app.live_verify.tail_lines.join("\n")
-                                } else {
-                                    inspect::read_tail_log(&paths.current_log, 30)
-                                };
                                 if app.bep.is_some() {
                                     OverlayMode::LiveBep
                                 } else {
@@ -810,7 +876,8 @@ fn run_loop(
                                 OverlayMode::Activity
                             }
                             OverlayMode::None => OverlayMode::DiffPreview,
-                            OverlayMode::Activity
+                            OverlayMode::FailureJson
+                            | OverlayMode::Activity
                             | OverlayMode::DiffPreview
                             | OverlayMode::LiveLog
                             | OverlayMode::LiveBep
@@ -829,46 +896,12 @@ fn run_loop(
                     }
                     KeyCode::Tab => {
                         match app.overlay {
-                            OverlayMode::LiveBep => {
-                                let bn = app
-                                    .queue
-                                    .active_batch
-                                    .as_ref()
-                                    .map(|b| b.batch_number)
-                                    .unwrap_or(app.queue.batch_counter);
-                                if bn > 0 {
-                                    app.timeline = timeline::load_batch_timeline(paths, bn);
-                                }
-                                app.overlay = OverlayMode::Timeline;
-                            }
+                            OverlayMode::LiveBep => app.overlay = OverlayMode::Timeline,
                             OverlayMode::Timeline => app.overlay = OverlayMode::LiveLog,
                             OverlayMode::LiveLog => app.overlay = OverlayMode::DiffPreview,
-                            OverlayMode::DiffPreview
-                                if app.current_item().is_some_and(|it| {
-                                    matches!(it.state, ItemState::Testing | ItemState::Quarantined(_))
-                                }) =>
-                            {
-                                app.overlay = if app.bep.is_some() {
-                                    OverlayMode::LiveBep
-                                } else {
-                                    let bn = app
-                                        .queue
-                                        .active_batch
-                                        .as_ref()
-                                        .map(|b| b.batch_number)
-                                        .unwrap_or(app.queue.batch_counter);
-                                    if bn > 0 {
-                                        app.timeline = timeline::load_batch_timeline(paths, bn);
-                                    }
-                                    OverlayMode::Timeline
-                                };
-                            }
-                            OverlayMode::DiffPreview if app.current_item().is_some() => {
-                                let bn = app.queue.batch_counter;
-                                if bn > 0 {
-                                    app.timeline = timeline::load_batch_timeline(paths, bn);
-                                }
-                                app.overlay = OverlayMode::Timeline;
+                            OverlayMode::DiffPreview if app.selected_batch.is_some() => {
+                                app.overlay = if app.bep.is_some() { OverlayMode::LiveBep }
+                                    else { OverlayMode::Timeline };
                             }
                             OverlayMode::Activity if app.current_activity_log().is_some() => {
                                 app.overlay = OverlayMode::DiffPreview;
@@ -1023,13 +1056,15 @@ fn pop_out_rex_pane(
     paths: &MqPaths,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> String {
-    if let Some(SelectableRow::Stack(node)) = app.current_row() {
+    if let Some(SelectableRow::Stack(node)) = app.current_row().filter(|_| !matches!(
+        app.overlay, OverlayMode::LiveLog | OverlayMode::LiveBep | OverlayMode::Timeline
+    )) {
         let Ok(block) = std::env::var("REX_BLOCK") else {
             return "o jump requires Rex ($REX_BLOCK unset)".into();
         };
         if let Some(owner) = node.owner.as_deref().filter(|o| !o.is_empty()) {
             if let Ok(out) = std::process::Command::new("rex")
-                .args(["session", "inspect", "-s", &block, "--json"])
+                .args(["session", "inspect", &block, "--json"])
                 .output()
             {
                 if out.status.success() {
@@ -1062,33 +1097,19 @@ fn pop_out_rex_pane(
     }
 
     // On a queue item / batch: prefer external trace viewer (`otel-explorer` / `$MQ_TRACE_VIEWER`).
-    if timeline::resolve_trace_viewer().is_some() {
-        let bn = app
-            .timeline
-            .as_ref()
-            .map(|t| t.batch_number)
-            .or_else(|| app.queue.active_batch.as_ref().map(|b| b.batch_number))
-            .unwrap_or(app.queue.batch_counter);
-        if bn > 0 && timeline::load_batch_timeline(paths, bn).is_some() {
-            return open_external_trace_viewer(app, paths, terminal);
-        }
+    if app.overlay != OverlayMode::LiveLog && timeline::resolve_trace_viewer().is_some()
+        && app.batch_number() > 0 {
+        let result = open_external_trace_viewer(app, paths, terminal);
+        if !result.starts_with("No profile/BEP") { return result; }
     }
 
     let Ok(block) = std::env::var("REX_BLOCK") else {
         return "o pop-out requires Rex ($REX_BLOCK unset)".into();
     };
-    let target_log = if let Some(ref active) = app.queue.active_batch {
-        let p = paths
-            .logs_dir
-            .join(format!("batch-{}-verify.log", active.batch_number));
-        if p.exists() {
-            p.to_string_lossy().into_owned()
-        } else {
-            paths.current_log.to_string_lossy().into_owned()
-        }
-    } else {
-        paths.current_log.to_string_lossy().into_owned()
+    let Some(log_path) = app.live_verify.log_path.as_ref() else {
+        return "No gate log for this selection".into();
     };
+    let target_log = log_path.to_string_lossy().into_owned();
     match std::process::Command::new("rex")
         .args(["split", "-b", &block, "--split=below", "--", "tail", "-F", &target_log])
         .stdin(std::process::Stdio::null())
@@ -1098,27 +1119,6 @@ fn pop_out_rex_pane(
     {
         Ok(_) => format!("Popped out Rex pane tailing {target_log}"),
         Err(e) => format!("rex split failed: {e}"),
-    }
-}
-
-#[cfg(test)]
-mod rex_pane_tests {
-    use super::find_rex_block_by_label;
-
-    #[test]
-    fn finds_owner_pane_across_rex_windows() {
-        let json = r#"{
-          "windows": [
-            {"label": "Cockpit", "layers": [{"blocks": [{"block_id": "block:c1", "label": "coordinator"}]}]},
-            {"label": "Workers", "layers": [{"blocks": [
-              {"block_id": "block:w1", "label": "d3d9-bringup"},
-              {"block_id": "block:w2", "label": "perf-converge"}
-            ]}]}
-          ]
-        }"#;
-        assert_eq!(find_rex_block_by_label(json, "d3d9-bringup").as_deref(), Some("block:w1"));
-        assert_eq!(find_rex_block_by_label(json, "PERF-CONVERGE").as_deref(), Some("block:w2"));
-        assert_eq!(find_rex_block_by_label(json, "missing"), None);
     }
 }
 
@@ -1132,12 +1132,7 @@ fn open_external_trace_viewer(
     let Some(viewer) = timeline::resolve_trace_viewer() else {
         return "No trace viewer found (install otel-explorer or set $MQ_TRACE_VIEWER)".into();
     };
-    let bn = app
-        .timeline
-        .as_ref()
-        .map(|t| t.batch_number)
-        .or_else(|| app.queue.active_batch.as_ref().map(|b| b.batch_number))
-        .unwrap_or(app.queue.batch_counter);
+    let bn = app.batch_number();
     if bn == 0 {
         return "No batch trace available yet".into();
     }
@@ -1168,5 +1163,26 @@ fn open_external_trace_viewer(
     match status {
         Ok(_) => format!("Closed {viewer} for batch #{bn}"),
         Err(e) => format!("failed to launch {viewer}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod rex_pane_tests {
+    use super::find_rex_block_by_label;
+
+    #[test]
+    fn finds_owner_pane_across_rex_windows() {
+        let json = r#"{
+          "windows": [
+            {"label": "Cockpit", "layers": [{"blocks": [{"block_id": "block:c1", "label": "coordinator"}]}]},
+            {"label": "Workers", "layers": [{"blocks": [
+              {"block_id": "block:w1", "label": "d3d9-bringup"},
+              {"block_id": "block:w2", "label": "perf-converge"}
+            ]}]}
+          ]
+        }"#;
+        assert_eq!(find_rex_block_by_label(json, "d3d9-bringup").as_deref(), Some("block:w1"));
+        assert_eq!(find_rex_block_by_label(json, "PERF-CONVERGE").as_deref(), Some("block:w2"));
+        assert_eq!(find_rex_block_by_label(json, "missing"), None);
     }
 }

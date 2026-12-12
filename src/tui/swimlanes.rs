@@ -7,7 +7,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -18,21 +18,11 @@ use crate::engine::metrics::now_unix;
 use crate::engine::wt::{DagNode, LeaseState};
 use crate::tui::{format_ttl_remaining, AppState, ExtraKind, ExtraWorktree, SelectableRow};
 
-const BLUE: Color = Color::Rgb(122, 162, 247);
-const CYAN: Color = Color::Rgb(125, 207, 255);
-const PURPLE: Color = Color::Rgb(187, 154, 247);
-const GREEN: Color = Color::Rgb(158, 206, 106);
-const RED: Color = Color::Rgb(247, 118, 142);
-const YELLOW: Color = Color::Rgb(224, 175, 104);
-const WHITE: Color = Color::Rgb(192, 202, 245);
-const OFF_WHITE: Color = Color::Rgb(169, 177, 214);
-const GRAY: Color = Color::Rgb(86, 95, 137);
-const BORDER: Color = Color::Rgb(59, 66, 97);
-const SURFACE_0: Color = Color::Rgb(26, 27, 38);
-const SELECTION_BG: Color = Color::Rgb(40, 52, 87);
+use super::theme::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiView {
+    Overview,
     Swimlanes,
     Classic,
 }
@@ -174,7 +164,7 @@ pub fn card_for_item<'a>(cards: &'a [FlywheelCard], it: &QueueItem) -> Option<&'
 #[derive(Clone)]
 pub enum LaneEntry {
     Card(FlywheelCard),
-    Worktree(DagNode, Option<FlywheelCard>),
+    Worktree(DagNode, Option<Box<FlywheelCard>>),
     Extra(ExtraWorktree),
     Item(QueueItem),
 }
@@ -198,6 +188,10 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
     let mut open_lane = Vec::new();
     for it in app.queue.items.iter().filter(|i| i.state.is_active_failure()) {
         if matches_text(&it.id)
+            || matches_text(&it.sha)
+            || it.owner.as_deref().is_some_and(&matches_text)
+            || it.submitted_by.as_deref().is_some_and(&matches_text)
+            || it.failure_summary.as_deref().is_some_and(&matches_text)
             || matches_text(&it.branch)
             || it.title.as_deref().is_some_and(&matches_text)
         {
@@ -235,7 +229,7 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
             || node.submitted_item_id.as_deref().is_some_and(&matches_text)
         {
             let linked_card = effective_card(&app.flywheel.cards, node);
-            active_lane.push(LaneEntry::Worktree(node.clone(), linked_card));
+            active_lane.push(LaneEntry::Worktree(node.clone(), linked_card.map(Box::new)));
         }
     }
     for e in &app.extra_worktrees {
@@ -252,6 +246,10 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
         .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
     {
         if matches_text(&it.id)
+            || matches_text(&it.sha)
+            || it.owner.as_deref().is_some_and(&matches_text)
+            || it.submitted_by.as_deref().is_some_and(&matches_text)
+            || it.failure_summary.as_deref().is_some_and(&matches_text)
             || matches_text(&it.branch)
             || it.title.as_deref().is_some_and(&matches_text)
         {
@@ -259,21 +257,18 @@ pub fn build_lanes(app: &AppState) -> [Vec<LaneEntry>; 4] {
         }
     }
 
-    let mut landed_lane = Vec::new();
-    for it in app
-        .queue
-        .items
-        .iter()
+    let mut landed: Vec<_> = app.queue.items.iter()
         .filter(|i| matches!(i.state, ItemState::Landed))
         .rev()
-        .take(15)
-    {
-        if matches_text(&it.id)
-            || matches_text(&it.branch)
-            || it.title.as_deref().is_some_and(&matches_text)
-        {
-            landed_lane.push(LaneEntry::Item(it.clone()));
-        }
+        .filter(|it| query.is_empty() || matches_text(&it.id) || matches_text(&it.branch)
+            || matches_text(&it.sha) || it.landed_sha.as_deref().is_some_and(&matches_text)
+            || it.submitted_by.as_deref().is_some_and(&matches_text)
+            || it.title.as_deref().is_some_and(&matches_text))
+        .collect();
+    landed.sort_by_key(|it| std::cmp::Reverse(it.finished_at));
+    let landed_lane = landed.into_iter().take(15).cloned().map(LaneEntry::Item).collect();
+    if app.view == UiView::Overview {
+        verifying_lane.sort_by_key(|entry| !matches!(entry, LaneEntry::Item(it) if it.state == ItemState::Testing));
     }
 
     [open_lane, active_lane, verifying_lane, landed_lane]
@@ -344,11 +339,22 @@ pub fn render_swimlanes_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         let sel = app.lane_selected[lane_idx].min(items.len().saturating_sub(1));
 
         let border_col = if is_active_lane { accent } else { BORDER };
+        let batch_suffix = if lane_idx == 2 {
+            app.queue.active_batch.as_ref().map(|ab| {
+                if ab.items.len() > 1 {
+                    format!("· batch #{} ({} together) ", ab.batch_number, ab.items.len())
+                } else {
+                    format!("· batch #{} ", ab.batch_number)
+                }
+            }).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_col))
             .title(Span::styled(
-                format!("{title}({}) ", items.len()),
+                format!("{title}({}) {batch_suffix}", items.len()),
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ));
 
@@ -416,12 +422,23 @@ fn render_narrow_body(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let mut selected_flat = 0usize;
     for (li, (title, accent)) in titles.iter().enumerate() {
         let is_active = app.active_lane == li;
+        let batch_suffix = if li == 2 {
+            app.queue.active_batch.as_ref().map(|ab| {
+                if ab.items.len() > 1 {
+                    format!(" · batch #{} ({} together)", ab.batch_number, ab.items.len())
+                } else {
+                    format!(" · batch #{}", ab.batch_number)
+                }
+            }).unwrap_or_default()
+        } else {
+            String::new()
+        };
         items.push(ListItem::new(Line::from(vec![
             Span::styled(
                 format!(" {title} "),
                 Style::default().fg(*accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("({})", lanes[li].len()), Style::default().fg(GRAY)),
+            Span::styled(format!("({}){batch_suffix}", lanes[li].len()), Style::default().fg(GRAY)),
         ])));
         if lanes[li].is_empty() {
             items.push(ListItem::new(Line::from(Span::styled("   (none)", Style::default().fg(GRAY)))));
@@ -499,7 +516,7 @@ fn entry_parts(entry: &LaneEntry, cards: &[FlywheelCard]) -> (&'static str, Stri
                 ("!", if n.state == LeaseState::Claimable { RED } else { YELLOW })
             } else {
                 match n.state {
-                    LeaseState::Active => ("●", CYAN),
+                    LeaseState::Active => (live_spinner(), CYAN),
                     LeaseState::Submitted => ("◐", BLUE),
                     LeaseState::Claimable => ("!", RED),
                     LeaseState::Reaped => ("·", GRAY),
@@ -554,7 +571,7 @@ fn entry_parts(entry: &LaneEntry, cards: &[FlywheelCard]) -> (&'static str, Stri
         }
         LaneEntry::Item(it) => {
             let (glyph, col) = match it.state {
-                ItemState::Testing => ("◐", BLUE),
+                ItemState::Testing => (live_spinner(), BLUE),
                 ItemState::Queued => ("○", BLUE),
                 ItemState::Landed => ("✓", GREEN),
                 ItemState::Quarantined(_) => ("✗", RED),
@@ -790,6 +807,89 @@ fn render_bottom_inspector(
             }
             out
         }
+        Some(LaneEntry::Item(it)) if it.state == ItemState::Testing && app.bep.is_some() => {
+            let bep = app.bep.as_ref().unwrap();
+            let title = app
+                .title_cache
+                .clone()
+                .or_else(|| it.title.clone())
+                .unwrap_or_else(|| it.slug.clone());
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            if inner.height < 2 {
+                return;
+            }
+            let spin = live_spinner();
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+            let batch_info = app.queue.active_batch.as_ref().map(|ab| {
+                if ab.items.len() > 1 {
+                    format!("  [batch #{} · {} together]", ab.batch_number, ab.items.len())
+                } else {
+                    format!("  [batch #{}]", ab.batch_number)
+                }
+            }).unwrap_or_default();
+            let hdr = Line::from(vec![
+                Span::styled(
+                    format!(" {spin} {} ", it.id),
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(title, Style::default().fg(WHITE).add_modifier(Modifier::BOLD)),
+                Span::styled(batch_info, Style::default().fg(BLUE).add_modifier(Modifier::BOLD)),
+                Span::styled("   [Enter] full BEP · [o] pop-out", Style::default().fg(GRAY)),
+            ]);
+            f.render_widget(Paragraph::new(hdr), rows[0]);
+            let gauge = Gauge::default()
+                .gauge_style(
+                    Style::default()
+                        .fg(if bep.failed > 0 { RED } else { GREEN })
+                        .bg(SURFACE_0),
+                )
+                .ratio(bep.progress_ratio())
+                .label(format!(
+                    "{spin} {} · {}/{} targets · {} pass · {} fail · {} cached",
+                    bep.phase, bep.accounted(), bep.targets_total, bep.passed, bep.failed, bep.cached
+                ));
+            f.render_widget(gauge, rows[1]);
+            let mut body: Vec<Line<'static>> = Vec::new();
+            if !bep.errors.is_empty() {
+                body.push(Line::from(Span::styled(
+                    " ERRORS",
+                    Style::default().fg(RED).add_modifier(Modifier::BOLD),
+                )));
+                for err in &bep.errors {
+                    body.push(Line::from(Span::styled(format!("   ✗ {err}"), Style::default().fg(RED))));
+                }
+            }
+            body.push(Line::from(Span::styled(
+                " RECENT TESTS",
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            )));
+            if bep.tests.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "   (waiting for test results…)",
+                    Style::default().fg(GRAY),
+                )));
+            } else {
+                for t in bep.tests.iter().rev() {
+                    let (sym, col) = if t.passed { ("✓", GREEN) } else { ("✗", RED) };
+                    let dur = t.duration_s.map(|s| format!(" ({s:.1}s)")).unwrap_or_default();
+                    let cache = if t.cached { " [cached]" } else { "" };
+                    body.push(Line::from(vec![
+                        Span::styled(
+                            format!("   {sym} "),
+                            Style::default().fg(col).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(t.label.clone(), Style::default().fg(WHITE)),
+                        Span::styled(format!("{dur}{cache}"), Style::default().fg(GRAY)),
+                    ]));
+                }
+            }
+            f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), rows[2]);
+            return;
+        }
         Some(LaneEntry::Item(it)) => {
             let title = app
                 .title_cache
@@ -845,8 +945,34 @@ fn render_bottom_inspector(
                     out.push(Line::from(vec![
                         Span::styled(" live:    ", Style::default().fg(GRAY)),
                         Span::styled(bep.summary_line(), Style::default().fg(CYAN)),
-                        Span::styled("   [Enter] BEP · [o] pop-out", Style::default().fg(GRAY)),
+                        Span::styled("   [Enter] full BEP · [o] pop-out", Style::default().fg(GRAY)),
                     ]));
+                    for err in bep.errors.iter().take(3) {
+                        out.push(Line::from(Span::styled(
+                            format!("   ✗ {err}"),
+                            Style::default().fg(RED),
+                        )));
+                    }
+                    if bep.tests.is_empty() {
+                        out.push(Line::from(Span::styled(
+                            "   (waiting for live BEP test results…)",
+                            Style::default().fg(GRAY),
+                        )));
+                    } else {
+                        for t in bep.tests.iter().rev().take(6) {
+                            let (sym, col) = if t.passed { ("✓", GREEN) } else { ("✗", RED) };
+                            let dur = t.duration_s.map(|s| format!(" ({s:.1}s)")).unwrap_or_default();
+                            let cache = if t.cached { " [cached]" } else { "" };
+                            out.push(Line::from(vec![
+                                Span::styled(
+                                    format!("   {sym} "),
+                                    Style::default().fg(col).add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(t.label.clone(), Style::default().fg(WHITE)),
+                                Span::styled(format!("{dur}{cache}"), Style::default().fg(GRAY)),
+                            ]));
+                        }
+                    }
                 }
             }
             if let Some(c) = card_for_item(&app.flywheel.cards, it) {

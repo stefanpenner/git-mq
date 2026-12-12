@@ -135,12 +135,10 @@ pub fn load_live_verify_status(
     let mut candidate_log: Option<PathBuf> = None;
     if let Some(batch) = active_batch {
         out.batch_number = Some(batch.batch_number);
-        let gate_name = batch
-            .gates
-            .iter()
-            .find(|g| g.status == "running")
-            .or_else(|| batch.gates.last())
-            .map(|g| g.name.clone());
+        let gate_name = batch.current_gate.clone().or_else(|| {
+            batch.gates.iter().find(|g| g.status == "running")
+                .or_else(|| batch.gates.last()).map(|g| g.name.clone())
+        });
         out.gate_name = gate_name.clone();
         if let Some(ref g) = gate_name {
             let p = paths
@@ -160,7 +158,11 @@ pub fn load_live_verify_status(
             }
         }
     }
-    let log_path = candidate_log.unwrap_or_else(|| paths.current_log.clone());
+    let log_path = match (candidate_log, active_batch) {
+        (Some(log), _) => log,
+        (None, Some(_)) => return out,
+        (None, None) => paths.current_log.clone(),
+    };
     if let Some(raw_tail) = read_tail_bytes(&log_path, LIVE_LOG_TAIL_BYTES) {
         let cleaned = strip_ansi_and_cr(&raw_tail);
         out.status_line = extract_meaningful_status_line(&cleaned);
