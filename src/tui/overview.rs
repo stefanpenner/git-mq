@@ -740,6 +740,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &AppState) {
             ("← →", "Jump between stages"),
             ("g", "Live or latest submission"),
             ("B  t", "Batch BEP or timeline"),
+            ("PgUp PgDn", "Scroll BEP results"),
             ("↑ ↓  j k", "Move selection"),
             ("Home End", "First or last"),
             ("/  Esc", "Filter or clear"),

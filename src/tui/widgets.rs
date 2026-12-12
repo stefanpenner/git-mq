@@ -14,6 +14,7 @@ use crate::tui::{format_ttl_remaining, AppState, SelectableRow};
 use super::theme::*;
 
 pub fn render(f: &mut Frame<'_>, app: &AppState) {
+    app.bep_scroll.begin_frame();
     if app.view == UiView::Overview {
         super::overview::render(f, app);
     } else {
@@ -887,13 +888,19 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         f.render_widget(Paragraph::new(format!(" {} completed · {} skipped", bep.completed,bep.skipped)).style(Style::default().fg(OFF_WHITE)),rows[2]);
     }
 
+    render_bep_results(f, area, rows[3], app, bep, true);
+}
+
+pub(super) fn render_bep_results(
+    f: &mut Frame<'_>, panel: Rect, body: Rect, app: &AppState, bep: &super::bep::BepSnapshot, expanded: bool,
+) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if !bep.errors.is_empty() {
         lines.push(Line::from(Span::styled(
             " ERRORS",
             Style::default().fg(RED).add_modifier(Modifier::BOLD),
         )));
-        for err in &bep.errors {
+        for err in bep.errors.iter().rev() {
             lines.push(Line::from(Span::styled(format!("   ✗ {err}"), Style::default().fg(RED))));
         }
         lines.push(Line::from(""));
@@ -915,7 +922,15 @@ fn render_bep_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Span::styled(format!("{dur}{cache}"), Style::default().fg(GRAY)),
         ]));
     }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[3]);
+    let results = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = results.line_count(body.width);
+    let (pane, hint) = if expanded {
+        (&app.bep_scroll.details, "↑↓ scroll · PgUp/PgDn · Home/End")
+    } else {
+        (&app.bep_scroll.preview, "PgUp/PgDn")
+    };
+    let first = super::bep_scroll::BepScroll::window(pane, f, panel, body, total, hint);
+    f.render_widget(results.scroll((first as u16, 0)), body);
 }
 
 fn render_timeline_overlay(f: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -1143,6 +1158,7 @@ mod tests {
             lease_dirty: Default::default(),
             activity: None,
             bep: None,
+            bep_scroll: Default::default(),
             selected_batch: None,
             timeline: None,
             timeline_sort_by_dur: true,
@@ -1711,6 +1727,64 @@ mod tests {
         app.overlay = OverlayMode::DiffPreview;
         term.draw(|f| render(f, &app)).unwrap();
         assert!(screen_text(&term).join("\n").contains("Tab: BEP/activity"));
+    }
+
+    #[test]
+    fn bep_scroll_keeps_selection_and_pins_progress_in_both_views() {
+        use crate::tui::{bep::parse_bep_ndjson, overview::Overview};
+        use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+
+        let mut app = sample_app();
+        app.view = UiView::Overview;
+        Overview::rebuild(&mut app, true);
+        let selected = app.overview.index;
+        app.selected_batch = Some(14);
+        let mut events = String::from("{\"configured\":{}}\n{\"completed\":{\"success\":true}}\n");
+        for n in 0..50 {
+            events.push_str(&format!(
+                "{{\"id\":{{\"testResult\":{{\"label\":\"//test:{n:02}\"}}}},\"testResult\":{{\"status\":\"PASSED\"}}}}\n"
+            ));
+        }
+        app.bep = Some(parse_bep_ndjson(&events));
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut draw = |app: &AppState| {
+            term.draw(|f| render(f, app)).unwrap();
+            screen_text(&term)
+        };
+        let rows = draw(&app);
+        let row = rows.iter().position(|l| l.contains("//test:49")).unwrap();
+        assert!(!app.scroll_bep(KeyCode::Down));
+        let mut wheel = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.wheel_bep(wheel);
+        assert_eq!(draw(&app)[row], rows[row]);
+        wheel.row = row as u16;
+        app.wheel_bep(wheel);
+        assert!(draw(&app)[row].contains("//test:48"));
+        assert!(app.scroll_bep(KeyCode::PageDown));
+        assert!(draw(&app)[row].contains("//test:47"));
+        // An incoming test must not displace the result being read.
+        events.push_str(r#"{"id":{"testResult":{"label":"//test:50"}},"testResult":{"status":"PASSED"}}"#);
+        app.bep = Some(parse_bep_ndjson(&events));
+        assert!(draw(&app)[row].contains("//test:47"));
+
+        app.overlay = OverlayMode::LiveBep;
+        assert!(draw(&app).join("\n").contains("//test:50"));
+        for key in [KeyCode::Char('j'), KeyCode::Up, KeyCode::End, KeyCode::Down] {
+            assert!(app.scroll_bep(key));
+        }
+        let bottom = draw(&app).join("\n");
+        assert!(bottom.contains("//test:00") && bottom.contains("100%"), "{bottom}");
+        assert!(!bottom.contains("//test:50"));
+        assert!(app.scroll_bep(KeyCode::Home));
+        assert!(draw(&app).join("\n").contains("//test:50"));
+        app.overlay = OverlayMode::None;
+        assert!(draw(&app)[row].contains("//test:47"));
+        assert_eq!(app.overview.index, selected);
     }
 
     #[test]

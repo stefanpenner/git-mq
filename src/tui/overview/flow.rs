@@ -280,26 +280,6 @@ fn verification(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             ),
             span(format!("    {} cached", bep.cached), BLUE),
         ]));
-        for error in bep.errors.iter().rev().take(2) {
-            lines.push(Line::from(span(format!(" × {error}"), RED)));
-        }
-        for t in bep.tests.iter().rev() {
-            let (sym, c) = if t.passed {
-                (" ✓ ", GREEN)
-            } else {
-                (" × ", RED)
-            };
-            let suffix = if t.cached {
-                "cached".into()
-            } else {
-                t.duration_s.map(|d| format!("{d:.1}s")).unwrap_or_default()
-            };
-            lines.push(Line::from(vec![
-                span(sym, c),
-                span(fit(&t.label, w.saturating_sub(5 + suffix.len())), WHITE),
-                span(format!(" {suffix}"), OFF_WHITE),
-            ]));
-        }
     } else {
         head.push(bold("GATE LOG ", CYAN));
         if app.selected_active().is_some() {
@@ -330,7 +310,50 @@ fn verification(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     if let Some(gauge) = gauge {
         f.render_widget(gauge, meter);
     }
-    f.render_widget(Paragraph::new(lines), events);
+    if let Some(bep) = &app.bep {
+        let [counts, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(events);
+        f.render_widget(Paragraph::new(lines), counts);
+        let height = usize::from(body.height);
+        let first = crate::tui::bep_scroll::BepScroll::window(
+            &app.bep_scroll.preview,
+            f,
+            area,
+            body,
+            bep.errors.len() + bep.tests.len(),
+            "PgUp/PgDn",
+        );
+        let mut lines = Vec::with_capacity(height);
+        for error in bep.errors.iter().rev().skip(first).take(height) {
+            lines.push(Line::from(span(format!(" × {error}"), RED)));
+        }
+        for t in bep
+            .tests
+            .iter()
+            .rev()
+            .skip(first.saturating_sub(bep.errors.len()))
+            .take(height - lines.len())
+        {
+            let (sym, c) = if t.passed {
+                (" ✓ ", GREEN)
+            } else {
+                (" × ", RED)
+            };
+            let suffix = if t.cached {
+                "cached".into()
+            } else {
+                t.duration_s.map(|d| format!("{d:.1}s")).unwrap_or_default()
+            };
+            lines.push(Line::from(vec![
+                span(sym, c),
+                span(fit(&t.label, w.saturating_sub(5 + suffix.len())), WHITE),
+                span(format!(" {suffix}"), OFF_WHITE),
+            ]));
+        }
+        f.render_widget(Paragraph::new(lines), body);
+    } else {
+        f.render_widget(Paragraph::new(lines), events);
+    }
 }
 
 pub(super) fn render(f: &mut Frame<'_>, area: Rect, app: &AppState) {

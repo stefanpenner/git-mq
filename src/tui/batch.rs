@@ -92,6 +92,9 @@ impl BatchReader {
         let live = app.selected_active().is_some();
         let changed = previous != batch || self.was_live != live;
         self.was_live = live;
+        if previous != batch {
+            app.bep_scroll = Default::default();
+        }
         if changed {
             app.timeline = None;
             app.bep = None;

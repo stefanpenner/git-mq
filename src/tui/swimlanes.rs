@@ -853,41 +853,7 @@ fn render_bottom_inspector(
                     bep.phase, bep.accounted(), bep.targets_total, bep.passed, bep.failed, bep.cached
                 ));
             f.render_widget(gauge, rows[1]);
-            let mut body: Vec<Line<'static>> = Vec::new();
-            if !bep.errors.is_empty() {
-                body.push(Line::from(Span::styled(
-                    " ERRORS",
-                    Style::default().fg(RED).add_modifier(Modifier::BOLD),
-                )));
-                for err in &bep.errors {
-                    body.push(Line::from(Span::styled(format!("   ✗ {err}"), Style::default().fg(RED))));
-                }
-            }
-            body.push(Line::from(Span::styled(
-                " RECENT TESTS",
-                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
-            )));
-            if bep.tests.is_empty() {
-                body.push(Line::from(Span::styled(
-                    "   (waiting for test results…)",
-                    Style::default().fg(GRAY),
-                )));
-            } else {
-                for t in bep.tests.iter().rev() {
-                    let (sym, col) = if t.passed { ("✓", GREEN) } else { ("✗", RED) };
-                    let dur = t.duration_s.map(|s| format!(" ({s:.1}s)")).unwrap_or_default();
-                    let cache = if t.cached { " [cached]" } else { "" };
-                    body.push(Line::from(vec![
-                        Span::styled(
-                            format!("   {sym} "),
-                            Style::default().fg(col).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(t.label.clone(), Style::default().fg(WHITE)),
-                        Span::styled(format!("{dur}{cache}"), Style::default().fg(GRAY)),
-                    ]));
-                }
-            }
-            f.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), rows[2]);
+            super::widgets::render_bep_results(f, area, rows[2], app, bep, false);
             return;
         }
         Some(LaneEntry::Item(it)) => {

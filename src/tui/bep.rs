@@ -2,14 +2,15 @@
 //! Reads complete records from the current or last batch, keeping only bounded diagnostics.
 
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::engine::lock::MqPaths;
 
-const MAX_TESTS: usize = 16;
-const MAX_ERRORS: usize = 8;
+const MAX_TESTS: usize = 4096;
+const MAX_ERRORS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BepTestEvent {
@@ -29,8 +30,8 @@ pub struct BepSnapshot {
     pub passed: usize,
     pub failed: usize,
     pub cached: usize,
-    pub tests: Vec<BepTestEvent>,
-    pub errors: Vec<String>,
+    pub tests: VecDeque<BepTestEvent>,
+    pub errors: VecDeque<String>,
     pub summary_path: PathBuf,
 }
 
@@ -69,14 +70,14 @@ impl BepSnapshot {
         } else {
             format!("{phase} ({} pass, {} fail)", self.passed, self.failed)
         };
-        if let Some(last) = self.tests.last() {
+        if let Some(last) = self.tests.back() {
             let sym = if last.passed { "✓" } else { "✗" };
             let dur = last
                 .duration_s
                 .map(|s| format!(" ({s:.1}s)"))
                 .unwrap_or_default();
             format!("{counts} · {sym} {}{dur}", last.label)
-        } else if let Some(err) = self.errors.last() {
+        } else if let Some(err) = self.errors.back() {
             format!("{counts} · ✗ {err}")
         } else {
             counts
@@ -84,11 +85,11 @@ impl BepSnapshot {
     }
 }
 
-fn push_capped<T>(v: &mut Vec<T>, item: T, cap: usize) {
+fn push_capped<T>(v: &mut VecDeque<T>, item: T, cap: usize) {
     if v.len() >= cap {
-        v.remove(0);
+        v.pop_front();
     }
-    v.push(item);
+    v.push_back(item);
 }
 
 fn phase_rank(p: &str) -> u8 {

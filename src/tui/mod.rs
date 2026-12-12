@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod bep;
+mod bep_scroll;
 mod batch;
 pub mod inspect;
 mod overview;
@@ -11,7 +12,8 @@ pub mod widgets;
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::execute;
+use crossterm::{execute, style::Print};
+
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -345,6 +347,7 @@ pub struct AppState {
     /// Batch associated with the selected submission, if it has entered verification.
     selected_batch: Option<u64>,
     pub bep: Option<bep::BepSnapshot>,
+    bep_scroll: bep_scroll::BepScroll,
     /// Lazily-loaded Waterfall Timeline (loaded on-demand ONLY when viewing Timeline).
     pub timeline: Option<timeline::Timeline>,
     /// Waterfall sort mode: `true` = by duration descending, `false` = by start time ascending.
@@ -545,17 +548,22 @@ fn collect_stack_tree(
     }
 }
 
+// Request button and wheel reports with SGR coordinates. Avoid mouse motion
+// reporting, which would redraw the dashboard on every pointer movement.
+const MOUSE_ON: Print<&str> = Print("\x1b[?1000h\x1b[?1006h");
+const MOUSE_OFF: Print<&str> = Print("\x1b[?1006l\x1b[?1000l");
+
 pub fn run_tui(repo: &GitRepo, paths: &MqPaths) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, MOUSE_ON)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let res = run_loop(&mut terminal, repo, paths);
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), MOUSE_OFF, LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     res
 }
@@ -617,6 +625,7 @@ fn run_loop(
         lease_dirty: Default::default(),
         activity: None,
         bep: None,
+        bep_scroll: Default::default(),
         selected_batch: None,
         timeline: None,
         timeline_sort_by_dur: true,
@@ -696,7 +705,11 @@ fn run_loop(
         terminal.draw(|f| widgets::render(f, &app))?;
 
         if event::poll(if app.view == UiView::Overview { Duration::from_millis(500).saturating_sub(last_refresh.elapsed()) } else { Duration::from_millis(100) })? {
-            if let Event::Key(key) = event::read()? {
+            let event = event::read()?;
+            if let Event::Mouse(mouse) = event {
+                app.wheel_bep(mouse);
+            }
+            if let Event::Key(key) = event {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -740,6 +753,9 @@ fn run_loop(
                         Overview::rebuild(&mut app, true);
                     }
                     sync_inspector_cache(&mut app, repo, paths);
+                    continue;
+                }
+                if app.scroll_bep(key.code) {
                     continue;
                 }
                 app.status_msg.clear();
@@ -1154,11 +1170,11 @@ fn open_external_trace_viewer(
     }
     // Non-Rex terminal: suspend TUI, run viewer interactively, then resume cleanly.
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(terminal.backend_mut(), MOUSE_OFF, LeaveAlternateScreen);
     let _ = terminal.show_cursor();
     let status = std::process::Command::new(&viewer).arg(&otlp_s).status();
     let _ = enable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen, MOUSE_ON);
     let _ = terminal.clear();
     match status {
         Ok(_) => format!("Closed {viewer} for batch #{bn}"),
