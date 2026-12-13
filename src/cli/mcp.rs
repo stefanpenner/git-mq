@@ -308,6 +308,7 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned)
                         .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty())),
+                    task_id: args.get("task_id").and_then(|v| v.as_str()).map(ToOwned::to_owned),
                     local_only,
                     allow_dirty: args.get("allow_dirty").and_then(|v| v.as_bool()).unwrap_or(false),
                     no_preflight: args
@@ -455,6 +456,15 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
             let owner = args.get("owner").and_then(|v| v.as_str()).map(ToOwned::to_owned);
             let session = args.get("session").and_then(|v| v.as_str()).map(ToOwned::to_owned);
             let pid = args.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
+            let locks = args
+                .get("locks")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let rep = wt_new(
                 repo,
                 paths,
@@ -462,6 +472,7 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                     name: wt_name,
                     from,
                     after,
+                    locks,
                     path,
                     ttl,
                     owner,

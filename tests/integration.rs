@@ -4023,3 +4023,181 @@ exec git worktree add "$@"
         .join(".git")
         .exists());
 }
+
+#[test]
+fn wt_locks_contention_and_release_on_rm_reap_land() {
+    let f = TestRepo::new("[queue]\nbatch_size = 4\nauto_drain = false\n[verify]\ncommand = \"true\"\n");
+
+    // 1. Acquire two locks on lease `a`.
+    let wt_a = f.mq_json(&[
+        "wt",
+        "new",
+        "a",
+        "--lock",
+        "scope-alpha",
+        "--lock",
+        "scope-beta",
+        "--owner",
+        "alice",
+    ]);
+    assert_eq!(
+        wt_a["lease"]["locks"],
+        serde_json::json!(["scope-alpha", "scope-beta"]),
+        "wt_a={wt_a}"
+    );
+
+    // `status --json` must surface active worktree locks.
+    let status = f.mq_json(&["status", "--json"]);
+    let locks = status["locks"].as_array().expect("locks array in status --json");
+    assert_eq!(locks.len(), 2, "status={status}");
+    assert!(locks.iter().any(|l| l["scope"] == "scope-alpha" && l["lease"] == "a" && l["owner"] == "alice"));
+    assert!(locks.iter().any(|l| l["scope"] == "scope-beta" && l["lease"] == "a" && l["owner"] == "alice"));
+
+    // 2. Contending lease `b` requesting `scope-alpha` must be rejected with holder info.
+    let (code, _out, err) = f.mq(&["wt", "new", "b", "--lock", "scope-alpha", "--owner", "bob"]);
+    assert_ne!(code, 0, "expected lock contention error");
+    assert!(
+        err.contains("scope-alpha") && err.contains("a") && err.contains("alice"),
+        "expected holder info in error, got: {err}"
+    );
+
+    // Disjoint lock succeeds.
+    let wt_b = f.mq_json(&["wt", "new", "b", "--lock", "scope-gamma", "--owner", "bob"]);
+    assert_eq!(wt_b["lease"]["locks"], serde_json::json!(["scope-gamma"]));
+
+    // 3. `wt rm a` releases `scope-alpha` and `scope-beta`.
+    let _ = f.mq_json(&["wt", "rm", "a"]);
+    let wt_c = f.mq_json(&["wt", "new", "c", "--lock", "scope-alpha", "--ttl", "1", "--owner", "carol"]);
+    assert_eq!(wt_c["lease"]["locks"], serde_json::json!(["scope-alpha"]));
+
+    // 4. Expiring empty lease `c` and reaping it releases `scope-alpha` and emits `lease_expired`.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = f.mq_json(&["drain", "--once"]);
+    let events_raw = fs::read_to_string(f.work.join(".git/mq/events.jsonl")).unwrap();
+    let events: Vec<Value> = events_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "lease_expired" && e["slug"] == "c" && e["state"] == "reaped"),
+        "expected lease_expired event for c in events={events:?}"
+    );
+
+    // 5. Re-acquire `scope-alpha` on `d`, commit, submit, and land -> lock released on land.
+    let wt_d = f.mq_json(&["wt", "new", "d", "--lock", "scope-alpha", "--owner", "dave"]);
+    let d_path = PathBuf::from(wt_d["lease"]["path"].as_str().unwrap());
+    fs::write(d_path.join("lock_land.txt"), "landed\n").unwrap();
+    git(&d_path, &["add", "lock_land.txt"]);
+    git(&d_path, &["commit", "-m", "land with lock"]);
+    let _ = mq_json_in(&d_path, &["submit"]);
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 1, "dr={dr}");
+
+    let wt_e = f.mq_json(&["wt", "new", "e", "--lock", "scope-alpha", "--owner", "eve"]);
+    assert_eq!(wt_e["lease"]["locks"], serde_json::json!(["scope-alpha"]));
+}
+
+#[test]
+fn submit_task_id_and_events_jsonl_lifecycle() {
+    let f = TestRepo::new("[queue]\nbatch_size = 4\nauto_drain = false\n[[gates]]\nname = \"check\"\nrun = \"test ! -f fail.flag\"\n");
+
+    // 1. Submit with --task-id and land.
+    let wt1 = f.mq_json(&["wt", "new", "task-land"]);
+    let p1 = PathBuf::from(wt1["lease"]["path"].as_str().unwrap());
+    fs::write(p1.join("ok.txt"), "ok\n").unwrap();
+    git(&p1, &["add", "ok.txt"]);
+    git(&p1, &["commit", "-m", "ok commit"]);
+    let sub1 = mq_json_in(&p1, &["submit", "--task-id", "TASK-101"]);
+    assert_eq!(sub1["task_id"], "TASK-101", "sub1={sub1}");
+    let id1 = sub1["id"].as_str().unwrap().to_string();
+
+    let st1 = f.mq_json(&["status", "--json"]);
+    assert!(
+        st1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == id1 && i["task_id"] == "TASK-101"),
+        "expected task_id in status --json: {st1}"
+    );
+
+    let dr1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr1["landed"].as_array().unwrap().len(), 1);
+
+    // 2. Submit with --task-id and cancel.
+    let wt2 = f.mq_json(&["wt", "new", "task-cancel"]);
+    let p2 = PathBuf::from(wt2["lease"]["path"].as_str().unwrap());
+    fs::write(p2.join("cancel.txt"), "cancel\n").unwrap();
+    git(&p2, &["add", "cancel.txt"]);
+    git(&p2, &["commit", "-m", "cancel commit"]);
+    let sub2 = mq_json_in(&p2, &["submit", "--task-id", "TASK-202"]);
+    let id2 = sub2["id"].as_str().unwrap().to_string();
+    let _ = f.mq_json(&["cancel", &id2]);
+
+    // 3. Submit with --task-id and quarantine.
+    let wt3 = f.mq_json(&["wt", "new", "task-fail"]);
+    let p3 = PathBuf::from(wt3["lease"]["path"].as_str().unwrap());
+    fs::write(p3.join("fail.flag"), "boom\n").unwrap();
+    git(&p3, &["add", "fail.flag"]);
+    git(&p3, &["commit", "-m", "fail commit"]);
+    let sub3 = mq_json_in(&p3, &["submit", "--task-id", "TASK-303"]);
+    let id3 = sub3["id"].as_str().unwrap().to_string();
+    let dr3 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr3["quarantined"].as_array().unwrap().len(), 1);
+
+    // Verify all lifecycle events in .git/mq/events.jsonl.
+    let events_raw = fs::read_to_string(f.work.join(".git/mq/events.jsonl")).unwrap();
+    let events: Vec<Value> = events_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "submitted"
+                && e["item_id"] == id1
+                && e["slug"].as_str().is_some()
+                && e["task_id"] == "TASK-101"
+                && e["sha"].as_str().is_some()
+                && e["state"] == "queued"
+        }),
+        "missing submitted event for {id1}: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "landed"
+                && e["item_id"] == id1
+                && e["slug"].as_str().is_some()
+                && e["task_id"] == "TASK-101"
+                && e["sha"].as_str().is_some()
+                && e["state"] == "landed"
+        }),
+        "missing landed event for {id1}: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "cancelled"
+                && e["item_id"] == id2
+                && e["slug"].as_str().is_some()
+                && e["task_id"] == "TASK-202"
+                && e["sha"].as_str().is_some()
+                && e["state"] == "quarantined"
+        }),
+        "missing cancelled event for {id2}: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "quarantined"
+                && e["item_id"] == id3
+                && e["slug"].as_str().is_some()
+                && e["task_id"] == "TASK-303"
+                && e["sha"].as_str().is_some()
+                && e["state"] == "quarantined"
+        }),
+        "missing quarantined event for {id3}: {events:?}"
+    );
+}

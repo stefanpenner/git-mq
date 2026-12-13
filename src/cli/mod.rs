@@ -158,6 +158,9 @@ pub struct SubmitArgs {
     pub owner: Option<String>,
     #[arg(long)]
     pub session: Option<String>,
+    /// Optional opaque external task ID stored on the queue item, `status --json`, and `events.jsonl`.
+    #[arg(long)]
+    pub task_id: Option<String>,
     #[arg(long)]
     pub local_only: bool,
     #[arg(long)]
@@ -233,6 +236,9 @@ pub enum WtAction {
         /// Additional named DAG dependencies (must land before this lease).
         #[arg(long)]
         after: Vec<String>,
+        /// Opaque resource lock scope(s) to acquire exclusively on this worktree lease (repeatable).
+        #[arg(long)]
+        lock: Vec<String>,
         /// Explicit directory path for the linked worktree.
         #[arg(long)]
         path: Option<PathBuf>,

@@ -39,14 +39,44 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         bail!("cannot resolve target branch '{target_branch}'");
     }
 
+    let mut locks: Vec<String> = Vec::new();
+    let mut seen_locks: HashSet<String> = HashSet::new();
+    for raw in &opts.locks {
+        let scope = raw.trim();
+        if scope.is_empty() {
+            bail!("--lock scope cannot be empty");
+        }
+        if seen_locks.insert(scope.to_string()) {
+            locks.push(scope.to_string());
+        }
+    }
+
     let main_root = repo.main_root();
-    let _pool_lock = if cfg.worktrees.pool_size > 0 && opts.path.is_none() {
+    let _pool_lock = if (cfg.worktrees.pool_size > 0 && opts.path.is_none()) || !locks.is_empty() {
         Some(StateLock::acquire_blocking(paths)?)
     } else {
         None
     };
 
     let existing = load_all_leases_unlocked(paths);
+    if !locks.is_empty() {
+        for scope in &locks {
+            if let Some(holder) = existing.iter().find(|l| {
+                l.state != LeaseState::Reaped
+                    && !l.landed
+                    && l.locks.iter().any(|held| held == scope)
+            }) {
+                bail!(
+                    "lock '{}' is already held by lease '{}' (owner={}, state={}, path={})",
+                    scope,
+                    holder.name,
+                    holder.owner.as_deref().unwrap_or("unknown"),
+                    holder.state.as_str(),
+                    holder.display_path()
+                );
+            }
+        }
+    }
     if let Some(dup) = existing
         .iter()
         .find(|l| l.name == opts.name && l.state != LeaseState::Reaped)
@@ -178,6 +208,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         archived: false,
         from: from_leases,
         deps,
+        locks,
         owner: Some(owner),
         session: session.clone(),
         origin_session: session,
@@ -216,6 +247,9 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
             ts: now,
             kind: "wt_new".into(),
             item_id: Some(lease.name.clone()),
+            slug: Some(lease.name.clone()),
+            task_id: None,
+            state: Some(lease.state.as_str().into()),
             batch_number: None,
             sha: Some(base_sha.clone()),
             duration_secs: None,
@@ -416,6 +450,7 @@ pub fn wt_dag(repo: &GitRepo, paths: &MqPaths) -> Result<DagReport> {
             from: l.from.clone(),
             deps: l.deps.clone(),
             dependents,
+            locks: l.locks.clone(),
             owner: l.owner.clone(),
             session: l.session.clone(),
             origin_session: l.origin_session.clone(),
@@ -580,6 +615,7 @@ pub fn wt_rm(
             cur.state = LeaseState::Reaped;
             cur.owner = None;
             cur.pid = None;
+            cur.locks.clear();
             if let Some(ref r) = archived_ref_out {
                 cur.archived = true;
                 cur.archive_ref = Some(r.clone());
@@ -599,6 +635,9 @@ pub fn wt_rm(
             ts: now_unix(),
             kind: "wt_rm".into(),
             item_id: Some(name.to_string()),
+            slug: Some(name.to_string()),
+            task_id: None,
+            state: Some(LeaseState::Reaped.as_str().into()),
             batch_number: None,
             sha: archived_sha_out.clone(),
             duration_secs: None,

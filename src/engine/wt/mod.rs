@@ -104,6 +104,8 @@ pub struct WorktreeLease {
     pub from: Vec<String>,
     #[serde(default)]
     pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,7 @@ pub struct WtNewOptions {
     pub name: String,
     pub from: Vec<String>,
     pub after: Vec<String>,
+    pub locks: Vec<String>,
     pub path: Option<PathBuf>,
     pub ttl: Option<u64>,
     pub owner: Option<String>,
@@ -184,6 +187,8 @@ pub struct DagNode {
     pub from: Vec<String>,
     pub deps: Vec<String>,
     pub dependents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

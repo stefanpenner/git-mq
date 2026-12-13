@@ -147,6 +147,9 @@ pub struct QueueItem {
     pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_id: Option<String>,
+    /// Optional opaque external task/card ID associated with this submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +221,12 @@ pub struct EventRecord {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_number: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -590,6 +599,7 @@ mod tests {
             session: None,
             base_sha: None,
             lease_id: None,
+            task_id: None,
             title: None,
             impact: None,
             owner: None,

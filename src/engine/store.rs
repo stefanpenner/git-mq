@@ -96,14 +96,16 @@ pub fn set_queue_paused(repo: &GitRepo, paths: &MqPaths, paused: bool) -> Result
     Ok(state)
 }
 
-/// Append a structured JSONL event to `events.jsonl`.
+/// Append a structured JSONL event to `events.jsonl` as a single atomic `O_APPEND` write.
 pub fn append_event(paths: &MqPaths, event: &EventRecord) -> Result<()> {
     paths.ensure_dirs()?;
+    let mut line = serde_json::to_string(event)?;
+    line.push('\n');
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&paths.events_file)?;
-    writeln!(f, "{}", serde_json::to_string(event)?)?;
+    f.write_all(line.as_bytes())?;
     Ok(())
 }
 

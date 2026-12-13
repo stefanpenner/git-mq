@@ -191,6 +191,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             replaces: args.replaces,
             owner,
             session,
+            task_id: args.task_id,
             local_only,
             allow_dirty: args.allow_dirty,
             no_preflight: args.no_preflight,
@@ -277,6 +278,9 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
     }
     if let Some(ref lid) = item.lease_id {
         payload["lease_id"] = serde_json::json!(lid);
+    }
+    if let Some(ref tid) = item.task_id {
+        payload["task_id"] = serde_json::json!(tid);
     }
     emit(&payload, json, || {
         let mut msg = String::new();
@@ -951,6 +955,7 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
             name,
             from,
             after,
+            lock,
             path,
             ttl,
             owner,
@@ -968,6 +973,7 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
                     name,
                     from,
                     after,
+                    locks: lock,
                     path,
                     ttl,
                     owner,
