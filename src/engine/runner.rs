@@ -44,6 +44,7 @@ pub struct GateRunContext<'a> {
     pub full_targets: Option<&'a [String]>,
     pub base_sha: Option<&'a str>,
     pub candidate_sha: Option<&'a str>,
+    pub snapshot_dir: Option<&'a Path>,
     pub trust_tier: TrustTier,
 }
 
@@ -324,6 +325,7 @@ fn run_single_gate(
             worktree: worktree.display().to_string(),
             base_sha: ctx.base_sha.map(ToOwned::to_owned),
             candidate_sha: ctx.candidate_sha.map(ToOwned::to_owned),
+            snapshot_dir: ctx.snapshot_dir.map(|p| p.display().to_string()),
             timeout_secs: gate.timeout_secs.max(1),
             summary_env_key: summary_env_key.to_string(),
             summary_path: summary_path.display().to_string(),
@@ -643,6 +645,7 @@ mod tests {
                 full_targets: None,
                 base_sha: None,
                 candidate_sha: None,
+                snapshot_dir: None,
                 trust_tier: TrustTier::Speculative,
             },
             &crate::engine::executor::LocalShellExecutor,

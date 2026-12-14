@@ -4201,3 +4201,59 @@ fn submit_task_id_and_events_jsonl_lifecycle() {
         "missing quarantined event for {id3}: {events:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_exposes_base_head_and_persistent_snapshot_dir_for_chaining() {
+    let gate_cmd = r#"sh -c '
+set -eu
+test -n "$MQ_BASE_SHA"
+test -n "$MQ_HEAD_SHA"
+test -n "$MQ_SNAPSHOT_DIR"
+test -d "$MQ_SNAPSHOT_DIR"
+head_now=$(git rev-parse HEAD)
+test "$MQ_HEAD_SHA" = "$head_now"
+base_snap="$MQ_SNAPSHOT_DIR/$MQ_BASE_SHA.bdlt"
+head_snap="$MQ_SNAPSHOT_DIR/$MQ_HEAD_SHA.bdlt"
+if [ -f "$base_snap" ]; then
+  printf "chained-from:%s\n" "$MQ_BASE_SHA" > "$head_snap"
+else
+  printf "seeded-from:%s\n" "$MQ_BASE_SHA" > "$head_snap"
+fi
+'"#;
+    let cfg = format!(
+        "[queue]\nbatch_size = 1\nauto_drain = false\n[[gates]]\nname = \"verify\"\nrun = '''{gate_cmd}'''\n"
+    );
+    let f = TestRepo::new(&cfg);
+    let initial_main = git(&f.work, &["rev-parse", "origin/main"]);
+
+    // Batch 1: seeds snapshot for new_tip_1 from initial_main.
+    let wt1 = f.mq_json(&["wt", "new", "snap-1"]);
+    let p1 = PathBuf::from(wt1["lease"]["path"].as_str().unwrap());
+    fs::write(p1.join("a.txt"), "one\n").unwrap();
+    git(&p1, &["add", "a.txt"]);
+    git(&p1, &["commit", "-m", "snap 1"]);
+    let _ = mq_json_in(&p1, &["submit"]);
+    let dr1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr1["landed"].as_array().unwrap().len(), 1, "dr1={dr1}");
+
+    let tip1 = git(&f.work, &["rev-parse", "origin/main"]);
+    let snap_dir = f.work.join(".git/mq/snapshots");
+    assert!(snap_dir.is_dir(), "expected persistent snapshots dir at {}", snap_dir.display());
+    let snap1 = fs::read_to_string(snap_dir.join(format!("{tip1}.bdlt"))).unwrap();
+    assert_eq!(snap1.trim(), format!("seeded-from:{initial_main}"));
+
+    // Batch 2: chains directly off tip1's snapshot!
+    let wt2 = f.mq_json(&["wt", "new", "snap-2"]);
+    let p2 = PathBuf::from(wt2["lease"]["path"].as_str().unwrap());
+    fs::write(p2.join("b.txt"), "two\n").unwrap();
+    git(&p2, &["add", "b.txt"]);
+    git(&p2, &["commit", "-m", "snap 2"]);
+    let _ = mq_json_in(&p2, &["submit"]);
+    let dr2 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr2["landed"].as_array().unwrap().len(), 1, "dr2={dr2}");
+
+    let tip2 = git(&f.work, &["rev-parse", "origin/main"]);
+    let snap2 = fs::read_to_string(snap_dir.join(format!("{tip2}.bdlt"))).unwrap();
+    assert_eq!(snap2.trim(), format!("chained-from:{tip1}"));
+}

@@ -49,6 +49,22 @@ Set `GIT_MQ_UI_READ_ONLY=1 git mq ui` to disable queue and worktree mutations fr
 
 <img alt="Animated demo of git mq ui showing Mission Control Swimlanes stepping across ACTIVE worktrees, VERIFYING batch #42, LANDED commits, OPEN/FAIL items, the Decisions overlay, and toggling to the Classic 2-column view" src="docs/ui-demo.svg" width="974">
 
+## Incremental Verification with `bazel-delta`
+
+Every `[[gates]]` verify command receives three environment variables for build-graph snapshot chaining:
+
+- `MQ_BASE_SHA` — exact `origin/main` tip commit SHA the speculative batch is stacked on.
+- `MQ_HEAD_SHA` — speculative batch `HEAD` commit SHA being verified.
+- `MQ_SNAPSHOT_DIR` — persistent `<git-common-dir>/mq/snapshots` directory (created automatically if missing).
+
+**Impact:** Cuts merge-gate latency from minutes to seconds on localized changes with **zero extra base-branch queries**. When a verify script reads `<MQ_SNAPSHOT_DIR>/<MQ_BASE_SHA>.bdlt` and writes `<MQ_SNAPSHOT_DIR>/<MQ_HEAD_SHA>.bdlt` (for example via `bazel-delta`), each passing batch seeds the exact snapshot needed by the next batch in the queue — avoiding repeated full-graph `bazel query` passes or full-repo test sweeps on every landing.
+
+**Reasoning:** Because `git-mq` is the single writer to `main` and always rebases each speculative batch onto the latest `MQ_BASE_SHA`, chaining snapshots keyed by exact commit SHA (`MQ_BASE_SHA` → `MQ_HEAD_SHA`) in `MQ_SNAPSHOT_DIR` preserves **transitive soundness** without sacrificing speculative batching:
+
+1. If a batch passes and lands, `MQ_HEAD_SHA` becomes the next batch's `MQ_BASE_SHA`, so its snapshot is already warm on disk.
+2. If a batch fails and bisects, sub-batches still share the unchanged `MQ_BASE_SHA` snapshot (read-only) and never corrupt the base graph.
+3. If `MQ_BASE_SHA`'s snapshot is absent (first run or out-of-band push), the verify script cleanly falls back to a full run and seeds `<MQ_SNAPSHOT_DIR>/<MQ_HEAD_SHA>.bdlt` for subsequent batches (and can prune old snapshots, e.g. keeping the 50 most recent files).
+
 ## Sandboxed execution (optional add-on)
 
 Local execution is the default; opt in via `[executor] kind = "cmd"` to isolate untrusted builds in disposable Firecracker microVMs over `AF_VSOCK` with no network, no host credentials, and a read-only remote build cache proxy. See [Executor Protocol](docs/executor-protocol.md) and [`examples/firecracker-kvm/`](examples/firecracker-kvm/README.md).

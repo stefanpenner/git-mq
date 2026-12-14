@@ -21,6 +21,7 @@ pub struct MqPaths {
     pub current_log: PathBuf,
     pub failures_dir: PathBuf,
     pub leases_dir: PathBuf,
+    pub snapshots_dir: PathBuf,
 }
 
 impl MqPaths {
@@ -29,6 +30,7 @@ impl MqPaths {
         let logs_dir = root.join("logs");
         let failures_dir = root.join("failures");
         let leases_dir = root.join("leases");
+        let snapshots_dir = root.join("snapshots");
         Self {
             state_file: root.join("state.json"),
             state_lock_file: root.join("state.lock"),
@@ -40,6 +42,7 @@ impl MqPaths {
             logs_dir,
             failures_dir,
             leases_dir,
+            snapshots_dir,
             root,
         }
     }
@@ -48,6 +51,7 @@ impl MqPaths {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(&self.logs_dir)?;
         fs::create_dir_all(&self.failures_dir)?;
+        fs::create_dir_all(&self.snapshots_dir)?;
         Ok(())
     }
 

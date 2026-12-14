@@ -653,6 +653,7 @@ fn verify_and_land_sub_batch(
             full_targets: full_targets_vec.as_deref(),
             base_sha: Some(base_sha),
             candidate_sha: Some(&candidate_sha),
+            snapshot_dir: Some(&paths.snapshots_dir),
             trust_tier: TrustTier::Speculative,
         },
         executor.as_ref(),
