@@ -49,21 +49,30 @@ Set `GIT_MQ_UI_READ_ONLY=1 git mq ui` to disable queue and worktree mutations fr
 
 <img alt="Animated demo of git mq ui showing Mission Control Swimlanes stepping across ACTIVE worktrees, VERIFYING batch #42, LANDED commits, OPEN/FAIL items, the Decisions overlay, and toggling to the Classic 2-column view" src="docs/ui-demo.svg" width="974">
 
-## Incremental Verification with `bazel-delta`
+## Per-SHA Artifact Storage & Incremental Verification (`bazel-delta`)
 
-Every `[[gates]]` verify command receives three environment variables for build-graph snapshot chaining:
+Every `[[gates]]` verify command receives persistent per-SHA artifact directories under `<git-common-dir>/mq/local-blob/<sha>/` (auto-created before each gate runs and automatically LRU-pruned to the 50 most recent SHA directories on land):
 
 - `MQ_BASE_SHA` — exact `origin/main` tip commit SHA the speculative batch is stacked on.
 - `MQ_HEAD_SHA` — speculative batch `HEAD` commit SHA being verified.
-- `MQ_SNAPSHOT_DIR` — persistent `<git-common-dir>/mq/snapshots` directory (created automatically if missing).
+- `MQ_LOCAL_BLOB_DIR` — persistent `<git-common-dir>/mq/local-blob` root directory.
+- `MQ_BASE_LOCAL_BLOB_DIR` — `<git-common-dir>/mq/local-blob/<MQ_BASE_SHA>` (read-only base artifacts).
+- `MQ_HEAD_LOCAL_BLOB_DIR` — `<git-common-dir>/mq/local-blob/<MQ_HEAD_SHA>` (writable artifacts for this batch, e.g. `bazel-delta.bdlt`, `verify.json`, `perf.json`).
+- `MQ_SNAPSHOT_DIR` — backwards-compatible `<git-common-dir>/mq/snapshots` directory.
 
-**Impact:** Cuts merge-gate latency from minutes to seconds on localized changes with **zero extra base-branch queries**. When a verify script reads `<MQ_SNAPSHOT_DIR>/<MQ_BASE_SHA>.bdlt` and writes `<MQ_SNAPSHOT_DIR>/<MQ_HEAD_SHA>.bdlt` (for example via `bazel-delta`), each passing batch seeds the exact snapshot needed by the next batch in the queue — avoiding repeated full-graph `bazel query` passes or full-repo test sweeps on every landing.
+**1-command `bazel-delta` workflow:**
 
-**Reasoning:** Because `git-mq` is the single writer to `main` and always rebases each speculative batch onto the latest `MQ_BASE_SHA`, chaining snapshots keyed by exact commit SHA (`MQ_BASE_SHA` → `MQ_HEAD_SHA`) in `MQ_SNAPSHOT_DIR` preserves **transitive soundness** without sacrificing speculative batching:
+```bash
+bazel-delta diff --git-mq
+```
 
-1. If a batch passes and lands, `MQ_HEAD_SHA` becomes the next batch's `MQ_BASE_SHA`, so its snapshot is already warm on disk.
-2. If a batch fails and bisects, sub-batches still share the unchanged `MQ_BASE_SHA` snapshot (read-only) and never corrupt the base graph.
-3. If `MQ_BASE_SHA`'s snapshot is absent (first run or out-of-band push), the verify script cleanly falls back to a full run and seeds `<MQ_SNAPSHOT_DIR>/<MQ_HEAD_SHA>.bdlt` for subsequent batches (and can prune old snapshots, e.g. keeping the 50 most recent files).
+`bazel-delta diff --git-mq` reads `$MQ_BASE_LOCAL_BLOB_DIR/bazel-delta.bdlt`, computes the exact affected targets for `$MQ_HEAD_SHA`, and writes `$MQ_HEAD_LOCAL_BLOB_DIR/bazel-delta.bdlt` so the next batch in the queue inherits a warm base snapshot with **zero extra base-branch queries**.
+
+**Impact & Reasoning:** Cuts merge-gate latency from minutes to seconds on localized changes. Because `git-mq` is the single writer to `main` and always rebases each speculative batch onto the latest `MQ_BASE_SHA`, chaining per-SHA artifact directories (`MQ_BASE_LOCAL_BLOB_DIR` → `MQ_HEAD_LOCAL_BLOB_DIR`) preserves **transitive soundness** without sacrificing speculative batching:
+
+1. If a batch passes and lands, `MQ_HEAD_SHA` becomes the next batch's `MQ_BASE_SHA`, so its `mq/local-blob/<sha>/` directory (`bazel-delta.bdlt`, `verify.json`, `perf.json`, etc.) is already warm on disk.
+2. If a batch fails and bisects, sub-batches still share the unchanged `MQ_BASE_LOCAL_BLOB_DIR` (read-only) and never corrupt the base artifacts.
+3. If `MQ_BASE_LOCAL_BLOB_DIR` has no prior snapshot (first run or out-of-band push), the verify script cleanly falls back to a full run and seeds `$MQ_HEAD_LOCAL_BLOB_DIR` for subsequent batches; `git-mq` automatically prunes older SHA directories beyond the 50 most recent on each landing.
 
 ## Sandboxed execution (optional add-on)
 

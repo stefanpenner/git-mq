@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Default number of per-SHA artifact directories retained under `<git-common-dir>/mq/local-blob/`.
+pub const DEFAULT_MAX_LOCAL_BLOB_SHAS: usize = 50;
+
 /// Standard filesystem paths under `<git-common-dir>/mq/`.
 #[derive(Debug, Clone)]
 pub struct MqPaths {
@@ -22,6 +25,7 @@ pub struct MqPaths {
     pub failures_dir: PathBuf,
     pub leases_dir: PathBuf,
     pub snapshots_dir: PathBuf,
+    pub local_blob_dir: PathBuf,
 }
 
 impl MqPaths {
@@ -31,6 +35,7 @@ impl MqPaths {
         let failures_dir = root.join("failures");
         let leases_dir = root.join("leases");
         let snapshots_dir = root.join("snapshots");
+        let local_blob_dir = root.join("local-blob");
         Self {
             state_file: root.join("state.json"),
             state_lock_file: root.join("state.lock"),
@@ -43,6 +48,7 @@ impl MqPaths {
             failures_dir,
             leases_dir,
             snapshots_dir,
+            local_blob_dir,
             root,
         }
     }
@@ -52,7 +58,48 @@ impl MqPaths {
         fs::create_dir_all(&self.logs_dir)?;
         fs::create_dir_all(&self.failures_dir)?;
         fs::create_dir_all(&self.snapshots_dir)?;
+        fs::create_dir_all(&self.local_blob_dir)?;
         Ok(())
+    }
+
+    /// Per-SHA artifact directory: `<git-common-dir>/mq/local-blob/<sha>`.
+    pub fn local_blob_sha_dir(&self, sha: &str) -> PathBuf {
+        self.local_blob_dir.join(sha)
+    }
+
+    /// Prune `<git-common-dir>/mq/local-blob/` to keep at most `max_keep` most recently modified
+    /// per-SHA directories. Returns the number of directories removed.
+    pub fn prune_local_blobs(&self, max_keep: usize) -> Result<usize> {
+        if !self.local_blob_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&self.local_blob_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push((mtime, name, path));
+        }
+        if entries.len() <= max_keep {
+            return Ok(0);
+        }
+        // Sort newest first (mtime descending, then name descending for determinism).
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut removed = 0;
+        for (_, _, path) in entries.into_iter().skip(max_keep) {
+            if fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -226,5 +273,31 @@ mod tests {
         // Second probe confirms previous probe did not leave lock held.
         let guard2 = DrainLock::try_acquire(&paths).unwrap();
         assert!(guard2.is_some());
+    }
+
+    #[test]
+    fn prune_local_blobs_keeps_most_recent_sha_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MqPaths::from_common_dir(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        // Create 5 SHA directories with distinct names; sleep briefly or use deterministic names.
+        for i in 1..=5 {
+            let dir = paths.local_blob_sha_dir(&format!("sha_{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("bazel-delta.bdlt"), format!("blob {i}")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        // Also place a stray file in local_blob_dir to ensure non-dirs are ignored.
+        fs::write(paths.local_blob_dir.join("README"), "ignore").unwrap();
+
+        let removed = paths.prune_local_blobs(2).unwrap();
+        assert_eq!(removed, 3);
+        assert!(!paths.local_blob_sha_dir("sha_01").exists());
+        assert!(!paths.local_blob_sha_dir("sha_02").exists());
+        assert!(!paths.local_blob_sha_dir("sha_03").exists());
+        assert!(paths.local_blob_sha_dir("sha_04").is_dir());
+        assert!(paths.local_blob_sha_dir("sha_05").is_dir());
+        assert!(paths.local_blob_dir.join("README").is_file());
     }
 }

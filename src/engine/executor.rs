@@ -43,6 +43,8 @@ pub struct ExecutorRequestV1 {
     pub candidate_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_blob_dir: Option<String>,
     pub timeout_secs: u64,
     pub summary_env_key: String,
     pub summary_path: String,
@@ -112,6 +114,28 @@ impl GateExecutor for LocalShellExecutor {
             command.env("MQ_SNAPSHOT_DIR", snapshot_dir);
         } else {
             command.env_remove("MQ_SNAPSHOT_DIR");
+        }
+        if let Some(ref local_blob_dir) = req.local_blob_dir {
+            let _ = std::fs::create_dir_all(local_blob_dir);
+            command.env("MQ_LOCAL_BLOB_DIR", local_blob_dir);
+            if let Some(ref base_sha) = req.base_sha {
+                let base_blob_dir = Path::new(local_blob_dir).join(base_sha);
+                let _ = std::fs::create_dir_all(&base_blob_dir);
+                command.env("MQ_BASE_LOCAL_BLOB_DIR", &base_blob_dir);
+            } else {
+                command.env_remove("MQ_BASE_LOCAL_BLOB_DIR");
+            }
+            if let Some(ref head_sha) = req.candidate_sha {
+                let head_blob_dir = Path::new(local_blob_dir).join(head_sha);
+                let _ = std::fs::create_dir_all(&head_blob_dir);
+                command.env("MQ_HEAD_LOCAL_BLOB_DIR", &head_blob_dir);
+            } else {
+                command.env_remove("MQ_HEAD_LOCAL_BLOB_DIR");
+            }
+        } else {
+            command.env_remove("MQ_LOCAL_BLOB_DIR");
+            command.env_remove("MQ_BASE_LOCAL_BLOB_DIR");
+            command.env_remove("MQ_HEAD_LOCAL_BLOB_DIR");
         }
         if let Some(ref targets_file) = req.targets_file {
             command.env("MQ_VERIFY_TARGETS_FILE", targets_file);
@@ -264,6 +288,7 @@ mod tests {
             base_sha: Some("base1".into()),
             candidate_sha: Some("cand2".into()),
             snapshot_dir: None,
+            local_blob_dir: None,
             timeout_secs: 5,
             summary_env_key: "MQ_SUMMARY_JSON".into(),
             summary_path: summary_path.display().to_string(),
@@ -370,35 +395,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn local_executor_exposes_snapshot_and_sha_env_vars() {
+    fn local_executor_exposes_snapshot_local_blob_and_sha_env_vars() {
         let dir = tempfile::tempdir().unwrap();
         let summary_path = dir.path().join("summary.json");
         let snap_dir = dir.path().join("nested/mq/snapshots");
+        let local_blob_dir = dir.path().join("nested/mq/local-blob");
         assert!(!snap_dir.exists());
+        assert!(!local_blob_dir.exists());
 
         let mut req = sample_req(dir.path(), &summary_path);
-        req.cmd = "printf '%s|%s|%s' \"$MQ_BASE_SHA\" \"$MQ_HEAD_SHA\" \"$MQ_SNAPSHOT_DIR\"".into();
+        req.cmd = "printf '%s|%s|%s|%s|%s|%s' \"$MQ_BASE_SHA\" \"$MQ_HEAD_SHA\" \"$MQ_SNAPSHOT_DIR\" \"$MQ_LOCAL_BLOB_DIR\" \"$MQ_BASE_LOCAL_BLOB_DIR\" \"$MQ_HEAD_LOCAL_BLOB_DIR\"".into();
         req.base_sha = Some("aaaa1111".into());
         req.candidate_sha = Some("bbbb2222".into());
         req.snapshot_dir = Some(snap_dir.display().to_string());
+        req.local_blob_dir = Some(local_blob_dir.display().to_string());
 
         let out = LocalShellExecutor.execute(&req).unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert!(snap_dir.is_dir(), "expected MQ_SNAPSHOT_DIR to be created automatically");
+        assert!(local_blob_dir.is_dir(), "expected MQ_LOCAL_BLOB_DIR to be created automatically");
+        assert!(local_blob_dir.join("aaaa1111").is_dir(), "expected MQ_BASE_LOCAL_BLOB_DIR to be created");
+        assert!(local_blob_dir.join("bbbb2222").is_dir(), "expected MQ_HEAD_LOCAL_BLOB_DIR to be created");
         assert_eq!(
             out.output,
-            format!("aaaa1111|bbbb2222|{}", snap_dir.display())
+            format!(
+                "aaaa1111|bbbb2222|{}|{}|{}|{}",
+                snap_dir.display(),
+                local_blob_dir.display(),
+                local_blob_dir.join("aaaa1111").display(),
+                local_blob_dir.join("bbbb2222").display()
+            )
         );
 
         // When omitted, env vars should not leak from parent environment.
         let mut req_none = sample_req(dir.path(), &summary_path);
-        req_none.cmd = "printf '%s|%s|%s' \"${MQ_BASE_SHA:-unset}\" \"${MQ_HEAD_SHA:-unset}\" \"${MQ_SNAPSHOT_DIR:-unset}\"".into();
+        req_none.cmd = "printf '%s|%s|%s|%s|%s|%s' \"${MQ_BASE_SHA:-unset}\" \"${MQ_HEAD_SHA:-unset}\" \"${MQ_SNAPSHOT_DIR:-unset}\" \"${MQ_LOCAL_BLOB_DIR:-unset}\" \"${MQ_BASE_LOCAL_BLOB_DIR:-unset}\" \"${MQ_HEAD_LOCAL_BLOB_DIR:-unset}\"".into();
         req_none.base_sha = None;
         req_none.candidate_sha = None;
         req_none.snapshot_dir = None;
+        req_none.local_blob_dir = None;
 
         let out_none = LocalShellExecutor.execute(&req_none).unwrap();
         assert_eq!(out_none.exit_code, Some(0));
-        assert_eq!(out_none.output, "unset|unset|unset");
+        assert_eq!(out_none.output, "unset|unset|unset|unset|unset|unset");
     }
 }

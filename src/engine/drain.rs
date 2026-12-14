@@ -16,7 +16,7 @@ use crate::engine::config::{load_trusted_config, ImpactScheduleMode, MqConfig};
 use crate::engine::executor::{build_executor, GateExecutor, TrustTier};
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
 use crate::engine::impact::{analyze_batch, are_independent, BarrierClass, ImpactMode, ItemImpact};
-use crate::engine::lock::{DrainLock, MqPaths};
+use crate::engine::lock::{DrainLock, MqPaths, DEFAULT_MAX_LOCAL_BLOB_SHAS};
 use crate::engine::metrics::now_unix;
 use crate::engine::queue::{cancel_in_state, quarantine_item, record_landed};
 use crate::engine::runner::{run_gates, DagVerdict, GateRunContext};
@@ -654,6 +654,7 @@ fn verify_and_land_sub_batch(
             base_sha: Some(base_sha),
             candidate_sha: Some(&candidate_sha),
             snapshot_dir: Some(&paths.snapshots_dir),
+            local_blob_dir: Some(&paths.local_blob_dir),
             trust_tier: TrustTier::Speculative,
         },
         executor.as_ref(),
@@ -726,6 +727,7 @@ fn verify_and_land_sub_batch(
             for it in sub {
                 let _ = wt::on_item_settled(repo, paths, trusted_cfg, it, true, None, &candidate_sha);
             }
+            let _ = paths.prune_local_blobs(DEFAULT_MAX_LOCAL_BLOB_SHAS);
             *base_sha = candidate_sha;
             BatchCheck::PassedAndLanded
         }

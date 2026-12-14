@@ -4257,3 +4257,70 @@ fi
     let snap2 = fs::read_to_string(snap_dir.join(format!("{tip2}.bdlt"))).unwrap();
     assert_eq!(snap2.trim(), format!("chained-from:{tip1}"));
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_exposes_per_sha_local_blob_dirs_for_chaining() {
+    let gate_cmd = r#"sh -c '
+set -eu
+test -n "$MQ_BASE_SHA"
+test -n "$MQ_HEAD_SHA"
+test -n "$MQ_LOCAL_BLOB_DIR"
+test -n "$MQ_BASE_LOCAL_BLOB_DIR"
+test -n "$MQ_HEAD_LOCAL_BLOB_DIR"
+test -d "$MQ_LOCAL_BLOB_DIR"
+test -d "$MQ_BASE_LOCAL_BLOB_DIR"
+test -d "$MQ_HEAD_LOCAL_BLOB_DIR"
+test "$MQ_BASE_LOCAL_BLOB_DIR" = "$MQ_LOCAL_BLOB_DIR/$MQ_BASE_SHA"
+test "$MQ_HEAD_LOCAL_BLOB_DIR" = "$MQ_LOCAL_BLOB_DIR/$MQ_HEAD_SHA"
+base_bdlt="$MQ_BASE_LOCAL_BLOB_DIR/bazel-delta.bdlt"
+head_bdlt="$MQ_HEAD_LOCAL_BLOB_DIR/bazel-delta.bdlt"
+if [ -f "$base_bdlt" ]; then
+  printf "chained-from:%s\n" "$MQ_BASE_SHA" > "$head_bdlt"
+else
+  printf "seeded-from:%s\n" "$MQ_BASE_SHA" > "$head_bdlt"
+fi
+printf "{\"sha\":\"%s\"}\n" "$MQ_HEAD_SHA" > "$MQ_HEAD_LOCAL_BLOB_DIR/verify.json"
+'"#;
+    let cfg = format!(
+        "[queue]\nbatch_size = 1\nauto_drain = false\n[[gates]]\nname = \"verify\"\nrun = '''{gate_cmd}'''\n"
+    );
+    let f = TestRepo::new(&cfg);
+    let initial_main = git(&f.work, &["rev-parse", "origin/main"]);
+
+    // Batch 1: seeds <local-blob>/<tip1>/bazel-delta.bdlt + verify.json.
+    let wt1 = f.mq_json(&["wt", "new", "blob-1"]);
+    let p1 = PathBuf::from(wt1["lease"]["path"].as_str().unwrap());
+    fs::write(p1.join("a.txt"), "one\n").unwrap();
+    git(&p1, &["add", "a.txt"]);
+    git(&p1, &["commit", "-m", "blob 1"]);
+    let _ = mq_json_in(&p1, &["submit"]);
+    let dr1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr1["landed"].as_array().unwrap().len(), 1, "dr1={dr1}");
+
+    let tip1 = git(&f.work, &["rev-parse", "origin/main"]);
+    let local_blob_dir = f.work.join(".git/mq/local-blob");
+    assert!(local_blob_dir.is_dir(), "expected persistent local-blob dir at {}", local_blob_dir.display());
+    assert_eq!(
+        fs::read_to_string(local_blob_dir.join(&tip1).join("bazel-delta.bdlt")).unwrap().trim(),
+        format!("seeded-from:{initial_main}")
+    );
+    assert!(local_blob_dir.join(&tip1).join("verify.json").is_file());
+
+    // Batch 2: chains directly off <local-blob>/<tip1>/bazel-delta.bdlt!
+    let wt2 = f.mq_json(&["wt", "new", "blob-2"]);
+    let p2 = PathBuf::from(wt2["lease"]["path"].as_str().unwrap());
+    fs::write(p2.join("b.txt"), "two\n").unwrap();
+    git(&p2, &["add", "b.txt"]);
+    git(&p2, &["commit", "-m", "blob 2"]);
+    let _ = mq_json_in(&p2, &["submit"]);
+    let dr2 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr2["landed"].as_array().unwrap().len(), 1, "dr2={dr2}");
+
+    let tip2 = git(&f.work, &["rev-parse", "origin/main"]);
+    assert_eq!(
+        fs::read_to_string(local_blob_dir.join(&tip2).join("bazel-delta.bdlt")).unwrap().trim(),
+        format!("chained-from:{tip1}")
+    );
+    assert!(local_blob_dir.join(&tip2).join("verify.json").is_file());
+}
