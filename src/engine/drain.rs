@@ -311,6 +311,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         let batch_started = std::time::Instant::now();
         let mut total_gate_secs = 0.0f64;
         let mut total_gate_retries = 0usize;
+        let mut batch_custom_metrics: std::collections::BTreeMap<String, serde_json::Value> =
+            Default::default();
         let outcome = run_bisect_with_plan(
             &batch_items,
             cfg.queue.bisect_mode(),
@@ -332,6 +334,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     &mut quarantined_in_bisect,
                     &mut total_gate_secs,
                     &mut total_gate_retries,
+                    &mut batch_custom_metrics,
                     &mut pending_approval,
                     &mut stale_lease_hit,
                     &mut cached_exec,
@@ -369,6 +372,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             coalesce_slept_secs,
             initial_targets_run,
             total_gate_retries,
+            batch_custom_metrics,
             &mut total_quarantined,
         )?;
         coalesce_slept_secs = 0.0;
@@ -568,6 +572,7 @@ fn verify_and_land_sub_batch(
     quarantined_in_bisect: &mut HashSet<String>,
     total_gate_secs: &mut f64,
     total_gate_retries: &mut usize,
+    batch_custom_metrics: &mut std::collections::BTreeMap<String, serde_json::Value>,
     pending_approval: &mut bool,
     stale_lease_hit: &mut bool,
     cached_exec: &mut Option<(String, MqConfig, Box<dyn GateExecutor>)>,
@@ -666,6 +671,11 @@ fn verify_and_land_sub_batch(
                 .iter()
                 .map(|r| r.attempts.saturating_sub(1) as usize)
                 .sum::<usize>();
+            for r in &d.results {
+                for (k, v) in &r.metrics {
+                    batch_custom_metrics.insert(k.clone(), v.clone());
+                }
+            }
             d
         }
         Err(e) => return fail_simple(QuarantineReason::GateFailed, "dag", format!("{e:#}"), base_sha),
@@ -758,6 +768,7 @@ fn settle_batch_outcome(
     coalesce_slept_secs: f64,
     initial_targets_run: usize,
     total_gate_retries: usize,
+    custom_metrics: std::collections::BTreeMap<String, serde_json::Value>,
     total_quarantined: &mut Vec<String>,
 ) -> Result<()> {
     update_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size, |state| {
@@ -812,6 +823,7 @@ fn settle_batch_outcome(
             verify_calls: outcome.verify_calls,
             scope_quarantines: outcome.scope_quarantines,
             gate_retries: total_gate_retries,
+            custom_metrics,
         },
     );
     Ok(())

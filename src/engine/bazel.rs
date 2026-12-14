@@ -128,6 +128,7 @@ pub(crate) fn harvest_bep_summary(summary_path: &Path) -> HarvestedSummary {
         summary,
         failed_targets: failed_vec,
         passed_targets: passed_vec,
+        metrics: Default::default(),
     }
 }
 

@@ -49,6 +49,8 @@ pub enum MetricsEvent {
         scope_quarantines: usize,
         #[serde(default)]
         gate_retries: usize,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        custom_metrics: BTreeMap<String, serde_json::Value>,
     },
     Claim {
         ts: u64,
@@ -112,6 +114,10 @@ pub enum MetricsEvent {
         coalesce_hits: u64,
         #[serde(default)]
         scoped_targets_sum: u64,
+        #[serde(default)]
+        bazel_delta_snapshot_hits: u64,
+        #[serde(default)]
+        bazel_delta_snapshot_misses: u64,
     },
 }
 
@@ -163,6 +169,10 @@ pub struct MetricsRollup {
     pub coalesce_hits: u64,
     #[serde(default)]
     pub scoped_targets_sum: u64,
+    #[serde(default)]
+    pub bazel_delta_snapshot_hits: u64,
+    #[serde(default)]
+    pub bazel_delta_snapshot_misses: u64,
     #[serde(default)]
     pub avg_scoped_targets: f64,
     pub peak_1h_landed: u64,
@@ -362,6 +372,8 @@ pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, n
             coalesce_waits: r.coalesce_waits,
             coalesce_hits: r.coalesce_hits,
             scoped_targets_sum: r.scoped_targets_sum,
+            bazel_delta_snapshot_hits: r.bazel_delta_snapshot_hits,
+            bazel_delta_snapshot_misses: r.bazel_delta_snapshot_misses,
         };
         if let Ok(line) = serde_json::to_string(&ev) {
             let _ = writeln!(out, "{line}");
@@ -419,6 +431,7 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             verify_calls,
             scope_quarantines,
             gate_retries,
+            custom_metrics,
             ..
         } => {
             r.batches += 1;
@@ -454,6 +467,16 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
                 r.coalesce_waits += 1;
                 if *batch_size > 1 {
                     r.coalesce_hits += 1;
+                }
+            }
+            if let Some(hit) = custom_metrics
+                .get("bazel_delta_base_snapshot_hit")
+                .and_then(|v| v.as_bool())
+            {
+                if hit {
+                    r.bazel_delta_snapshot_hits += 1;
+                } else {
+                    r.bazel_delta_snapshot_misses += 1;
                 }
             }
         }
@@ -519,6 +542,8 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             coalesce_waits,
             coalesce_hits,
             scoped_targets_sum,
+            bazel_delta_snapshot_hits,
+            bazel_delta_snapshot_misses,
             ..
         } => {
             r.submits += submits;
@@ -550,6 +575,8 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             r.coalesce_waits += coalesce_waits;
             r.coalesce_hits += coalesce_hits;
             r.scoped_targets_sum += scoped_targets_sum;
+            r.bazel_delta_snapshot_hits += bazel_delta_snapshot_hits;
+            r.bazel_delta_snapshot_misses += bazel_delta_snapshot_misses;
         }
     }
 }
@@ -595,6 +622,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 1,
+                custom_metrics: Default::default(),
             },
             MetricsEvent::Batch {
                 ts: 120,
@@ -615,6 +643,7 @@ mod tests {
                 verify_calls: 2,
                 scope_quarantines: 1,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             },
             MetricsEvent::Claim { ts: 130, repo: "beta".into() },
             MetricsEvent::Fix { ts: 135, repo: "beta".into(), status: "completed".into() },
@@ -684,6 +713,7 @@ mod tests {
             verify_calls: 2,
             scope_quarantines: 1,
             gate_retries: 2,
+                custom_metrics: Default::default(),
         };
         append_line(&path, &serde_json::to_string(&ev).unwrap());
         let ev2 = MetricsEvent::Batch {
@@ -705,6 +735,7 @@ mod tests {
             verify_calls: 1,
             scope_quarantines: 0,
             gate_retries: 0,
+                custom_metrics: Default::default(),
         };
         append_line(&path, &serde_json::to_string(&ev2).unwrap());
 
@@ -747,6 +778,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             },
             MetricsEvent::Claim { ts: 30, repo: "alpha".into() },
             MetricsEvent::Batch {
@@ -768,6 +800,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             },
         ];
         for ev in &events {
@@ -807,6 +840,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             })
             .unwrap(),
         );

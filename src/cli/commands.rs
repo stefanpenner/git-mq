@@ -424,7 +424,7 @@ fn format_impact_stats_line(r: &metrics::MetricsRollup) -> String {
     } else {
         0.0
     };
-    format!(
+    let mut line = format!(
         "Impact      scoped={:.0}% ({}/{}, avg {:.1} tgts)  query_p50={:.1}s  gate_p50={:.1}s  barrier_err={}  calls/batch={:.2} (fast_q={})  retries={}  coalesce={}/{}",
         scoped_pct,
         r.scoped_batches,
@@ -438,7 +438,16 @@ fn format_impact_stats_line(r: &metrics::MetricsRollup) -> String {
         r.gate_retries,
         r.coalesce_hits,
         r.coalesce_waits,
-    )
+    );
+    let snap_total = r.bazel_delta_snapshot_hits + r.bazel_delta_snapshot_misses;
+    if snap_total > 0 {
+        let hit_pct = r.bazel_delta_snapshot_hits as f64 / snap_total as f64 * 100.0;
+        line.push_str(&format!(
+            "  delta_snap={:.0}% ({} hit / {} miss)",
+            hit_pct, r.bazel_delta_snapshot_hits, r.bazel_delta_snapshot_misses,
+        ));
+    }
+    line
 }
 
 fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Result<i32> {

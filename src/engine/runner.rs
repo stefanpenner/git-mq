@@ -27,6 +27,7 @@ pub struct GateOutcome {
     pub failed_targets: Vec<String>,
     pub passed_targets: Vec<String>,
     pub attestation: Option<ExecAttestation>,
+    pub metrics: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Shared execution context passed to `run_gates_with_context` / `run_gates_with_executor`.
@@ -233,6 +234,7 @@ fn run_single_gate(
             failed_targets: Vec::new(),
             passed_targets: Vec::new(),
             attestation: None,
+            metrics: Default::default(),
         });
     }
 
@@ -281,6 +283,7 @@ fn run_single_gate(
                     failed_targets: Vec::new(),
                     passed_targets: Vec::new(),
                     attestation: None,
+                    metrics: Default::default(),
                 });
             }
             let path = logs_dir.join(format!("batch-{batch_number}-{safe_name}-targets.txt"));
@@ -365,6 +368,7 @@ fn run_single_gate(
                 failed_targets: Vec::new(),
                 passed_targets: harvested.passed_targets,
                 attestation: last_attestation,
+                metrics: harvested.metrics,
             });
         }
 
@@ -422,6 +426,7 @@ fn run_single_gate(
         failed_targets: harvested.failed_targets,
         passed_targets: harvested.passed_targets,
         attestation: last_attestation,
+        metrics: harvested.metrics,
     })
 }
 
@@ -468,12 +473,37 @@ pub(crate) struct HarvestedSummary {
     pub(crate) summary: Option<String>,
     pub(crate) failed_targets: Vec<String>,
     pub(crate) passed_targets: Vec<String>,
+    pub(crate) metrics: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 fn harvest_summary(summary_path: &Path, format: SummaryFormat) -> HarvestedSummary {
-    match format {
+    let mut harvested = match format {
         SummaryFormat::Json => harvest_json_summary(summary_path),
         SummaryFormat::BazelBep => crate::engine::bazel::harvest_bep_summary(summary_path),
+    };
+    harvest_sidecar_metrics(summary_path, &mut harvested.metrics);
+    harvested
+}
+
+fn harvest_sidecar_metrics(
+    summary_path: &Path,
+    out: &mut std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    let s = summary_path.to_string_lossy();
+    let Some(prefix) = s.strip_suffix(".summary.json") else {
+        return;
+    };
+    let delta_path = PathBuf::from(format!("{prefix}-delta.json"));
+    let Ok(raw) = fs::read_to_string(&delta_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return;
+    };
+    if let Some(obj) = val.get("metrics").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            out.insert(k.clone(), v.clone());
+        }
     }
 }
 
@@ -501,10 +531,16 @@ fn harvest_json_summary(summary_path: &Path) -> HarvestedSummary {
                 })
                 .unwrap_or_default()
         };
+        let metrics = val
+            .get("metrics")
+            .and_then(|v| v.as_object())
+            .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
         return HarvestedSummary {
             summary,
             failed_targets: extract_list("failed_targets"),
             passed_targets: extract_list("passed_targets"),
+            metrics,
         };
     }
     HarvestedSummary {
