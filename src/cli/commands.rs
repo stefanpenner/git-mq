@@ -323,7 +323,6 @@ fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Re
             }
             match drain_once(repo, paths, &opts) {
                 Ok(rep) => {
-                    let settled = !rep.landed.is_empty() || !rep.quarantined.is_empty();
                     let _ = emit(&rep, json, || {
                         format!(
                             "batch #{}: landed={} quarantined={} verify_calls={} target={}@{}",
@@ -335,7 +334,7 @@ fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Re
                             &rep.target_sha[..8.min(rep.target_sha.len())]
                         )
                     });
-                    if rep.paused || rep.pending_approval || !settled {
+                    if !rep.should_continue_until_empty() {
                         break;
                     }
                 }

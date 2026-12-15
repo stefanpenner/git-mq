@@ -117,7 +117,8 @@ pub fn coalesce_should_wake_early(
         .any(|id| by_id.get(id.as_str()).is_some_and(|p| *p > Priority::Normal))
 }
 
-/// Resolution context mapping workspace/lease names in `after` to live queue items or lease states.
+/// Resolution context mapping workspace/lease names and replaced item IDs in `after`
+/// to live queue items or lease states.
 #[derive(Debug, Clone, Default)]
 pub struct LeaseDepContext {
     /// Active or Claimable leases that have not yet submitted an item: dependents stay Queued.
@@ -126,13 +127,22 @@ pub struct LeaseDepContext {
     pub landed_leases: HashSet<String>,
     /// Mapping from lease name -> latest submitted `QueueItem.id`.
     pub lease_to_item: HashMap<String, String>,
+    /// Mapping from superseded/replaced `QueueItem.id` -> terminal replacement `QueueItem.id`.
+    pub replaced_to_item: HashMap<String, String>,
 }
 
 impl LeaseDepContext {
-    /// Resolve a dependency entry (`after` token) to a `QueueItem.id` if it names a submitted lease,
-    /// returning the original string when it is already an item ID.
+    /// Resolve a dependency entry (`after` token) through lease names and `--replaces` chains
+    /// to a canonical `QueueItem.id`, returning the original string when no mapping applies.
     pub fn resolve_id<'a>(&'a self, dep: &'a str) -> &'a str {
-        self.lease_to_item.get(dep).map(String::as_str).unwrap_or(dep)
+        let mut cur = self.lease_to_item.get(dep).map(String::as_str).unwrap_or(dep);
+        for _ in 0..16 {
+            match self.replaced_to_item.get(cur) {
+                Some(next) if next.as_str() != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        cur
     }
 
     pub fn is_landed(&self, dep: &str) -> bool {
@@ -144,6 +154,130 @@ impl LeaseDepContext {
             && !self.lease_to_item.contains_key(dep)
             && self.pending_leases.contains(dep)
     }
+}
+
+/// Build the canonical dependency resolution context used by BOTH the scheduler and `drain`'s
+/// `batch_deps_respected` guard:
+/// 1. Starts from live worktree lease state (`leases`).
+/// 2. Supplements `lease_to_item` from `item.lease_id` so already-reaped landed leases still
+///    resolve to their landed `QueueItem.id`.
+/// 3. Extracts `"replaced by <new_id>"` replacement chains from cancelled items so `--after`
+///    references to replaced item IDs resolve to their replacement item.
+pub fn build_effective_dep_context(
+    items: &[QueueItem],
+    leases: &LeaseDepContext,
+) -> LeaseDepContext {
+    let mut effective_ctx = leases.clone();
+    let mut best_by_lease: HashMap<&str, (u64, &str)> = HashMap::new();
+    for item in items {
+        if let Some(ref lid) = item.lease_id {
+            if !effective_ctx.lease_to_item.contains_key(lid)
+                && !effective_ctx.pending_leases.contains(lid)
+                && !effective_ctx.landed_leases.contains(lid)
+            {
+                let entry = best_by_lease
+                    .entry(lid.as_str())
+                    .or_insert((item.submitted_at, item.id.as_str()));
+                if item.submitted_at >= entry.0 {
+                    *entry = (item.submitted_at, item.id.as_str());
+                }
+            }
+        }
+    }
+    for (lid, (_, item_id)) in best_by_lease {
+        effective_ctx
+            .lease_to_item
+            .insert(lid.to_string(), item_id.to_string());
+    }
+
+    // Extract replacement edges (`replaced by <new_id>`) from cancelled items.
+    let mut direct_replaced: HashMap<&str, &str> = HashMap::new();
+    for item in items {
+        if matches!(item.state, ItemState::Quarantined(r) if r.is_cancellation()) {
+            if let Some(summary) = item.failure_summary.as_deref() {
+                if let Some(rest) = summary.strip_prefix("replaced by ") {
+                    let target = rest.trim();
+                    if !target.is_empty() && target != item.id {
+                        direct_replaced.insert(item.id.as_str(), target);
+                    }
+                }
+            }
+        }
+    }
+    for (&old_id, &first_next) in &direct_replaced {
+        let mut cur = first_next;
+        let mut seen: HashSet<&str> = HashSet::from([old_id]);
+        while seen.insert(cur) {
+            match direct_replaced.get(cur) {
+                Some(&nxt) => cur = nxt,
+                None => break,
+            }
+        }
+        effective_ctx
+            .replaced_to_item
+            .insert(old_id.to_string(), cur.to_string());
+    }
+
+    effective_ctx
+}
+
+/// Canonical single-dependency check shared by `deps_ready` (scheduler) and `batch_deps_respected`
+/// (drain/bisect) so the scheduler can never select an item that `drain` immediately defers.
+fn is_dep_satisfied(
+    dep: &str,
+    by_id: &HashMap<&str, &QueueItem>,
+    ctx: &LeaseDepContext,
+    admitted: &HashSet<&str>,
+    quarantined_in_bisect: Option<&HashSet<String>>,
+) -> bool {
+    if ctx.is_landed(dep) {
+        return true;
+    }
+    if ctx.is_pending(dep) {
+        // Unsubmitted active/claimable lease: hold in Queued without failing.
+        return false;
+    }
+    let resolved = ctx.resolve_id(dep);
+    if quarantined_in_bisect.is_some_and(|q| q.contains(resolved)) {
+        return false;
+    }
+    if admitted.contains(resolved) {
+        true
+    } else {
+        // Historical/pruned/already-superseded ID no longer present in `state.items`.
+        !by_id.contains_key(resolved)
+    }
+}
+
+/// Canonical check used by `drain` before verifying a sub-batch: returns `true` iff every `after`
+/// dependency of every item in `sub` is satisfied (landed, resolved through a landed lease or
+/// replacement chain, pruned/historical, or earlier in `sub`) and none was quarantined in this
+/// bisect. Uses the exact same `build_effective_dep_context` + `is_dep_satisfied` rules as
+/// `select_batch_with_impact`.
+pub fn batch_deps_respected(
+    sub: &[QueueItem],
+    all_items: &[QueueItem],
+    leases: &LeaseDepContext,
+    quarantined_in_bisect: &HashSet<String>,
+) -> bool {
+    let by_id: HashMap<&str, &QueueItem> = all_items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let effective_ctx = build_effective_dep_context(all_items, leases);
+    let mut admitted: HashSet<&str> = all_items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Landed) && !quarantined_in_bisect.contains(&i.id))
+        .map(|i| i.id.as_str())
+        .collect();
+
+    for item in sub {
+        for dep in &item.after {
+            if !is_dep_satisfied(dep, &by_id, &effective_ctx, &admitted, Some(quarantined_in_bisect))
+            {
+                return false;
+            }
+        }
+        admitted.insert(item.id.as_str());
+    }
+    true
 }
 
 /// Select the next deterministic priority + topological batch from `items`.
@@ -211,30 +345,7 @@ struct PreparedSchedule<'a> {
 
 fn prepare_schedule<'a>(items: &'a [QueueItem], leases: &LeaseDepContext) -> PreparedSchedule<'a> {
     let by_id: HashMap<&str, &QueueItem> = items.iter().map(|i| (i.id.as_str(), i)).collect();
-
-    // Build effective lease->item map, supplementing caller context with any item.lease_id entries.
-    let mut effective_ctx = leases.clone();
-    let mut best_by_lease: HashMap<&str, (u64, &str)> = HashMap::new();
-    for item in items {
-        if let Some(ref lid) = item.lease_id {
-            if !effective_ctx.lease_to_item.contains_key(lid)
-                && !effective_ctx.pending_leases.contains(lid)
-                && !effective_ctx.landed_leases.contains(lid)
-            {
-                let entry = best_by_lease
-                    .entry(lid.as_str())
-                    .or_insert((item.submitted_at, item.id.as_str()));
-                if item.submitted_at >= entry.0 {
-                    *entry = (item.submitted_at, item.id.as_str());
-                }
-            }
-        }
-    }
-    for (lid, (_, item_id)) in best_by_lease {
-        effective_ctx
-            .lease_to_item
-            .insert(lid.to_string(), item_id.to_string());
-    }
+    let effective_ctx = build_effective_dep_context(items, leases);
 
     let mut landed: HashSet<&str> = HashSet::new();
     let mut quarantined: HashMap<&str, bool> = HashMap::new(); // id -> is_cancellation
@@ -326,21 +437,9 @@ fn deps_ready(
     ctx: &LeaseDepContext,
     admitted: &HashSet<&str>,
 ) -> bool {
-    item.after.iter().all(|dep| {
-        if ctx.is_landed(dep) {
-            return true;
-        }
-        if ctx.is_pending(dep) {
-            // Unsubmitted active/claimable lease: hold in Queued without failing.
-            return false;
-        }
-        let resolved = ctx.resolve_id(dep);
-        if admitted.contains(resolved) {
-            true
-        } else {
-            !by_id.contains_key(resolved)
-        }
-    })
+    item.after
+        .iter()
+        .all(|dep| is_dep_satisfied(dep, by_id, ctx, admitted, None))
 }
 
 fn admit_fifo_batch(prep: &PreparedSchedule<'_>, limit: usize) -> Vec<String> {
@@ -1154,5 +1253,120 @@ mod tests {
             mk("h1", Priority::Urgent, 102, &[], ItemState::Queued),
         ];
         assert!(coalesce_should_wake_early(false, 4, &with_high, &leases));
+    }
+
+    #[test]
+    fn pruned_and_replaced_after_deps_agree_between_scheduler_and_batch_deps_respected() {
+        // Exact production regression (sc-rs batches #1109..#1163):
+        // `site-rosetta-sunset-7ac168d7` was replaced by `site-rosetta-sunset-e0752029` (landed)
+        // and pruned from `state.items`, AND the lease `site-rosetta-sunset` was already reaped
+        // (absent from live `LeaseDepContext`, only recorded on `item.lease_id`).
+        let mut landed_parent = mk("site-rosetta-sunset-e0752029", Priority::Normal, 10, &[], ItemState::Landed);
+        landed_parent.lease_id = Some("site-rosetta-sunset".into());
+        let child = mk(
+            "macos-x64-au-web-demo-92062dee",
+            Priority::Normal,
+            20,
+            &["site-rosetta-sunset", "site-rosetta-sunset-7ac168d7"],
+            ItemState::Queued,
+        );
+        let items = vec![landed_parent, child.clone()];
+        let raw_leases = LeaseDepContext::default();
+        let impacts = HashMap::from([(child.id.clone(), mk_scoped(&["//site:smoke_test"]))]);
+
+        let plan = select_batch_with_impact(
+            &items,
+            4,
+            &raw_leases,
+            &impacts,
+            &ImpactSchedulePolicy::default(),
+            30,
+        );
+        assert_eq!(plan.batch, vec![child.id.clone()]);
+        assert!(plan.dep_cancelled.is_empty());
+        assert!(
+            batch_deps_respected(&[child], &items, &raw_leases, &HashSet::new()),
+            "batch_deps_respected MUST agree with scheduler for pruned/reaped landed deps"
+        );
+    }
+
+    #[test]
+    fn unpruned_replacement_chain_satisfies_after_dep_without_cancelling_or_deferring() {
+        let mut old = mk(
+            "parent-old",
+            Priority::Normal,
+            1,
+            &[],
+            ItemState::Quarantined(QuarantineReason::Cancelled),
+        );
+        old.failure_summary = Some("replaced by parent-mid".into());
+        let mut mid = mk(
+            "parent-mid",
+            Priority::Normal,
+            2,
+            &[],
+            ItemState::Quarantined(QuarantineReason::Cancelled),
+        );
+        mid.failure_summary = Some("replaced by parent-new".into());
+
+        // Case 1: replacement `parent-new` is Landed -> dependent is immediately runnable and respected.
+        let new_landed = mk("parent-new", Priority::Normal, 3, &[], ItemState::Landed);
+        let child = mk("child", Priority::Normal, 4, &["parent-old"], ItemState::Queued);
+        let items_landed = vec![old.clone(), mid.clone(), new_landed, child.clone()];
+        let plan_landed = select_batch(&items_landed, 4);
+        assert!(plan_landed.dep_cancelled.is_empty());
+        assert_eq!(plan_landed.batch, vec!["child"]);
+        assert!(batch_deps_respected(
+            &[child.clone()],
+            &items_landed,
+            &LeaseDepContext::default(),
+            &HashSet::new()
+        ));
+
+        // Case 2: replacement `parent-new` is still Queued -> co-batched in order `[parent-new, child]`,
+        // and `[child]` alone is NOT respected (preserves ordering + bisect safety).
+        let new_queued = mk("parent-new", Priority::Normal, 3, &[], ItemState::Queued);
+        let items_queued = vec![old.clone(), mid.clone(), new_queued.clone(), child.clone()];
+        let plan_queued = select_batch(&items_queued, 4);
+        assert!(plan_queued.dep_cancelled.is_empty());
+        assert_eq!(plan_queued.batch, vec!["parent-new", "child"]);
+        assert!(!batch_deps_respected(
+            &[child.clone()],
+            &items_queued,
+            &LeaseDepContext::default(),
+            &HashSet::new()
+        ));
+        assert!(batch_deps_respected(
+            &[new_queued.clone(), child.clone()],
+            &items_queued,
+            &LeaseDepContext::default(),
+            &HashSet::new()
+        ));
+
+        // Case 3: if `parent-new` was quarantined during bisect, `[child]` is deferred.
+        let q_bisect = HashSet::from(["parent-new".to_string()]);
+        assert!(!batch_deps_respected(
+            &[child],
+            &items_queued,
+            &LeaseDepContext::default(),
+            &q_bisect
+        ));
+
+        // Case 4: genuine cancellation (not `replaced by ...`) STILL cascades `dep_cancelled`.
+        let mut cancelled = mk(
+            "dead-parent",
+            Priority::Normal,
+            1,
+            &[],
+            ItemState::Quarantined(QuarantineReason::Cancelled),
+        );
+        cancelled.failure_summary = Some("cancelled by user".into());
+        let orphan = mk("orphan", Priority::Normal, 2, &["dead-parent"], ItemState::Queued);
+        let plan_cancel = select_batch(&[cancelled, orphan], 4);
+        assert!(plan_cancel.batch.is_empty());
+        assert_eq!(
+            plan_cancel.dep_cancelled,
+            vec![("orphan".into(), "dead-parent".into())]
+        );
     }
 }

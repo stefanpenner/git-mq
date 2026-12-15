@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use crate::core::bisect::{run_bisect_with_plan, BatchCheck, BisectDecision};
 use crate::core::scheduler::{
-    adaptive_batch_size, coalesce_should_wake_early, decide_coalesce, select_batch_with_impact,
-    select_batch_with_leases, CoalesceDecision, ImpactSchedulePolicy, LeaseDepContext,
+    adaptive_batch_size, batch_deps_respected, coalesce_should_wake_early, decide_coalesce,
+    select_batch_with_impact, select_batch_with_leases, CoalesceDecision, ImpactSchedulePolicy,
+    LeaseDepContext,
 };
 use crate::core::state::{
     ActiveBatch, BisectNode, GateProgress, ItemState, Priority, QuarantineReason, QueueItem,
@@ -48,6 +49,18 @@ pub struct DrainReport {
     pub paused: bool,
     pub pending_approval: bool,
     pub next_action: String,
+}
+
+impl DrainReport {
+    /// True iff this drain cycle settled at least one item (guards `drain --once --until-empty`
+    /// against looping infinitely on zero-progress deferred batches).
+    pub fn should_continue_until_empty(&self) -> bool {
+        if self.paused || self.pending_approval {
+            return false;
+        }
+        let settled = !self.landed.is_empty() || !self.quarantined.is_empty();
+        settled && (self.verify_calls > 0 || !self.quarantined.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +391,12 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         coalesce_slept_secs = 0.0;
 
         if stale_lease_hit {
+            let made_progress = !outcome.landed.is_empty()
+                || !outcome.quarantined.is_empty()
+                || outcome.verify_calls > 0;
+            if !made_progress {
+                break;
+            }
             push_attempts += 1;
             continue;
         }
@@ -1045,32 +1064,17 @@ fn advise_split_by_impact(
     BisectDecision::Split(innocent, culprit_list)
 }
 
-/// True when every `after` dependency of every item in `sub` is landed or earlier in `sub`, and
-/// none was quarantined during this bisect.
+/// True when every `after` dependency of every item in `sub` is satisfied using the exact same
+/// canonical resolution rules as `select_batch_with_impact` (landed, resolved via lease or
+/// replacement chain, pruned/historical, or earlier in `sub`) and none was quarantined during
+/// this bisect.
 fn deps_respected(
     sub: &[QueueItem],
     state: &QueueState,
     lease_ctx: &LeaseDepContext,
     quarantined_in_bisect: &HashSet<String>,
 ) -> bool {
-    let mut seen_in_sub: HashSet<&str> = HashSet::new();
-    for item in sub {
-        for dep in &item.after {
-            if lease_ctx.is_landed(dep) {
-                continue;
-            }
-            let resolved = lease_ctx.resolve_id(dep);
-            let dep_landed = state
-                .items
-                .iter()
-                .any(|x| x.id == resolved && matches!(x.state, ItemState::Landed));
-            if quarantined_in_bisect.contains(resolved) || (!dep_landed && !seen_in_sub.contains(resolved)) {
-                return false;
-            }
-        }
-        seen_in_sub.insert(item.id.as_str());
-    }
-    true
+    batch_deps_respected(sub, &state.items, lease_ctx, quarantined_in_bisect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1202,7 +1206,7 @@ pub fn prune_old_logs(logs_dir: &std::path::Path, max_logs: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::prune_old_logs;
+    use super::{prune_old_logs, DrainReport};
 
     #[test]
     fn prune_old_logs_caps_file_count() {
@@ -1215,5 +1219,41 @@ mod tests {
         assert_eq!(removed, 3);
         let remaining: usize = std::fs::read_dir(tmp.path()).unwrap().count();
         assert_eq!(remaining, 2);
+    }
+
+    #[test]
+    fn until_empty_guard_stops_on_zero_progress_batch() {
+        let base = DrainReport {
+            target_branch: "main".into(),
+            target_sha: "abc12345".into(),
+            batch_number: 1,
+            landed: vec![],
+            quarantined: vec![],
+            verify_calls: 0,
+            paused: false,
+            pending_approval: false,
+            next_action: String::new(),
+        };
+        assert!(!base.should_continue_until_empty());
+
+        let landed = DrainReport {
+            landed: vec!["item-1".into()],
+            verify_calls: 1,
+            ..base.clone()
+        };
+        assert!(landed.should_continue_until_empty());
+
+        let phase1_cancel = DrainReport {
+            quarantined: vec!["dep-cancelled".into()],
+            verify_calls: 0,
+            ..base.clone()
+        };
+        assert!(phase1_cancel.should_continue_until_empty());
+
+        let paused = DrainReport {
+            paused: true,
+            ..landed
+        };
+        assert!(!paused.should_continue_until_empty());
     }
 }
