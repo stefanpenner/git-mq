@@ -61,7 +61,7 @@ pub enum ImpactScheduleMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImpactConfig {
-    /// Built-in graph driver (e.g. `"bazel"`).
+    /// Built-in graph driver (e.g. `"bazel"`, `"bazel-delta"`).
     pub driver: Option<String>,
     /// External analyzer command reading stdin JSON v1 and writing stdout JSON v1.
     pub cmd: Option<String>,
@@ -69,6 +69,10 @@ pub struct ImpactConfig {
     pub universe: Vec<String>,
     /// Override path/name for the `bazel` binary (defaults to `"bazel"`).
     pub bazel_bin: Option<String>,
+    /// Override path/name for the `bazel-delta` binary when `driver = "bazel-delta"` (defaults to `"bazel-delta"`).
+    pub bazel_delta_bin: Option<String>,
+    /// Optional Bazel query expression passed via `--query` to `bazel-delta mq-impact`.
+    pub bazel_delta_query: Option<String>,
     /// Extra path globs that force `barrier` mode.
     pub barrier_paths: Vec<String>,
     /// Extra target IDs included in every scoped `verify` set.
@@ -96,6 +100,8 @@ impl Default for ImpactConfig {
             cmd: None,
             universe: Vec::new(),
             bazel_bin: None,
+            bazel_delta_bin: None,
+            bazel_delta_query: None,
             barrier_paths: Vec::new(),
             always_verify: Vec::new(),
             exclude_affected: Vec::new(),
@@ -126,6 +132,15 @@ impl ImpactConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("bazel")
+    }
+
+    /// Return the configured `bazel-delta` binary name/path.
+    pub fn effective_bazel_delta_bin(&self) -> &str {
+        self.bazel_delta_bin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("bazel-delta")
     }
 }
 
