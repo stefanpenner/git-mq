@@ -136,6 +136,15 @@ pub fn build_impact_analyzer(cfg: &ImpactConfig) -> Box<dyn ImpactAnalyzer> {
     if cfg
         .driver
         .as_deref()
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("bazel-delta"))
+    {
+        return Box::new(crate::engine::bazel::BazelImpactAnalyzer::bazel_delta(
+            cfg.clone(),
+        ));
+    }
+    if cfg
+        .driver
+        .as_deref()
         .is_some_and(|d| d.trim().eq_ignore_ascii_case("bazel"))
     {
         return Box::new(crate::engine::bazel::BazelImpactAnalyzer::new(cfg.clone()));

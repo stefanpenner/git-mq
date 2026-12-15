@@ -8,35 +8,78 @@ use std::process::Command;
 
 use crate::core::impact::{BarrierClass, ImpactMode, ItemImpact};
 use crate::engine::config::ImpactConfig;
-use crate::engine::impact::{barrier_all, ImpactAnalyzer};
+use crate::engine::impact::{barrier_all, ImpactAnalyzer, ImpactChange, ImpactRequest, ImpactResponse};
 use crate::engine::proc::run_isolated;
 use crate::engine::runner::HarvestedSummary;
 
-/// Bazel `query` (`rdeps` + `mq-barrier` + `MODULE.bazel`) impact analyzer.
+/// Bazel impact analyzer (`bazel-delta mq-impact` single-query fast path with `bazel query` fallback).
 #[derive(Debug, Clone)]
 pub struct BazelImpactAnalyzer {
     cfg: ImpactConfig,
+    require_bazel_delta: bool,
 }
 
 impl BazelImpactAnalyzer {
     pub fn new(cfg: ImpactConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            require_bazel_delta: false,
+        }
+    }
+
+    pub fn bazel_delta(cfg: ImpactConfig) -> Self {
+        Self {
+            cfg,
+            require_bazel_delta: true,
+        }
     }
 }
 
 impl ImpactAnalyzer for BazelImpactAnalyzer {
     fn name(&self) -> &'static str {
-        "bazel"
+        if self.require_bazel_delta {
+            "bazel-delta"
+        } else {
+            "bazel"
+        }
     }
 
     fn analyze_batch(
         &self,
         worktree: &Path,
-        _base_sha: &str,
+        base_sha: &str,
         changes: &[(String, Vec<String>)],
     ) -> HashMap<String, ItemImpact> {
         if changes.is_empty() {
             return HashMap::new();
+        }
+        let use_delta = self.require_bazel_delta
+            || (self.cfg.bazel_bin.is_none()
+                && std::env::var_os("GIT_MQ_NO_BAZEL_DELTA").as_deref()
+                    != Some(std::ffi::OsStr::new("1")));
+        if use_delta {
+            if let Some(delta_bin) = find_bazel_delta_bin() {
+                match analyze_with_bazel_delta(&delta_bin, &self.cfg, worktree, base_sha, changes) {
+                    Ok(map) => return map,
+                    Err(err) if self.require_bazel_delta => {
+                        return barrier_all(
+                            changes,
+                            BarrierClass::ErrorOrTimeout,
+                            format!("bazel-delta mq-impact failed: {err}"),
+                        );
+                    }
+                    Err(_) => {
+                        // Fall back cleanly to built-in `bazel query` if an older `bazel-delta`
+                        // binary lacks `mq-impact` or fails unexpectedly.
+                    }
+                }
+            } else if self.require_bazel_delta {
+                return barrier_all(
+                    changes,
+                    BarrierClass::ErrorOrTimeout,
+                    "bazel-delta binary not found on PATH",
+                );
+            }
         }
         match analyze_bazel_batch(&self.cfg, worktree, changes) {
             Ok(map) => map,
@@ -47,6 +90,116 @@ impl ImpactAnalyzer for BazelImpactAnalyzer {
             ),
         }
     }
+}
+
+fn find_bazel_delta_bin() -> Option<String> {
+    if let Ok(explicit) = std::env::var("GIT_MQ_BAZEL_DELTA_BIN") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(if cfg!(windows) {
+            "bazel-delta.exe"
+        } else {
+            "bazel-delta"
+        });
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn analyze_with_bazel_delta(
+    delta_bin: &str,
+    cfg: &ImpactConfig,
+    worktree: &Path,
+    base_sha: &str,
+    changes: &[(String, Vec<String>)],
+) -> Result<HashMap<String, ItemImpact>> {
+    let req = ImpactRequest {
+        schema_version: 1,
+        base_sha: base_sha.to_string(),
+        changes: changes
+            .iter()
+            .map(|(id, paths)| ImpactChange {
+                id: id.clone(),
+                paths: paths.clone(),
+            })
+            .collect(),
+    };
+    let req_bytes = serde_json::to_vec(&req)?;
+
+    let mut cmd = Command::new(delta_bin);
+    cmd.arg("mq-impact")
+        .arg("--workspacePath")
+        .arg(worktree)
+        .arg("--bazelPath")
+        .arg(cfg.effective_bazel_bin())
+        .current_dir(worktree);
+
+    for u in cfg.effective_universe() {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--universe").arg(trimmed);
+        }
+    }
+    for t in &cfg.always_verify {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--always-verify").arg(trimmed);
+        }
+    }
+    for t in &cfg.exclude_affected {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--exclude-affected").arg(trimmed);
+        }
+    }
+    for p in &cfg.barrier_paths {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--barrier-path").arg(trimmed);
+        }
+    }
+
+    let timeout = cfg.timeout_secs.max(1);
+    let stem = std::env::temp_dir().join(format!("git-mq-bazel-delta-{}", std::process::id()));
+    let out = run_isolated(&mut cmd, &stem, Some(&req_bytes), timeout, false)
+        .with_context(|| format!("failed spawning '{delta_bin} mq-impact'"))?;
+    if out.timed_out {
+        bail!("bazel-delta mq-impact timed out after {timeout}s");
+    }
+    if out.exit_code != Some(0) {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!(
+            "bazel-delta mq-impact failed (exit {:?}): {err}",
+            out.exit_code
+        );
+    }
+    let mut resp: ImpactResponse = serde_json::from_slice(&out.stdout)
+        .context("invalid JSON response from bazel-delta mq-impact")?;
+    if resp.schema_version != 1 {
+        bail!(
+            "unsupported bazel-delta mq-impact schema_version {}",
+            resp.schema_version
+        );
+    }
+    for (id, _) in changes {
+        let entry = resp.results.entry(id.clone()).or_insert_with(|| {
+            ItemImpact::barrier_with(
+                BarrierClass::ErrorOrTimeout,
+                "missing bazel-delta impact result",
+            )
+        });
+        if entry.mode == ImpactMode::Barrier && entry.barrier_class == BarrierClass::None {
+            entry.barrier_class = BarrierClass::Structural;
+        }
+    }
+    Ok(resp.results)
 }
 
 /// Parse Bazel Build Event Protocol JSON lines for passed/failed test & build targets.
@@ -332,7 +485,8 @@ fn analyze_single_bazel_change(
         });
     }
 
-    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    let mut exact_seeds: BTreeSet<String> = BTreeSet::new();
+    let mut pkg_rule_seeds: BTreeSet<String> = BTreeSet::new();
     for raw_path in paths {
         let rel = raw_path.trim().trim_start_matches("./");
         if rel.is_empty() {
@@ -352,8 +506,11 @@ fn analyze_single_bazel_change(
         }
 
         match resolve_file_seed(bazel, worktree, timeout, rel) {
-            Ok(Some(pkg_or_target)) => {
-                seeds.insert(pkg_or_target);
+            Ok(Some(FileSeed::Exact(target))) => {
+                exact_seeds.insert(target);
+            }
+            Ok(Some(FileSeed::PackageRules(pkg))) => {
+                pkg_rule_seeds.insert(pkg);
             }
             Ok(None) => {
                 return Ok(ItemImpact::barrier_with(
@@ -370,7 +527,7 @@ fn analyze_single_bazel_change(
         }
     }
 
-    if seeds.is_empty() {
+    if exact_seeds.is_empty() && pkg_rule_seeds.is_empty() {
         return Ok(ItemImpact {
             mode: ImpactMode::Scoped,
             barrier_class: BarrierClass::None,
@@ -380,8 +537,18 @@ fn analyze_single_bazel_change(
         });
     }
 
-    let seed_expr = seeds.iter().cloned().collect::<Vec<_>>().join(" ");
-    let query = format!("rdeps({universe_expr}, set({seed_expr}))");
+    let mut seed_parts: Vec<String> = Vec::new();
+    if !exact_seeds.is_empty() {
+        let joined = exact_seeds.iter().cloned().collect::<Vec<_>>().join(" ");
+        seed_parts.push(format!("set({joined})"));
+    }
+    for pkg in &pkg_rule_seeds {
+        // Seed ONLY rule targets in the package (never exported SourceFiles like Cargo.toml)
+        // so adding a new source file does not falsely reach `mq-barrier` inputs.
+        seed_parts.push(format!("kind('.* rule', {pkg}:*)"));
+    }
+    let seed_expr = seed_parts.join(" + ");
+    let query = format!("rdeps({universe_expr}, {seed_expr})");
     let rows = run_bazel_label_kind_query(bazel, worktree, timeout, &query)?;
 
     let mut affected = BTreeSet::new();
@@ -449,21 +616,26 @@ fn is_buildable_kind(kind: &str) -> bool {
     ) && !kind.ends_with("_flag")
 }
 
+enum FileSeed {
+    Exact(String),
+    PackageRules(String),
+}
+
 fn resolve_file_seed(
     bazel: &str,
     worktree: &Path,
     timeout: u64,
     rel: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<FileSeed>> {
     if worktree.join(rel).exists() {
         if let Ok(exact) = query_labels_allow_missing(bazel, worktree, timeout, rel)? {
             if let Some(first) = exact.into_iter().next() {
-                return Ok(Some(first));
+                return Ok(Some(FileSeed::Exact(first)));
             }
         }
     }
     if let Some(pkg) = nearest_nonroot_pkg(worktree, rel) {
-        return Ok(Some(format!("{pkg}:*")));
+        return Ok(Some(FileSeed::PackageRules(pkg)));
     }
     Ok(None)
 }
@@ -728,5 +900,57 @@ esac
             res["c_doc_empty"].verify,
             vec!["//crates/starlift-audit:repo_legal_audit_test"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_delta_driver_invokes_mq_impact_with_json_protocol() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        let args_log = wt.join("args.txt");
+        let shim = wt.join("fake-bazel-delta.sh");
+        fs::write(
+            &shim,
+            format!(
+                r#"#!/usr/bin/env sh
+set -eu
+printf '%s\n' "$@" > "{}"
+cat >/dev/null
+cat <<'JSON'
+{{"schema_version":1,"results":{{"c1":{{"mode":"scoped","barrier_class":"none","affected":["//crates/vfs:vfs"],"verify":["//crates/vfs:vfs_test","//rbe/verify:win_vfs_test"]}}}}}}
+JSON
+"#,
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&shim, perms).unwrap();
+
+        let cfg = ImpactConfig {
+            driver: Some("bazel-delta".into()),
+            universe: vec!["//...".into(), "//rbe:verify_matrix".into()],
+            always_verify: vec!["//site:smoke_test".into()],
+            exclude_affected: vec!["//site:deploy".into()],
+            barrier_paths: vec!["custom/**".into()],
+            ..Default::default()
+        };
+        let changes = vec![("c1".into(), vec!["crates/vfs/src/new_file.rs".into()])];
+        let res = analyze_with_bazel_delta(shim.to_str().unwrap(), &cfg, wt, "deadbeef", &changes)
+            .unwrap();
+        assert_eq!(res["c1"].mode, ImpactMode::Scoped);
+        assert_eq!(
+            res["c1"].verify,
+            vec!["//crates/vfs:vfs_test", "//rbe/verify:win_vfs_test"]
+        );
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        assert!(recorded.contains("mq-impact"));
+        assert!(recorded.contains("//rbe:verify_matrix"));
+        assert!(recorded.contains("//site:smoke_test"));
+        assert!(recorded.contains("//site:deploy"));
+        assert!(recorded.contains("custom/**"));
     }
 }
