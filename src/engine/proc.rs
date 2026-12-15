@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Upper bound enforced when reading captured subprocess stdout/stderr (64 MiB).
@@ -102,6 +102,19 @@ pub fn run_isolated(
     timeout_secs: u64,
     combine_stderr: bool,
 ) -> Result<IsolatedOutput> {
+    run_isolated_with_cancel(cmd, capture_stem, stdin_bytes, timeout_secs, combine_stderr, None)
+}
+
+/// Same as [`run_isolated`], additionally aborting and killing the process group within ~20 ms
+/// if `cancel` becomes `true`.
+pub fn run_isolated_with_cancel(
+    cmd: &mut Command,
+    capture_stem: &Path,
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+    combine_stderr: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<IsolatedOutput> {
     let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let out_path = capture_stem.with_extension(format!("proc.{pid}.{seq}.out"));
@@ -155,6 +168,11 @@ pub fn run_isolated(
     loop {
         if let Some(status) = child.try_wait()? {
             exit_code = status.code();
+            break;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            kill_process_group(&mut child);
+            let _ = child.wait();
             break;
         }
         if Instant::now() >= deadline {

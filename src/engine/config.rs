@@ -212,6 +212,11 @@ pub struct QueueConfig {
     /// (`formal/tla/StackOwnership.tla`). Extended by heartbeats/claims while alive; never revived.
     #[serde(default = "default_owner_ttl_secs")]
     pub owner_ttl_secs: u64,
+    /// Opt-in 2-slot speculative pipelining (`formal/tla/SpeculativePipeline.tla`): while Slot A
+    /// verifies batch `B1` on `base`, Slot B speculatively verifies newly queued `B2` stacked on
+    /// `tip(base + B1)` in `.git/mq/speculative-worktree` and lands immediately if `B1` passes.
+    #[serde(default)]
+    pub speculative_pipeline: bool,
 }
 
 fn default_max_logs() -> usize {
@@ -242,6 +247,7 @@ impl Default for QueueConfig {
             coalesce_secs: 0,
             max_logs: default_max_logs(),
             owner_ttl_secs: default_owner_ttl_secs(),
+            speculative_pipeline: false,
         }
     }
 }

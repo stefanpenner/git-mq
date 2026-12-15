@@ -4023,3 +4023,123 @@ exec git worktree add "$@"
         .join(".git")
         .exists());
 }
+
+#[test]
+fn t47_speculative_pipeline_overlaps_batches_and_cancels_on_failure() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+remote = "origin"
+target_branch = "main"
+batch_size = 1
+speculative_pipeline = true
+
+[[gates]]
+name = "verify"
+run = """
+COMMON="$(git rev-parse --git-common-dir)"
+if [ -f fail_slot_a.txt ]; then
+  sleep 0.6
+  exit 1
+fi
+if [ -f p2.txt ]; then
+  if [ -f "$COMMON/slot_a.active" ]; then
+    touch "$COMMON/spec_overlapped"
+  fi
+  sleep 0.4
+else
+  touch "$COMMON/slot_a.active"
+  sleep 1.4
+  rm -f "$COMMON/slot_a.active"
+fi
+"""
+"#,
+    );
+
+    // Part 1: Submit p1, start drain --once, submit p2 while p1 is verifying ->
+    // Slot B speculatively verifies p1+p2 concurrently with Slot A and BOTH land in one drain cycle.
+    let wt1 = f.mq_json(&["wt", "new", "spec-p1", "--owner", "a"]);
+    let p1 = PathBuf::from(wt1["lease"]["path"].as_str().unwrap());
+    fs::write(p1.join("p1.txt"), "one\n").unwrap();
+    git(&p1, &["add", "p1.txt"]);
+    git(&p1, &["commit", "-m", "p1"]);
+    let sub1: Value = serde_json::from_str(&mq_in(&p1, &["--json", "submit"]).1).unwrap();
+
+    let wt2 = f.mq_json(&["wt", "new", "spec-p2", "--owner", "b"]);
+    let p2 = PathBuf::from(wt2["lease"]["path"].as_str().unwrap());
+    fs::write(p2.join("p2.txt"), "two\n").unwrap();
+    git(&p2, &["add", "p2.txt"]);
+    git(&p2, &["commit", "-m", "p2"]);
+
+    let p2_bg = p2.clone();
+    let submit_p2 = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (code, out, err) = mq_in(&p2_bg, &["--json", "submit"]);
+        assert_eq!(code, 0, "submit p2 failed: out={out} err={err}");
+        serde_json::from_str::<Value>(&out).unwrap()
+    });
+
+    let dr = f.mq_json(&["drain", "--once"]);
+    let sub2 = submit_p2.join().unwrap();
+
+    let landed: Vec<String> = dr["landed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        landed.contains(&sub1["id"].as_str().unwrap().to_string())
+            && landed.contains(&sub2["id"].as_str().unwrap().to_string()),
+        "expected both p1 and speculative p2 to land in one drain cycle, got {dr}"
+    );
+    assert!(
+        f.work.join(".git/spec_overlapped").exists(),
+        "expected Slot B gate to overlap while Slot A was still active"
+    );
+
+    // Verify both files are actually on origin/main.
+    git(&f.work, &["fetch", "origin", "main"]);
+    let ls_tree = git(&f.work, &["ls-tree", "--name-only", "origin/main"]);
+    assert!(ls_tree.contains("p1.txt") && ls_tree.contains("p2.txt"), "{ls_tree}");
+
+    // Part 2: Slot A fails -> Slot B is cancelled, bad1 quarantined, good3 stays queued & lands next!
+    let wt_bad = f.mq_json(&["wt", "new", "spec-bad", "--owner", "c"]);
+    let p_bad = PathBuf::from(wt_bad["lease"]["path"].as_str().unwrap());
+    fs::write(p_bad.join("fail_slot_a.txt"), "boom\n").unwrap();
+    git(&p_bad, &["add", "fail_slot_a.txt"]);
+    git(&p_bad, &["commit", "-m", "bad"]);
+    let sub_bad: Value = serde_json::from_str(&mq_in(&p_bad, &["--json", "submit"]).1).unwrap();
+
+    let wt3 = f.mq_json(&["wt", "new", "spec-p3", "--owner", "d"]);
+    let p3 = PathBuf::from(wt3["lease"]["path"].as_str().unwrap());
+    fs::write(p3.join("p3.txt"), "three\n").unwrap();
+    git(&p3, &["add", "p3.txt"]);
+    git(&p3, &["commit", "-m", "p3"]);
+
+    let p3_bg = p3.clone();
+    let submit_p3 = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let (code, out, err) = mq_in(&p3_bg, &["--json", "submit"]);
+        assert_eq!(code, 0, "submit p3 failed: out={out} err={err}");
+        serde_json::from_str::<Value>(&out).unwrap()
+    });
+
+    let dr_fail = f.mq_json(&["drain", "--once"]);
+    let sub3 = submit_p3.join().unwrap();
+    assert_eq!(dr_fail["landed"].as_array().unwrap().len(), 0, "{dr_fail}");
+    assert_eq!(
+        dr_fail["quarantined"].as_array().unwrap(),
+        &vec![Value::String(sub_bad["id"].as_str().unwrap().to_string())]
+    );
+
+    // Next drain lands p3 cleanly on green origin/main without fail_slot_a.txt!
+    let dr_p3 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(
+        dr_p3["landed"].as_array().unwrap(),
+        &vec![Value::String(sub3["id"].as_str().unwrap().to_string())]
+    );
+    git(&f.work, &["fetch", "origin", "main"]);
+    let ls_tree2 = git(&f.work, &["ls-tree", "--name-only", "origin/main"]);
+    assert!(ls_tree2.contains("p3.txt") && !ls_tree2.contains("fail_slot_a.txt"), "{ls_tree2}");
+}

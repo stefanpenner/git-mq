@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::engine::config::{GateConfig, GateScope, SummaryFormat};
@@ -45,6 +46,8 @@ pub struct GateRunContext<'a> {
     pub base_sha: Option<&'a str>,
     pub candidate_sha: Option<&'a str>,
     pub trust_tier: TrustTier,
+    /// Optional cancellation flag checked before retries and during gate execution.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// Terminal verdict of running a gate DAG.
@@ -306,6 +309,9 @@ fn run_single_gate(
     let mut last_attestation: Option<ExecAttestation> = None;
 
     for attempt in 1..=max_attempts {
+        if ctx.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
         attempts = attempt;
         let _ = fs::remove_file(&summary_path);
         let header = format!(
@@ -317,24 +323,27 @@ fn run_single_gate(
         append_log(&log_path, &header);
         append_log(current_log, &header);
 
-        let exec_out = executor.execute(&ExecutorRequestV1 {
-            schema_version: 1,
-            gate_name: gate.name.clone(),
-            cmd: gate.run.clone(),
-            worktree: worktree.display().to_string(),
-            base_sha: ctx.base_sha.map(ToOwned::to_owned),
-            candidate_sha: ctx.candidate_sha.map(ToOwned::to_owned),
-            timeout_secs: gate.timeout_secs.max(1),
-            summary_env_key: summary_env_key.to_string(),
-            summary_path: summary_path.display().to_string(),
-            workers: gate.workers,
-            batch_number,
-            verify_mode: verify_mode.to_string(),
-            targets_file: targets_file.as_ref().map(|p| p.display().to_string()),
-            verify_targets: verify_targets.to_vec(),
-            changed_paths: ctx.changed_paths.to_vec(),
-            trust_tier: ctx.trust_tier,
-        })?;
+        let exec_out = executor.execute_cancellable(
+            &ExecutorRequestV1 {
+                schema_version: 1,
+                gate_name: gate.name.clone(),
+                cmd: gate.run.clone(),
+                worktree: worktree.display().to_string(),
+                base_sha: ctx.base_sha.map(ToOwned::to_owned),
+                candidate_sha: ctx.candidate_sha.map(ToOwned::to_owned),
+                timeout_secs: gate.timeout_secs.max(1),
+                summary_env_key: summary_env_key.to_string(),
+                summary_path: summary_path.display().to_string(),
+                workers: gate.workers,
+                batch_number,
+                verify_mode: verify_mode.to_string(),
+                targets_file: targets_file.as_ref().map(|p| p.display().to_string()),
+                verify_targets: verify_targets.to_vec(),
+                changed_paths: ctx.changed_paths.to_vec(),
+                trust_tier: ctx.trust_tier,
+            },
+            ctx.cancel,
+        )?;
         if let Some(ref json_str) = exec_out.summary_json {
             let _ = fs::write(&summary_path, json_str.as_bytes());
         }
@@ -644,6 +653,7 @@ mod tests {
                 base_sha: None,
                 candidate_sha: None,
                 trust_tier: TrustTier::Speculative,
+                cancel: None,
             },
             &crate::engine::executor::LocalShellExecutor,
         )

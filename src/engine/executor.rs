@@ -1,9 +1,10 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use crate::engine::config::{ExecutorConfig, ExecutorKind};
-use crate::engine::proc::{run_isolated, run_json_plugin, shell_command};
+use crate::engine::proc::{run_isolated_with_cancel, run_json_plugin, shell_command};
 
 /// Trust tier assigned by the coordinator to an execution sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -76,6 +77,13 @@ pub struct ExecutorResponseV1 {
 pub trait GateExecutor: Send + Sync {
     fn name(&self) -> &'static str;
     fn execute(&self, req: &ExecutorRequestV1) -> Result<ExecutorResponseV1>;
+    fn execute_cancellable(
+        &self,
+        req: &ExecutorRequestV1,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<ExecutorResponseV1> {
+        self.execute(req)
+    }
 }
 
 /// Default local process-group isolated shell executor.
@@ -88,6 +96,14 @@ impl GateExecutor for LocalShellExecutor {
     }
 
     fn execute(&self, req: &ExecutorRequestV1) -> Result<ExecutorResponseV1> {
+        self.execute_cancellable(req, None)
+    }
+
+    fn execute_cancellable(
+        &self,
+        req: &ExecutorRequestV1,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ExecutorResponseV1> {
         let mut command = shell_command(&req.cmd);
         command
             .current_dir(&req.worktree)
@@ -101,12 +117,13 @@ impl GateExecutor for LocalShellExecutor {
             command.env_remove("MQ_VERIFY_TARGETS_FILE");
         }
 
-        let out = run_isolated(
+        let out = run_isolated_with_cancel(
             &mut command,
             Path::new(&req.summary_path),
             None,
             req.timeout_secs.max(1),
             true,
+            cancel,
         )?;
         Ok(ExecutorResponseV1 {
             schema_version: 1,

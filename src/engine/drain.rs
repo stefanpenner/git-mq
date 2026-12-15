@@ -1,6 +1,10 @@
 use anyhow::{bail, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::core::bisect::{run_bisect_with_plan, BatchCheck, BisectDecision};
 use crate::core::scheduler::{
@@ -311,6 +315,9 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         let batch_started = std::time::Instant::now();
         let mut total_gate_secs = 0.0f64;
         let mut total_gate_retries = 0usize;
+        let mut spec_landed_ids: Vec<String> = Vec::new();
+        let mut spec_verify_calls = 0usize;
+        let top_level_len = batch_items.len();
         let outcome = run_bisect_with_plan(
             &batch_items,
             cfg.queue.bisect_mode(),
@@ -325,6 +332,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     &target_branch,
                     batch_number,
                     allow_push,
+                    sub.len() == top_level_len,
                     &cfg,
                     &batch_impact_map,
                     sub,
@@ -335,6 +343,8 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     &mut pending_approval,
                     &mut stale_lease_hit,
                     &mut cached_exec,
+                    &mut spec_landed_ids,
+                    &mut spec_verify_calls,
                 )
             },
             &mut |sub: &[QueueItem], fail: &BatchFailDetail| {
@@ -349,8 +359,9 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         );
 
         // Phase 3: commit quarantined/remaining/stats deltas and settle worktrees.
-        total_calls += outcome.verify_calls;
+        total_calls += outcome.verify_calls + spec_verify_calls;
         total_landed.extend(outcome.landed.iter().map(|i| i.id.clone()));
+        total_landed.extend(spec_landed_ids);
         settle_batch_outcome(
             repo,
             paths,
@@ -561,6 +572,7 @@ fn verify_and_land_sub_batch(
     target_branch: &str,
     batch_number: u64,
     allow_push: bool,
+    allow_speculate: bool,
     cfg: &MqConfig,
     batch_impact_map: &HashMap<String, ItemImpact>,
     sub: &[QueueItem],
@@ -571,6 +583,8 @@ fn verify_and_land_sub_batch(
     pending_approval: &mut bool,
     stale_lease_hit: &mut bool,
     cached_exec: &mut Option<(String, MqConfig, Box<dyn GateExecutor>)>,
+    spec_landed_ids: &mut Vec<String>,
+    spec_verify_calls: &mut usize,
 ) -> BatchCheck<BatchFailDetail> {
     let dep_snapshot = load_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size);
     let lease_ctx = wt::build_lease_dep_context(paths, &dep_snapshot.items);
@@ -636,6 +650,24 @@ fn verify_and_land_sub_batch(
         }
     }
 
+    // Launch 2-slot speculative lookahead (Slot B) while Slot A runs gates on `candidate_sha`.
+    // RAII `SpecSlotHandle::drop` cancels and joins Slot B on any failure/early return so
+    // Slot B can never be orphaned (`SpeculativePipeline.tla` NoOrphanSpeculation).
+    let mut spec_handle = if trusted_cfg.queue.speculative_pipeline && allow_push && allow_speculate {
+        Some(spawn_speculative_slot_b(
+            repo.clone(),
+            paths.clone(),
+            opts.clone(),
+            target_branch.to_string(),
+            batch_number,
+            candidate_sha.clone(),
+            sub.iter().map(|i| i.id.clone()).collect(),
+            trusted_cfg.queue.batch_size,
+        ))
+    } else {
+        None
+    };
+
     let changed = repo.changed_paths(wt_path, base_sha, &candidate_sha).unwrap_or_default();
     let (verify_mode, scoped_targets_vec, full_targets_vec) =
         resolve_sub_gate_scope(sub, trusted_cfg.impact.as_ref(), batch_impact_map);
@@ -654,6 +686,7 @@ fn verify_and_land_sub_batch(
             base_sha: Some(base_sha),
             candidate_sha: Some(&candidate_sha),
             trust_tier: TrustTier::Speculative,
+            cancel: None,
         },
         executor.as_ref(),
     ) {
@@ -726,6 +759,21 @@ fn verify_and_land_sub_batch(
                 let _ = wt::on_item_settled(repo, paths, trusted_cfg, it, true, None, &candidate_sha);
             }
             *base_sha = candidate_sha;
+            if let Some(handle) = spec_handle.take() {
+                try_commit_speculative_slot_b(
+                    handle,
+                    repo,
+                    paths,
+                    remote,
+                    target_branch,
+                    trusted_cfg,
+                    base_sha,
+                    total_gate_secs,
+                    total_gate_retries,
+                    spec_landed_ids,
+                    spec_verify_calls,
+                );
+            }
             BatchCheck::PassedAndLanded
         }
         Ok(PushOutcome::StaleLease(_)) => {
@@ -1182,6 +1230,275 @@ pub fn prune_old_logs(logs_dir: &std::path::Path, max_logs: usize) -> usize {
         }
     }
     removed
+}
+
+struct SpecResult {
+    base_sha: String,
+    spec_sha: String,
+    items: Vec<QueueItem>,
+    dag_secs: f64,
+    gate_retries: usize,
+    passed: bool,
+}
+
+struct SpecSlotHandle {
+    cancel: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    join: Option<JoinHandle<Option<SpecResult>>>,
+}
+
+impl SpecSlotHandle {
+    fn join_result(mut self) -> Option<SpecResult> {
+        self.join.take().and_then(|h| h.join().ok().flatten())
+    }
+}
+
+impl Drop for SpecSlotHandle {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_speculative_slot_b(
+    repo: GitRepo,
+    paths: MqPaths,
+    opts: DrainOptions,
+    target_branch: String,
+    parent_batch_number: u64,
+    candidate_sha: String,
+    slot_a_ids: HashSet<String>,
+    default_batch_size: usize,
+) -> SpecSlotHandle {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let started_bg = Arc::clone(&started);
+
+    let join = std::thread::spawn(move || -> Option<SpecResult> {
+        let mut selected: Vec<QueueItem> = Vec::new();
+        while !cancel_bg.load(Ordering::Acquire) {
+            let mut state = load_state(&paths, &repo, &target_branch, &candidate_sha, default_batch_size);
+            if state.paused {
+                return None;
+            }
+            // Project a virtual post-Slot-A queue state where Slot A's items have landed.
+            for it in &mut state.items {
+                if slot_a_ids.contains(&it.id) {
+                    it.state = ItemState::Landed;
+                }
+            }
+            let lease_ctx = wt::build_lease_dep_context(&paths, &state.items);
+            let eff_batch = opts.batch_size.unwrap_or(state.effective_batch_size).max(1);
+            let plan = select_batch_with_leases(&state.items, eff_batch, &lease_ctx);
+            let candidates: Vec<QueueItem> = plan
+                .batch
+                .into_iter()
+                .filter(|id| !slot_a_ids.contains(id))
+                .filter_map(|id| {
+                    state
+                        .items
+                        .iter()
+                        .find(|it| it.id == id && matches!(it.state, ItemState::Queued))
+                        .cloned()
+                })
+                .collect();
+            if !candidates.is_empty() {
+                selected = candidates;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        if selected.is_empty() || cancel_bg.load(Ordering::Acquire) {
+            return None;
+        }
+        started_bg.store(true, Ordering::Release);
+
+        let (spec_cfg, _) = load_trusted_config(
+            &repo,
+            Some(&candidate_sha),
+            opts.config_override.as_deref(),
+            opts.verify_cmd.as_deref(),
+        )
+        .ok()?;
+        if !spec_cfg.queue.speculative_pipeline {
+            return None;
+        }
+        let executor = build_executor(&spec_cfg.executor).ok()?;
+        let spec_wt = &paths.speculative_worktree;
+        if repo
+            .prepare_warm_worktree(spec_wt, &candidate_sha, spec_cfg.worktrees.backend)
+            .is_err()
+        {
+            return None;
+        }
+
+        let mut spec_sha = candidate_sha.clone();
+        for item in &selected {
+            if cancel_bg.load(Ordering::Acquire) {
+                return None;
+            }
+            match repo.apply_item(spec_wt, &item.sha, item.base_sha.as_deref(), &spec_cfg.queue.strategy) {
+                Ok(ApplyResult::Applied { head_sha, .. }) => spec_sha = head_sha,
+                _ => return None,
+            }
+        }
+        if cancel_bg.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let mut spec_impact_map: HashMap<String, ItemImpact> = HashMap::new();
+        if let Some(ref impact_cfg) = spec_cfg.impact {
+            let changes: Vec<(String, Vec<String>)> = selected
+                .iter()
+                .map(|it| (it.id.clone(), item_changed_paths(&repo, spec_wt, &candidate_sha, it)))
+                .collect();
+            if !changes.is_empty() {
+                spec_impact_map = analyze_batch(impact_cfg, spec_wt, &candidate_sha, &changes);
+            }
+        }
+        if cancel_bg.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let changed = repo.changed_paths(spec_wt, &candidate_sha, &spec_sha).unwrap_or_default();
+        let (verify_mode, scoped_targets_vec, full_targets_vec) =
+            resolve_sub_gate_scope(&selected, spec_cfg.impact.as_ref(), &spec_impact_map);
+        let spec_batch_num = parent_batch_number.saturating_add(1);
+        let spec_current_log = paths.logs_dir.join("speculative.log");
+        let dag = run_gates(
+            &spec_cfg.gates,
+            spec_wt,
+            &paths.logs_dir,
+            &spec_current_log,
+            &GateRunContext {
+                batch_number: spec_batch_num,
+                changed_paths: &changed,
+                verify_mode,
+                scoped_targets: scoped_targets_vec.as_deref(),
+                target_tags: None,
+                full_targets: full_targets_vec.as_deref(),
+                base_sha: Some(&candidate_sha),
+                candidate_sha: Some(&spec_sha),
+                trust_tier: TrustTier::Speculative,
+                cancel: Some(&cancel_bg),
+            },
+            executor.as_ref(),
+        )
+        .ok()?;
+
+        let gate_retries = dag
+            .results
+            .iter()
+            .map(|r| r.attempts.saturating_sub(1) as usize)
+            .sum();
+        Some(SpecResult {
+            base_sha: candidate_sha,
+            spec_sha,
+            items: selected,
+            dag_secs: dag.total_secs,
+            gate_retries,
+            passed: dag.passed() && !cancel_bg.load(Ordering::Acquire),
+        })
+    });
+
+    SpecSlotHandle {
+        cancel,
+        started,
+        join: Some(join),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_commit_speculative_slot_b(
+    handle: SpecSlotHandle,
+    repo: &GitRepo,
+    paths: &MqPaths,
+    remote: Option<&str>,
+    target_branch: &str,
+    trusted_cfg: &MqConfig,
+    base_sha: &mut String,
+    total_gate_secs: &mut f64,
+    total_gate_retries: &mut usize,
+    spec_landed_ids: &mut Vec<String>,
+    spec_verify_calls: &mut usize,
+) {
+    if !handle.started.load(Ordering::Acquire) {
+        // Slot B never found a second batch while Slot A was running; cancel & drop immediately.
+        drop(handle);
+        return;
+    }
+    let Some(res) = handle.join_result() else {
+        return;
+    };
+    *spec_verify_calls += 1;
+    if !res.passed || res.base_sha != *base_sha || res.items.is_empty() {
+        return;
+    }
+
+    // Re-verify live queue state: every item must still be Queued with the exact same SHA
+    // (`SpeculativePipeline.tla`: NoCancelledItemLanded + ExactBaseMatch).
+    let live = load_state(paths, repo, target_branch, base_sha, trusted_cfg.queue.batch_size);
+    if live.paused {
+        return;
+    }
+    let all_still_queued_unchanged = res.items.iter().all(|spec_it| {
+        live.items.iter().any(|cur| {
+            cur.id == spec_it.id
+                && cur.sha == spec_it.sha
+                && matches!(cur.state, ItemState::Queued)
+        })
+    });
+    if !all_still_queued_unchanged {
+        return;
+    }
+
+    let del_refs: Vec<String> = res.items.iter().map(|i| i.ref_name.clone()).collect();
+    if let Ok(PushOutcome::Pushed) = repo.atomic_push_and_cleanup(
+        &paths.speculative_worktree,
+        remote,
+        target_branch,
+        base_sha,
+        &res.spec_sha,
+        &del_refs,
+        trusted_cfg.queue.sync_queue_refs(),
+    ) {
+        let mut landed_batch_num = 0u64;
+        let _ = update_state(
+            paths,
+            repo,
+            target_branch,
+            &res.spec_sha,
+            trusted_cfg.queue.batch_size,
+            |state| {
+                state.batch_counter += 1;
+                landed_batch_num = state.batch_counter;
+                record_landed(
+                    repo,
+                    paths,
+                    trusted_cfg,
+                    target_branch,
+                    landed_batch_num,
+                    &res.items,
+                    &res.spec_sha,
+                    res.dag_secs,
+                    state,
+                );
+                Ok(())
+            },
+        );
+        for it in &res.items {
+            let _ = wt::on_item_settled(repo, paths, trusted_cfg, it, true, None, &res.spec_sha);
+            spec_landed_ids.push(it.id.clone());
+        }
+        *base_sha = res.spec_sha;
+        *total_gate_secs += res.dag_secs;
+        *total_gate_retries += res.gate_retries;
+    }
 }
 
 #[cfg(test)]
