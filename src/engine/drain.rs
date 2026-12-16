@@ -671,6 +671,8 @@ fn verify_and_land_sub_batch(
     let changed = repo.changed_paths(wt_path, base_sha, &candidate_sha).unwrap_or_default();
     let (verify_mode, scoped_targets_vec, full_targets_vec) =
         resolve_sub_gate_scope(sub, trusted_cfg.impact.as_ref(), batch_impact_map);
+    let analysis_cache_base_dir = paths.analysis_cache_base_dir_for(target_branch);
+    let analysis_cache_local_dir = paths.analysis_cache_local_dir(&candidate_sha);
     let dag = match run_gates(
         &trusted_cfg.gates,
         wt_path,
@@ -685,6 +687,8 @@ fn verify_and_land_sub_batch(
             full_targets: full_targets_vec.as_deref(),
             base_sha: Some(base_sha),
             candidate_sha: Some(&candidate_sha),
+            analysis_cache_base_dir: Some(&analysis_cache_base_dir),
+            analysis_cache_local_dir: Some(&analysis_cache_local_dir),
             trust_tier: TrustTier::Speculative,
             cancel: None,
         },
@@ -758,6 +762,9 @@ fn verify_and_land_sub_batch(
             for it in sub {
                 let _ = wt::on_item_settled(repo, paths, trusted_cfg, it, true, None, &candidate_sha);
             }
+            let _ = paths.prune_analysis_cache_candidates(
+                crate::engine::lock::DEFAULT_MAX_ANALYSIS_CACHE_CANDIDATES,
+            );
             *base_sha = candidate_sha;
             if let Some(handle) = spec_handle.take() {
                 try_commit_speculative_slot_b(
@@ -1370,6 +1377,8 @@ fn spawn_speculative_slot_b(
             resolve_sub_gate_scope(&selected, spec_cfg.impact.as_ref(), &spec_impact_map);
         let spec_batch_num = parent_batch_number.saturating_add(1);
         let spec_current_log = paths.logs_dir.join("speculative.log");
+        let spec_ac_base_dir = paths.analysis_cache_base_dir_for(&target_branch);
+        let spec_ac_local_dir = paths.analysis_cache_local_dir(&spec_sha);
         let dag = run_gates(
             &spec_cfg.gates,
             spec_wt,
@@ -1384,6 +1393,8 @@ fn spawn_speculative_slot_b(
                 full_targets: full_targets_vec.as_deref(),
                 base_sha: Some(&candidate_sha),
                 candidate_sha: Some(&spec_sha),
+                analysis_cache_base_dir: Some(&spec_ac_base_dir),
+                analysis_cache_local_dir: Some(&spec_ac_local_dir),
                 trust_tier: TrustTier::Speculative,
                 cancel: Some(&cancel_bg),
             },

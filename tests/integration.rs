@@ -4143,3 +4143,123 @@ fi
     let ls_tree2 = git(&f.work, &["ls-tree", "--name-only", "origin/main"]);
     assert!(ls_tree2.contains("p3.txt") && !ls_tree2.contains("fail_slot_a.txt"), "{ls_tree2}");
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_exposes_read_only_merged_analysis_cache_base_and_post_land_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gate_cmd = r#"sh -c '
+set -eu
+test "$MQ_TRUST_TIER" = "speculative"
+test -n "$MQ_BASE_SHA"
+test -n "$MQ_HEAD_SHA"
+test -n "$MQ_ANALYSIS_CACHE_BASE_DIR"
+test -n "$MQ_ANALYSIS_CACHE_LOCAL_DIR"
+test ! -e "$MQ_ANALYSIS_CACHE_LOCAL_DIR"
+common_dir="$(git rev-parse --git-common-dir)"
+if [ -f "$MQ_ANALYSIS_CACHE_BASE_DIR/primed_sha" ]; then
+  printf "base-hit:%s\n" "$(cat "$MQ_ANALYSIS_CACHE_BASE_DIR/primed_sha")" > "$common_dir/ac_seen_${MQ_HEAD_SHA}.txt"
+else
+  test ! -e "$MQ_ANALYSIS_CACHE_BASE_DIR"
+  printf "base-cold\n" > "$common_dir/ac_seen_${MQ_HEAD_SHA}.txt"
+fi
+'"#;
+    let post_land_cmd = r#"sh -c '
+set -eu
+test "$MQ_TRUST_TIER" = "trusted_main"
+test "$MQ_TARGET_BRANCH" = "main"
+test -n "$MQ_LANDED_SHA"
+test -n "$MQ_ANALYSIS_CACHE_BASE_DIR"
+test -z "${MQ_ANALYSIS_CACHE_LOCAL_DIR:-}"
+test -f "$MQ_LANDED_JSON"
+mkdir -p "$MQ_ANALYSIS_CACHE_BASE_DIR"
+printf "%s\n" "$MQ_LANDED_SHA" > "$MQ_ANALYSIS_CACHE_BASE_DIR/primed_sha"
+'"#;
+    let post_land_async_cmd = r#"sh -c '
+set -eu
+test "$MQ_TRUST_TIER" = "trusted_main"
+test "$MQ_TARGET_BRANCH" = "main"
+test -n "$MQ_LANDED_SHA"
+test -n "$MQ_ANALYSIS_CACHE_BASE_DIR"
+test -z "${MQ_ANALYSIS_CACHE_LOCAL_DIR:-}"
+common_dir="$(git rev-parse --git-common-dir)"
+printf "%s|%s\n" "$MQ_LANDED_SHA" "$MQ_ANALYSIS_CACHE_BASE_DIR" > "$common_dir/post_land_async_seen.txt"
+'"#;
+    let cfg = format!(
+        "[queue]\nbatch_size = 1\nauto_drain = false\n[[gates]]\nname = \"verify\"\nrun = '''{gate_cmd}'''\n[hooks]\npost_land = '''{post_land_cmd}'''\npost_land_async = '''{post_land_async_cmd}'''\n"
+    );
+    let f = TestRepo::new(&cfg);
+
+    // Batch 1: before any prime, speculative gate must NOT create MQ_ANALYSIS_CACHE_BASE_DIR.
+    // After landing, post_land and post_land_async run as trusted_main with clean env.
+    let wt1 = f.mq_json(&["wt", "new", "ac-1"]);
+    let p1 = PathBuf::from(wt1["lease"]["path"].as_str().unwrap());
+    fs::write(p1.join("a.txt"), "one\n").unwrap();
+    git(&p1, &["add", "a.txt"]);
+    git(&p1, &["commit", "-m", "ac 1"]);
+    let _ = mq_in(&p1, &["--json", "submit"]);
+    let dr1 = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr1["landed"].as_array().unwrap().len(), 1, "dr1={dr1}");
+
+    let tip1 = git(&f.work, &["rev-parse", "origin/main"]);
+    let merged_ac_dir = f.work.join(".git/mq/analysis-cache/base/main");
+    assert_eq!(
+        fs::read_to_string(f.work.join(format!(".git/ac_seen_{tip1}.txt"))).unwrap().trim(),
+        "base-cold"
+    );
+    assert_eq!(
+        fs::read_to_string(merged_ac_dir.join("primed_sha")).unwrap().trim(),
+        tip1
+    );
+    let last_landed: Value =
+        serde_json::from_str(&fs::read_to_string(f.work.join(".git/mq/last_landed.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        fs::canonicalize(last_landed["analysis_cache_base_dir"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(&merged_ac_dir).unwrap()
+    );
+
+    // Wait briefly for detached post_land_async to write its marker.
+    let async_marker = f.work.join(".git/post_land_async_seen.txt");
+    for _ in 0..50 {
+        if async_marker.is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let async_contents = fs::read_to_string(&async_marker).expect("post_land_async did not run");
+    assert!(async_contents.starts_with(&format!("{tip1}|")), "{async_contents}");
+
+    // Lock merged base analysis-cache dir read-only (0555/0444) to prove speculative gates stay ro.
+    let mut ro_dir = fs::metadata(&merged_ac_dir).unwrap().permissions();
+    ro_dir.set_mode(0o555);
+    fs::set_permissions(&merged_ac_dir, ro_dir).unwrap();
+    let mut ro_file = fs::metadata(merged_ac_dir.join("primed_sha")).unwrap().permissions();
+    ro_file.set_mode(0o444);
+    fs::set_permissions(merged_ac_dir.join("primed_sha"), ro_file).unwrap();
+
+    // Batch 2: speculative gate reads tip1's primed merged base strictly read-only.
+    let wt2 = f.mq_json(&["wt", "new", "ac-2"]);
+    let p2 = PathBuf::from(wt2["lease"]["path"].as_str().unwrap());
+    fs::write(p2.join("b.txt"), "two\n").unwrap();
+    git(&p2, &["add", "b.txt"]);
+    git(&p2, &["commit", "-m", "ac 2"]);
+    let _ = mq_in(&p2, &["--json", "submit"]);
+    let dr2 = f.mq_json(&["drain", "--once"]);
+    let tip2 = git(&f.work, &["rev-parse", "origin/main"]);
+
+    // Restore permissions before assertions/tempdir cleanup.
+    let mut rw_dir = fs::metadata(&merged_ac_dir).unwrap().permissions();
+    rw_dir.set_mode(0o755);
+    fs::set_permissions(&merged_ac_dir, rw_dir).unwrap();
+    let mut rw_file = fs::metadata(merged_ac_dir.join("primed_sha")).unwrap().permissions();
+    rw_file.set_mode(0o644);
+    fs::set_permissions(merged_ac_dir.join("primed_sha"), rw_file).unwrap();
+
+    assert_eq!(dr2["landed"].as_array().unwrap().len(), 1, "dr2={dr2}");
+    assert_eq!(
+        fs::read_to_string(f.work.join(format!(".git/ac_seen_{tip2}.txt"))).unwrap().trim(),
+        format!("base-hit:{tip1}")
+    );
+}

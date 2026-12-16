@@ -29,8 +29,21 @@ pub fn run_hook(cmd: &str, cwd: &Path, env_key: &str, env_val: &str) -> Result<(
 
 /// Execute a configured shell hook with multiple environment variables.
 pub fn run_hook_envs(cmd: &str, cwd: &Path, envs: &[(&str, &str)]) -> Result<()> {
+    run_hook_envs_clean(cmd, cwd, envs, &[])
+}
+
+/// Execute a configured shell hook with explicit environment variables and removed inherited keys.
+pub fn run_hook_envs_clean(
+    cmd: &str,
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+) -> Result<()> {
     let mut command = shell_command(cmd);
     command.current_dir(cwd);
+    for k in remove_envs {
+        command.env_remove(k);
+    }
     for (k, v) in envs {
         command.env(k, v);
     }
@@ -43,13 +56,28 @@ pub fn run_hook_envs(cmd: &str, cwd: &Path, envs: &[(&str, &str)]) -> Result<()>
 
 /// Spawn a configured shell hook detached in the background (non-blocking, stdio redirected to null).
 pub fn spawn_hook_detached(cmd: &str, cwd: &Path, env_key: &str, env_val: &str) -> Result<()> {
+    spawn_hook_detached_envs_clean(cmd, cwd, &[(env_key, env_val)], &[])
+}
+
+/// Spawn a detached background shell hook with explicit environment variables and removed inherited keys.
+pub fn spawn_hook_detached_envs_clean(
+    cmd: &str,
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+) -> Result<()> {
     let mut command = shell_command(cmd);
     command
         .current_dir(cwd)
-        .env(env_key, env_val)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    for k in remove_envs {
+        command.env_remove(k);
+    }
+    for (k, v) in envs {
+        command.env(k, v);
+    }
     let _child = command.spawn()?;
     Ok(())
 }

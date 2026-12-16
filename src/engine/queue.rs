@@ -656,28 +656,45 @@ pub fn record_landed(
     }
     if !cfg.hooks.post_land.trim().is_empty() || !cfg.hooks.post_land_async.trim().is_empty() {
         let payload_path = paths.root.join("last_landed.json");
+        let base_ac_str = paths
+            .analysis_cache_base_dir_for(target_branch)
+            .display()
+            .to_string();
         let payload = serde_json::json!({
             "target_branch": target_branch,
             "sha": candidate_sha,
             "items": sub.iter().map(|i| &i.id).collect::<Vec<_>>(),
+            "analysis_cache_base_dir": &base_ac_str,
         });
         if let Ok(b) = serde_json::to_vec(&payload) {
             let _ = write_atomic(&payload_path, &b);
             let payload_str = payload_path.display().to_string();
+            let hook_envs = [
+                ("MQ_LANDED_JSON", payload_str.as_str()),
+                ("MQ_LANDED_SHA", candidate_sha),
+                ("MQ_TARGET_BRANCH", target_branch),
+                ("MQ_ANALYSIS_CACHE_BASE_DIR", base_ac_str.as_str()),
+                ("MQ_TRUST_TIER", "trusted_main"),
+            ];
+            let clear_envs = [
+                "MQ_BASE_SHA",
+                "MQ_HEAD_SHA",
+                "MQ_ANALYSIS_CACHE_LOCAL_DIR",
+            ];
             if !cfg.hooks.post_land.trim().is_empty() {
-                let _ = run_hook(
+                let _ = crate::engine::sync::run_hook_envs_clean(
                     &cfg.hooks.post_land,
                     repo.root(),
-                    "MQ_LANDED_JSON",
-                    &payload_str,
+                    &hook_envs,
+                    &clear_envs,
                 );
             }
             if !cfg.hooks.post_land_async.trim().is_empty() {
-                let _ = crate::engine::sync::spawn_hook_detached(
+                let _ = crate::engine::sync::spawn_hook_detached_envs_clean(
                     &cfg.hooks.post_land_async,
                     repo.root(),
-                    "MQ_LANDED_JSON",
-                    &payload_str,
+                    &hook_envs,
+                    &clear_envs,
                 );
             }
         }

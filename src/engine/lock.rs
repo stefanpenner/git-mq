@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Default number of per-candidate writable analysis-cache directories retained under
+/// `<git-common-dir>/mq/analysis-cache/candidates/`.
+pub const DEFAULT_MAX_ANALYSIS_CACHE_CANDIDATES: usize = 50;
+
 /// Standard filesystem paths under `<git-common-dir>/mq/`.
 #[derive(Debug, Clone)]
 pub struct MqPaths {
@@ -22,6 +26,7 @@ pub struct MqPaths {
     pub current_log: PathBuf,
     pub failures_dir: PathBuf,
     pub leases_dir: PathBuf,
+    pub analysis_cache_dir: PathBuf,
 }
 
 impl MqPaths {
@@ -30,6 +35,7 @@ impl MqPaths {
         let logs_dir = root.join("logs");
         let failures_dir = root.join("failures");
         let leases_dir = root.join("leases");
+        let analysis_cache_dir = root.join("analysis-cache");
         Self {
             state_file: root.join("state.json"),
             state_lock_file: root.join("state.lock"),
@@ -42,6 +48,7 @@ impl MqPaths {
             logs_dir,
             failures_dir,
             leases_dir,
+            analysis_cache_dir,
             root,
         }
     }
@@ -77,6 +84,69 @@ impl MqPaths {
 
     pub fn lease_path(&self, name: &str) -> PathBuf {
         self.leases_dir.join(format!("{name}.json"))
+    }
+
+    /// Target-branch-scoped shared analysis-cache base directory:
+    /// `<git-common-dir>/mq/analysis-cache/base/<sanitized_target_branch>`. Isolates distinct
+    /// target branches (e.g. `main` vs `release/v1`) into separate trust domains.
+    pub fn analysis_cache_base_dir_for(&self, target_branch: &str) -> PathBuf {
+        let safe: String = target_branch
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let leaf = if safe.is_empty() || safe == "." || safe == ".." {
+            "merged"
+        } else {
+            safe.as_str()
+        };
+        self.analysis_cache_dir.join("base").join(leaf)
+    }
+
+    /// Optional per-candidate writable upper analysis-cache directory, pruned automatically by
+    /// `prune_analysis_cache_candidates`: `<git-common-dir>/mq/analysis-cache/candidates/<sha>`.
+    pub fn analysis_cache_local_dir(&self, sha: &str) -> PathBuf {
+        self.analysis_cache_dir.join("candidates").join(sha)
+    }
+
+    /// Prune `<git-common-dir>/mq/analysis-cache/candidates/` to keep at most `max_keep` most
+    /// recently modified per-candidate directories. Never touches `analysis-cache/base/`.
+    pub fn prune_analysis_cache_candidates(&self, max_keep: usize) -> Result<usize> {
+        let candidates_dir = self.analysis_cache_dir.join("candidates");
+        if !candidates_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&candidates_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push((mtime, name, path));
+        }
+        if entries.len() <= max_keep {
+            return Ok(0);
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut removed = 0;
+        for (_, _, path) in entries.into_iter().skip(max_keep) {
+            if fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -224,5 +294,33 @@ mod tests {
         // Second probe confirms previous probe did not leave lock held.
         let guard2 = DrainLock::try_acquire(&paths).unwrap();
         assert!(guard2.is_some());
+    }
+
+    #[test]
+    fn analysis_cache_paths_isolate_base_from_candidates_and_prune_candidates() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MqPaths::from_common_dir(tmp.path());
+
+        let base_main = paths.analysis_cache_base_dir_for("main");
+        let base_rel = paths.analysis_cache_base_dir_for("release/v1");
+        assert_ne!(base_main, base_rel);
+        assert!(base_main.ends_with("analysis-cache/base/main"));
+        assert!(base_rel.ends_with("analysis-cache/base/release_v1"));
+
+        fs::create_dir_all(&base_main).unwrap();
+        fs::write(base_main.join("keep"), b"ok").unwrap();
+        for i in 1..=5 {
+            let dir = paths.analysis_cache_local_dir(&format!("sha_{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("delta"), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let removed = paths.prune_analysis_cache_candidates(2).unwrap();
+        assert_eq!(removed, 3);
+        assert!(!paths.analysis_cache_local_dir("sha_01").exists());
+        assert!(!paths.analysis_cache_local_dir("sha_03").exists());
+        assert!(paths.analysis_cache_local_dir("sha_04").is_dir());
+        assert!(paths.analysis_cache_local_dir("sha_05").is_dir());
+        assert!(base_main.join("keep").is_file(), "pruning candidates must never touch base/");
     }
 }

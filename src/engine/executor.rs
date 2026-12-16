@@ -17,6 +17,15 @@ pub enum TrustTier {
     TrustedMain,
 }
 
+impl TrustTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Speculative => "speculative",
+            Self::TrustedMain => "trusted_main",
+        }
+    }
+}
+
 /// Auditable execution metadata returned by a `GateExecutor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecAttestation {
@@ -42,6 +51,15 @@ pub struct ExecutorRequestV1 {
     pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_sha: Option<String>,
+    /// Target-branch-scoped shared analysis-cache base directory (strictly read-only under
+    /// `TrustTier::Speculative`; e.g. mounted read-only as `/dev/vdb` in Firecracker microVMs or
+    /// passed to Bazel via `--experimental_local_skycache_base_dir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_cache_base_dir: Option<String>,
+    /// Optional per-candidate writable analysis-cache upper directory (pruned automatically on
+    /// land; never created eagerly by `LocalShellExecutor`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_cache_local_dir: Option<String>,
     pub timeout_secs: u64,
     pub summary_env_key: String,
     pub summary_path: String,
@@ -110,7 +128,37 @@ impl GateExecutor for LocalShellExecutor {
             .env(&req.summary_env_key, &req.summary_path)
             .env("MQ_WORKERS", req.workers.to_string())
             .env("MQ_BATCH_ID", req.batch_number.to_string())
-            .env("MQ_VERIFY_MODE", &req.verify_mode);
+            .env("MQ_VERIFY_MODE", &req.verify_mode)
+            .env("MQ_TRUST_TIER", req.trust_tier.as_str());
+        if let Some(ref base_sha) = req.base_sha {
+            command.env("MQ_BASE_SHA", base_sha);
+        } else {
+            command.env_remove("MQ_BASE_SHA");
+        }
+        if let Some(ref head_sha) = req.candidate_sha {
+            command.env("MQ_HEAD_SHA", head_sha);
+        } else {
+            command.env_remove("MQ_HEAD_SHA");
+        }
+        if let Some(ref base_ac_dir) = req.analysis_cache_base_dir {
+            // LocalShellExecutor runs unsandboxed under the host UID (ac_write_blocked = false);
+            // skipping mkdir under Speculative avoids mutating read-only mounts/chmod a-w dirs,
+            // while Bazel enforces read-only reads via --experimental_local_skycache_base_dir and
+            // external sandboxes (`[executor] kind = "cmd"`, e.g. Firecracker ro /dev/vdb) enforce
+            // OS-level write blocking (`ac_write_blocked = true`).
+            if req.trust_tier == TrustTier::TrustedMain {
+                let _ = std::fs::create_dir_all(base_ac_dir);
+            }
+            command.env("MQ_ANALYSIS_CACHE_BASE_DIR", base_ac_dir);
+        } else {
+            command.env_remove("MQ_ANALYSIS_CACHE_BASE_DIR");
+        }
+        if let Some(ref local_ac_dir) = req.analysis_cache_local_dir {
+            // Do not create eagerly so pure read-only gates leave no empty directories behind.
+            command.env("MQ_ANALYSIS_CACHE_LOCAL_DIR", local_ac_dir);
+        } else {
+            command.env_remove("MQ_ANALYSIS_CACHE_LOCAL_DIR");
+        }
         if let Some(ref targets_file) = req.targets_file {
             command.env("MQ_VERIFY_TARGETS_FILE", targets_file);
         } else {
@@ -262,6 +310,8 @@ mod tests {
             worktree: dir.display().to_string(),
             base_sha: Some("base1".into()),
             candidate_sha: Some("cand2".into()),
+            analysis_cache_base_dir: None,
+            analysis_cache_local_dir: None,
             timeout_secs: 5,
             summary_env_key: "MQ_SUMMARY_JSON".into(),
             summary_path: summary_path.display().to_string(),
@@ -364,5 +414,44 @@ mod tests {
             .unwrap();
         assert!(to_out.timed_out);
         assert!(!summary_path.with_extension("proc.out").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_executor_exposes_analysis_cache_base_read_only_for_speculative() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary_path = dir.path().join("summary.json");
+        let base_ac_dir = dir.path().join("mq/analysis-cache/base/main");
+        let local_ac_dir = dir.path().join("mq/analysis-cache/candidates/cand2");
+
+        // Speculative gate must NOT create MQ_ANALYSIS_CACHE_BASE_DIR or MQ_ANALYSIS_CACHE_LOCAL_DIR.
+        let mut req = sample_req(dir.path(), &summary_path);
+        req.cmd = "printf '%s|%s|%s|%s|%s' \"$MQ_TRUST_TIER\" \"$MQ_BASE_SHA\" \"$MQ_HEAD_SHA\" \"$MQ_ANALYSIS_CACHE_BASE_DIR\" \"$MQ_ANALYSIS_CACHE_LOCAL_DIR\"".into();
+        req.analysis_cache_base_dir = Some(base_ac_dir.display().to_string());
+        req.analysis_cache_local_dir = Some(local_ac_dir.display().to_string());
+        req.trust_tier = TrustTier::Speculative;
+
+        let out = LocalShellExecutor.execute(&req).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!base_ac_dir.exists(), "speculative gate must not create read-only base analysis cache dir");
+        assert!(
+            !local_ac_dir.exists(),
+            "local upper analysis cache dir should be created lazily by Bazel only if used"
+        );
+        assert_eq!(
+            out.output,
+            format!(
+                "speculative|base1|cand2|{}|{}",
+                base_ac_dir.display(),
+                local_ac_dir.display()
+            )
+        );
+
+        // TrustedMain gate is allowed to create MQ_ANALYSIS_CACHE_BASE_DIR.
+        req.trust_tier = TrustTier::TrustedMain;
+        let out_trusted = LocalShellExecutor.execute(&req).unwrap();
+        assert_eq!(out_trusted.exit_code, Some(0));
+        assert!(base_ac_dir.is_dir());
+        assert!(out_trusted.output.starts_with("trusted_main|"));
     }
 }
