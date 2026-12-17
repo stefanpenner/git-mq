@@ -50,9 +50,30 @@ impl ImpactAnalyzer for BazelImpactAnalyzer {
         base_sha: &str,
         changes: &[(String, Vec<String>)],
     ) -> HashMap<String, ItemImpact> {
+        let rich: Vec<ImpactChange> = changes
+            .iter()
+            .map(|(id, paths)| ImpactChange {
+                id: id.clone(),
+                paths: paths.clone(),
+                file_changes: Vec::new(),
+            })
+            .collect();
+        self.analyze_batch_changes(worktree, base_sha, &rich)
+    }
+
+    fn analyze_batch_changes(
+        &self,
+        worktree: &Path,
+        base_sha: &str,
+        changes: &[ImpactChange],
+    ) -> HashMap<String, ItemImpact> {
         if changes.is_empty() {
             return HashMap::new();
         }
+        let pairs: Vec<(String, Vec<String>)> = changes
+            .iter()
+            .map(|c| (c.id.clone(), c.paths.clone()))
+            .collect();
         let use_delta = self.require_bazel_delta
             || (self.cfg.bazel_bin.is_none()
                 && std::env::var_os("GIT_MQ_NO_BAZEL_DELTA").as_deref()
@@ -63,7 +84,7 @@ impl ImpactAnalyzer for BazelImpactAnalyzer {
                     Ok(map) => return map,
                     Err(err) if self.require_bazel_delta => {
                         return barrier_all(
-                            changes,
+                            &pairs,
                             BarrierClass::ErrorOrTimeout,
                             format!("bazel-delta mq-impact failed: {err}"),
                         );
@@ -75,16 +96,16 @@ impl ImpactAnalyzer for BazelImpactAnalyzer {
                 }
             } else if self.require_bazel_delta {
                 return barrier_all(
-                    changes,
+                    &pairs,
                     BarrierClass::ErrorOrTimeout,
                     "bazel-delta binary not found on PATH",
                 );
             }
         }
-        match analyze_bazel_batch(&self.cfg, worktree, changes) {
+        match analyze_bazel_batch(&self.cfg, worktree, &pairs) {
             Ok(map) => map,
             Err(err) => barrier_all(
-                changes,
+                &pairs,
                 BarrierClass::ErrorOrTimeout,
                 format!("bazel impact query failed: {err}"),
             ),
@@ -93,21 +114,43 @@ impl ImpactAnalyzer for BazelImpactAnalyzer {
 }
 
 fn find_bazel_delta_bin() -> Option<String> {
-    if let Ok(explicit) = std::env::var("GIT_MQ_BAZEL_DELTA_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    let bin_name = if cfg!(windows) {
+        "bazel-delta.exe"
+    } else {
+        "bazel-delta"
+    };
+    for env_key in ["GIT_MQ_BAZEL_DELTA_BIN", "MQ_BAZEL_DELTA_BIN"] {
+        if let Ok(explicit) = std::env::var(env_key) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(if cfg!(windows) {
-            "bazel-delta.exe"
-        } else {
-            "bazel-delta"
-        });
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    // Prefer a sibling `bazel-delta` next to the running `git-mq` binary (e.g. `~/.cargo/bin/`),
+    // so agents with a stripped `PATH` still resolve `bazel-delta` reliably.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return Some(sibling.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for rel in [".cargo/bin", ".local/bin"] {
+            let candidate = std::path::PathBuf::from(&home).join(rel).join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -118,18 +161,12 @@ fn analyze_with_bazel_delta(
     cfg: &ImpactConfig,
     worktree: &Path,
     base_sha: &str,
-    changes: &[(String, Vec<String>)],
+    changes: &[ImpactChange],
 ) -> Result<HashMap<String, ItemImpact>> {
     let req = ImpactRequest {
         schema_version: 1,
         base_sha: base_sha.to_string(),
-        changes: changes
-            .iter()
-            .map(|(id, paths)| ImpactChange {
-                id: id.clone(),
-                paths: paths.clone(),
-            })
-            .collect(),
+        changes: changes.to_vec(),
     };
     let req_bytes = serde_json::to_vec(&req)?;
 
@@ -188,8 +225,8 @@ fn analyze_with_bazel_delta(
             resp.schema_version
         );
     }
-    for (id, _) in changes {
-        let entry = resp.results.entry(id.clone()).or_insert_with(|| {
+    for ch in changes {
+        let entry = resp.results.entry(ch.id.clone()).or_insert_with(|| {
             ItemImpact::barrier_with(
                 BarrierClass::ErrorOrTimeout,
                 "missing bazel-delta impact result",
@@ -938,7 +975,11 @@ JSON
             barrier_paths: vec!["custom/**".into()],
             ..Default::default()
         };
-        let changes = vec![("c1".into(), vec!["crates/vfs/src/new_file.rs".into()])];
+        let changes = vec![ImpactChange {
+            id: "c1".into(),
+            paths: vec!["crates/vfs/src/new_file.rs".into()],
+            file_changes: Vec::new(),
+        }];
         let res = analyze_with_bazel_delta(shim.to_str().unwrap(), &cfg, wt, "deadbeef", &changes)
             .unwrap();
         assert_eq!(res["c1"].mode, ImpactMode::Scoped);

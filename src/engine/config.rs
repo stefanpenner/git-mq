@@ -382,16 +382,42 @@ impl Default for WorktreesConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+fn default_pre_push_timeout_secs() -> u64 {
+    120
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HooksConfig {
     pub pre_submit: String,
+    /// Optional hook run after gates pass and before `atomic_push` (outside `state.lock`,
+    /// fail-open with `pre_push_timeout_secs`). Exports `MQ_CANDIDATE_SHA`, `MQ_BASE_SHA`,
+    /// `MQ_WORKTREE_PATH`, and `MQ_TARGET_BRANCH`. Useful for staging `SKR1` baselines before
+    /// `master` advances.
+    pub pre_push: String,
+    #[serde(default = "default_pre_push_timeout_secs")]
+    pub pre_push_timeout_secs: u64,
     pub post_land: String,
     /// Non-blocking `post_land` hook spawned detached (stdin/stdout/stderr null) so it never blocks the drainer.
     pub post_land_async: String,
     pub on_fail: String,
     pub on_prune: String,
     pub on_abandon: String,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            pre_submit: String::new(),
+            pre_push: String::new(),
+            pre_push_timeout_secs: default_pre_push_timeout_secs(),
+            post_land: String::new(),
+            post_land_async: String::new(),
+            on_fail: String::new(),
+            on_prune: String::new(),
+            on_abandon: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -651,6 +677,8 @@ max_retries = 3
         assert_eq!(minimal.worktrees.dir, ".worktrees");
         assert_eq!(minimal.worktrees.default_ttl_secs, 1800);
         assert!(minimal.worktrees.protect.is_empty());
+        assert!(minimal.hooks.pre_push.is_empty());
+        assert_eq!(minimal.hooks.pre_push_timeout_secs, 120);
         assert!(minimal.hooks.on_prune.is_empty());
         assert!(minimal.hooks.on_abandon.is_empty());
 
@@ -662,6 +690,8 @@ default_ttl_secs = 900
 protect = ["keep-me", ".agent-wt/pinned"]
 
 [hooks]
+pre_push = "bash rbe/stage_skr1.sh"
+pre_push_timeout_secs = 45
 on_prune = "echo pruned"
 on_abandon = "echo abandoned"
 "#,
@@ -670,6 +700,8 @@ on_abandon = "echo abandoned"
         assert_eq!(custom.worktrees.dir, ".agent-wt");
         assert_eq!(custom.worktrees.default_ttl_secs, 900);
         assert_eq!(custom.worktrees.protect, vec!["keep-me", ".agent-wt/pinned"]);
+        assert_eq!(custom.hooks.pre_push, "bash rbe/stage_skr1.sh");
+        assert_eq!(custom.hooks.pre_push_timeout_secs, 45);
         assert_eq!(custom.hooks.on_prune, "echo pruned");
         assert_eq!(custom.hooks.on_abandon, "echo abandoned");
     }

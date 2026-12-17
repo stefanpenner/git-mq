@@ -12,10 +12,18 @@ use crate::engine::proc::run_json_plugin;
 
 pub use crate::engine::bazel::extract_module_bazel_paths;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImpactFileChange {
+    pub status: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactChange {
     pub id: String,
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<ImpactFileChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +54,19 @@ pub trait ImpactAnalyzer: Send + Sync {
         base_sha: &str,
         changes: &[(String, Vec<String>)],
     ) -> HashMap<String, ItemImpact>;
+
+    fn analyze_batch_changes(
+        &self,
+        worktree: &Path,
+        base_sha: &str,
+        changes: &[ImpactChange],
+    ) -> HashMap<String, ItemImpact> {
+        let pairs: Vec<(String, Vec<String>)> = changes
+            .iter()
+            .map(|c| (c.id.clone(), c.paths.clone()))
+            .collect();
+        self.analyze_batch(worktree, base_sha, &pairs)
+    }
 }
 
 /// External JSON stdin/stdout `[impact] cmd` analyzer plugin.
@@ -170,6 +191,19 @@ pub fn analyze_batch(
     build_impact_analyzer(cfg).analyze_batch(worktree, base_sha, changes)
 }
 
+/// Analyze a batch of candidate changes carrying explicit Git statuses (`M`/`A`/`D`/`R`).
+pub fn analyze_batch_changes(
+    cfg: &ImpactConfig,
+    worktree: &Path,
+    base_sha: &str,
+    changes: &[ImpactChange],
+) -> HashMap<String, ItemImpact> {
+    if changes.is_empty() {
+        return HashMap::new();
+    }
+    build_impact_analyzer(cfg).analyze_batch_changes(worktree, base_sha, changes)
+}
+
 pub(crate) fn barrier_all(
     changes: &[(String, Vec<String>)],
     class: BarrierClass,
@@ -197,6 +231,7 @@ fn run_external_cmd(
             .map(|(id, paths)| ImpactChange {
                 id: id.clone(),
                 paths: paths.clone(),
+                file_changes: Vec::new(),
             })
             .collect(),
     };

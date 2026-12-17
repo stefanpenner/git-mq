@@ -16,7 +16,10 @@ use crate::engine::claim::reap_expired_owners_in_state;
 use crate::engine::config::{load_trusted_config, ImpactScheduleMode, MqConfig};
 use crate::engine::executor::{build_executor, GateExecutor, TrustTier};
 use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
-use crate::engine::impact::{analyze_batch, are_independent, BarrierClass, ImpactMode, ItemImpact};
+use crate::engine::impact::{
+    analyze_batch_changes, are_independent, BarrierClass, ImpactChange, ImpactFileChange,
+    ImpactMode, ItemImpact,
+};
 use crate::engine::lock::{DrainLock, MqPaths, DEFAULT_MAX_LOCAL_BLOB_SHAS};
 use crate::engine::metrics::now_unix;
 use crate::engine::queue::{cancel_in_state, quarantine_item, record_landed};
@@ -462,11 +465,15 @@ fn pre_analyze_impact(
     let mut pmap = HashMap::with_capacity(candidates.len());
     let mut changes = Vec::with_capacity(candidates.len());
     for it in candidates {
-        let paths_changed = item_changed_paths(repo, wt_path, base_sha, it);
+        let (paths_changed, file_changes) = item_changed_files(repo, wt_path, base_sha, it);
         pmap.insert(it.id.clone(), paths_changed.clone());
-        changes.push((it.id.clone(), paths_changed));
+        changes.push(ImpactChange {
+            id: it.id.clone(),
+            paths: paths_changed,
+            file_changes,
+        });
     }
-    let imap = analyze_batch(impact_cfg, wt_path, base_sha, &changes);
+    let imap = analyze_batch_changes(impact_cfg, wt_path, base_sha, &changes);
     (pre_start.elapsed().as_secs_f64(), pmap, imap)
 }
 
@@ -538,7 +545,7 @@ fn resolve_batch_impact(
     let mut impact_secs = pre_impact_secs;
     let mut pmap: HashMap<String, Vec<String>> = HashMap::with_capacity(batch_items.len());
     let mut imap: HashMap<String, ItemImpact> = HashMap::with_capacity(batch_items.len());
-    let mut missing_changes: Vec<(String, Vec<String>)> = Vec::new();
+    let mut missing_changes: Vec<ImpactChange> = Vec::new();
     let mut delta_start: Option<std::time::Instant> = None;
 
     for it in batch_items {
@@ -552,13 +559,17 @@ fn resolve_batch_impact(
                 delta_start = Some(std::time::Instant::now());
                 let _ = repo.prepare_warm_worktree(wt_path, base_sha, cfg.worktrees.backend);
             }
-            let paths_changed = item_changed_paths(repo, wt_path, base_sha, it);
+            let (paths_changed, file_changes) = item_changed_files(repo, wt_path, base_sha, it);
             pmap.insert(it.id.clone(), paths_changed.clone());
-            missing_changes.push((it.id.clone(), paths_changed));
+            missing_changes.push(ImpactChange {
+                id: it.id.clone(),
+                paths: paths_changed,
+                file_changes,
+            });
         }
     }
     if !missing_changes.is_empty() {
-        imap.extend(analyze_batch(impact_cfg, wt_path, base_sha, &missing_changes));
+        imap.extend(analyze_batch_changes(impact_cfg, wt_path, base_sha, &missing_changes));
     }
     if let Some(ds) = delta_start {
         impact_secs += ds.elapsed().as_secs_f64();
@@ -738,6 +749,24 @@ fn verify_and_land_sub_batch(
         return BatchCheck::Aborted;
     }
 
+    // Optional bounded, fail-open `pre_push` hook (runs outside `state.lock` after all gates pass
+    // and before `target_branch` advances; e.g., staging `SKR1` for `candidate_sha`).
+    if !trusted_cfg.hooks.pre_push.trim().is_empty() {
+        let wt_str = wt_path.display().to_string();
+        let timeout = trusted_cfg.hooks.pre_push_timeout_secs.max(1);
+        let _ = crate::engine::sync::run_hook_envs_bounded(
+            &trusted_cfg.hooks.pre_push,
+            repo.root(),
+            &[
+                ("MQ_CANDIDATE_SHA", candidate_sha.as_str()),
+                ("MQ_BASE_SHA", base_sha),
+                ("MQ_WORKTREE_PATH", wt_str.as_str()),
+                ("MQ_TARGET_BRANCH", target_branch),
+            ],
+            timeout,
+        );
+    }
+
     let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
     match repo.atomic_push_and_cleanup(
         wt_path,
@@ -875,29 +904,62 @@ fn fail_simple(reason: QuarantineReason, gate: &str, summary: String, base_sha: 
     })
 }
 
-fn item_changed_paths(repo: &GitRepo, wt_path: &std::path::Path, target_base_sha: &str, item: &QueueItem) -> Vec<String> {
-    if let Some(ref b) = item.base_sha {
-        if let Ok(p) = repo.changed_paths(wt_path, b, &item.sha) {
-            return p;
+fn parse_name_status_z(raw: &[u8]) -> (Vec<String>, Vec<ImpactFileChange>) {
+    let mut paths = Vec::new();
+    let mut changes = Vec::new();
+    let mut iter = raw.split(|&b| b == 0);
+    while let Some(st_bytes) = iter.next() {
+        if st_bytes.is_empty() {
+            continue;
+        }
+        let status = String::from_utf8_lossy(st_bytes).trim().to_string();
+        let Some(p_bytes) = iter.next() else {
+            break;
+        };
+        let path = String::from_utf8_lossy(p_bytes).to_string();
+        if !path.is_empty() {
+            paths.push(path.clone());
+            changes.push(ImpactFileChange { status, path });
         }
     }
-    let spec = format!("{target_base_sha}...{}", item.sha);
+    (paths, changes)
+}
+
+fn item_changed_files(
+    repo: &GitRepo,
+    wt_path: &std::path::Path,
+    target_base_sha: &str,
+    item: &QueueItem,
+) -> (Vec<String>, Vec<ImpactFileChange>) {
+    let spec = match item.base_sha.as_deref() {
+        Some(b) => format!("{b}..{}", item.sha),
+        None => format!("{target_base_sha}...{}", item.sha),
+    };
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(wt_path)
-        .args(["diff", "--name-only", &spec])
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            &spec,
+        ])
         .output();
     if let Ok(o) = out {
         if o.status.success() {
-            return String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
+            return parse_name_status_z(&o.stdout);
         }
     }
-    Vec::new()
+    // Fallback to plain path list without explicit statuses.
+    if let Some(ref b) = item.base_sha {
+        if let Ok(p) = repo.changed_paths(wt_path, b, &item.sha) {
+            return (p, Vec::new());
+        }
+    }
+    (Vec::new(), Vec::new())
 }
 
 fn summarize_batch_impact(
