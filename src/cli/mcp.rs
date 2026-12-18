@@ -130,7 +130,6 @@ fn tool_definitions() -> Value {
                     "no_preflight": { "type": "boolean" },
                     "drain": { "type": "boolean" },
                     "wait": { "type": "boolean" },
-                    "timeout_secs": { "type": "integer" },
                     "poll_ms": { "type": "integer" }
                 }
             }
@@ -287,7 +286,6 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
             let local_only = args.get("local_only").and_then(|v| v.as_bool()).unwrap_or(false);
             let force_drain = args.get("drain").and_then(|v| v.as_bool()).unwrap_or(false);
             let wait = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
-            let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64());
             let poll_ms = args.get("poll_ms").and_then(|v| v.as_u64()).unwrap_or(250);
             let res = submit_with_side_effects(
                 repo,
@@ -324,7 +322,6 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                     paths,
                     &res.item.id,
                     poll_ms,
-                    timeout_secs,
                     guard,
                     |_, _, _| {},
                 )? {
@@ -339,13 +336,6 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                             }
                         }
                         return Ok(serde_json::to_value(&*item)?);
-                    }
-                    WatchOutcome::TimedOut { id, next_action } => {
-                        return Ok(json!({
-                            "status": "timeout",
-                            "id": id,
-                            "next_action": next_action,
-                        }));
                     }
                 }
             }

@@ -520,7 +520,7 @@ run = "test -f '{}'"
     assert_eq!(dr_fail["quarantined"].as_array().unwrap(), &vec![Value::String(id1.clone())]);
 
     // Watch on quarantined item exits 1 and prints <=2 KB failure.json.
-    let (wcode, wout, _) = repo.mq(&["watch", &id1, "--timeout-secs", "2"]);
+    let (wcode, wout, _) = repo.mq(&["watch", &id1]);
     assert_eq!(wcode, 1);
     assert!(wout.trim().len() <= 2048);
 
@@ -530,7 +530,7 @@ run = "test -f '{}'"
     let dr_ok = repo.mq_json(&["drain", "--once"]);
     assert_eq!(dr_ok["landed"].as_array().unwrap(), &vec![Value::String(id1.clone())]);
 
-    let (wcode2, _, _) = repo.mq(&["watch", &id1, "--timeout-secs", "2"]);
+    let (wcode2, _, _) = repo.mq(&["watch", &id1]);
     assert_eq!(wcode2, 0);
 
     // Stats & status check.
@@ -2539,7 +2539,7 @@ run = "exit 0"
 }
 
 #[test]
-fn t34_submit_wait_lands_quarantines_defers_fixer_and_times_out() {
+fn t34_submit_wait_lands_quarantines_and_defers_fixer() {
     let tmp = TempDir::new().unwrap();
     let fixer_marker = tmp.path().join("fixer-ran");
     let cfg = format!(
@@ -2620,31 +2620,6 @@ on_fail = 'git mq fix --item "$MQ_ITEM_ID"'
         "on_fail fixer must defer to active `submit --wait` watcher"
     );
     assert!(!f.work.join(".git/mq/watchers").join(format!("{fail_id}.pid")).exists());
-
-    // 3. `submit --wait --timeout-secs 1` without drain: exits 2 with timeout JSON & id.
-    f.commit_branch("feat-timeout", &[("timeout.txt", "wait\n")]);
-    let out_to = bin_cmd()
-        .current_dir(&f.work)
-        .env("PATH", &test_path)
-        .args(["submit", "--branch", "feat-timeout", "--name", "to", "--wait", "--timeout-secs", "1", "--poll-ms", "25"])
-        .output()
-        .expect("spawn submit --wait timeout");
-    assert_eq!(
-        out_to.status.code(),
-        Some(2),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&out_to.stdout),
-        String::from_utf8_lossy(&out_to.stderr)
-    );
-    let to_json: Value =
-        serde_json::from_slice(&out_to.stdout).expect("single timeout JSON on stdout");
-    assert_eq!(to_json["status"], "timeout");
-    let to_id = to_json["id"].as_str().unwrap();
-    assert!(to_json["next_action"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("git mq watch {to_id}")));
-    assert!(!f.work.join(".git/mq/watchers").join(format!("{to_id}.pid")).exists());
 }
 
 #[test]
@@ -3449,7 +3424,7 @@ run = "test ! -f bad_parent.txt"
     let waiter = std::thread::spawn(move || {
         bin_cmd()
             .current_dir(&work)
-            .args(["--json", "watch", &cid, "--poll-ms", "50", "--timeout-secs", "30"])
+            .args(["--json", "watch", &cid, "--poll-ms", "50"])
             .output()
             .unwrap()
     });
@@ -3504,7 +3479,7 @@ run = "test ! -f bad_parent.txt"
     assert!(stderr.contains("never revived"), "{stderr}");
 
     // Bob's waiter is the actor that reaps Alice's expired failure.
-    let (code, stdout, _) = f.mq(&["--json", "watch", &c_id, "--poll-ms", "50", "--timeout-secs", "30"]);
+    let (code, stdout, _) = f.mq(&["--json", "watch", &c_id, "--poll-ms", "50"]);
     assert_eq!(code, 1, "{stdout}");
     let answer: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(answer["state"]["reason"], "cancelled");

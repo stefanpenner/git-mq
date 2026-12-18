@@ -103,11 +103,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             })?;
             Ok(0)
         }
-        Command::Watch {
-            id,
-            poll_ms,
-            timeout_secs,
-        } => cmd_watch(&repo, &paths, &id, poll_ms, timeout_secs, json),
+        Command::Watch { id, poll_ms } => cmd_watch(&repo, &paths, &id, poll_ms, json),
         Command::Pause => {
             let st = set_queue_paused(&repo, &paths, true)?;
             emit(
@@ -250,7 +246,6 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             paths,
             &item.id,
             args.poll_ms,
-            args.timeout_secs,
             json,
             guard,
         );
@@ -759,11 +754,10 @@ fn cmd_watch(
     paths: &MqPaths,
     id: &str,
     poll_ms: u64,
-    timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<i32> {
     let guard = WatchGuard::acquire(&paths.root, id);
-    wait_for_item(repo, paths, id, poll_ms, timeout_secs, json, guard)
+    wait_for_item(repo, paths, id, poll_ms, json, guard)
 }
 
 fn wait_for_item(
@@ -771,7 +765,6 @@ fn wait_for_item(
     paths: &MqPaths,
     id: &str,
     poll_ms: u64,
-    timeout_secs: Option<u64>,
     json: bool,
     watch_guard: WatchGuard,
 ) -> Result<i32> {
@@ -780,7 +773,6 @@ fn wait_for_item(
         paths,
         id,
         poll_ms,
-        timeout_secs,
         watch_guard,
         |by, owner_label, expires_at| {
             if !json {
@@ -816,19 +808,6 @@ fn wait_for_item(
                 })?;
             }
             Ok(1)
-        }
-        WatchOutcome::TimedOut { id, next_action } => {
-            let payload = serde_json::json!({
-                "status": "timeout",
-                "id": id,
-                "next_action": next_action,
-            });
-            if json {
-                println!("{}", serde_json::to_string(&payload)?);
-            } else {
-                eprintln!("watch timed out waiting for '{id}' (continue with: git mq watch {id})");
-            }
-            Ok(2)
         }
     }
 }

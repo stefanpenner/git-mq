@@ -20,17 +20,13 @@ use crate::engine::store::load_state;
 use crate::engine::sync::latest_target_sha;
 use crate::engine::wt;
 
-/// Outcome returned by `watch_item` once the watched queue item reaches a terminal state or times out.
+/// Outcome returned by `watch_item` once the watched queue item reaches a terminal state.
 #[derive(Debug, Clone)]
 pub enum WatchOutcome {
     Landed(Box<QueueItem>),
     Quarantined {
         item: Box<QueueItem>,
         failure_card_json: Option<String>,
-    },
-    TimedOut {
-        id: String,
-        next_action: String,
     },
 }
 
@@ -88,21 +84,19 @@ pub fn submit_with_side_effects(
     })
 }
 
-/// Wait for `id` until it lands, quarantines, or reaches `timeout_secs`, enforcing `StackOwnership.tla`
+/// Wait for `id` until it lands or quarantines, enforcing `StackOwnership.tla`
 /// liveness: periodically reaping expired upstream owners and waking auto-drain when unblocked.
 pub fn watch_item<F>(
     repo: &GitRepo,
     paths: &MqPaths,
     id: &str,
     poll_ms: u64,
-    timeout_secs: Option<u64>,
     _watch_guard: WatchGuard,
     mut on_blocked: F,
 ) -> Result<WatchOutcome>
 where
     F: FnMut(&str, &str, u64),
 {
-    let start = Instant::now();
     // A waiter is the actor that StackOwnership.tla's fairness relies on: while blocked it reaps
     // expired owners upstream and keeps a drain running once something is ready.
     let auto_drain = load_trusted_config(repo, None, None, None)
@@ -156,14 +150,6 @@ where
                     });
                 }
                 ItemState::Queued | ItemState::Testing => {}
-            }
-        }
-        if let Some(limit) = timeout_secs {
-            if start.elapsed() >= Duration::from_secs(limit) {
-                return Ok(WatchOutcome::TimedOut {
-                    id: id.to_string(),
-                    next_action: format!("Still in queue; continue watching with `git mq watch {id}`."),
-                });
             }
         }
         std::thread::sleep(Duration::from_millis(poll_ms.max(25)));

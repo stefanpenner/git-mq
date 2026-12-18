@@ -108,8 +108,6 @@ pub enum Command {
         id: String,
         #[arg(long, default_value_t = 250)]
         poll_ms: u64,
-        #[arg(long)]
-        timeout_secs: Option<u64>,
     },
     /// Pause queue draining without stopping submissions.
     Pause,
@@ -171,9 +169,6 @@ pub struct SubmitArgs {
     /// Block passively after enqueuing until the item lands (exit 0) or is quarantined (exit 1).
     #[arg(long, alias = "watch")]
     pub wait: bool,
-    /// Optional timeout in seconds when `--wait` is set.
-    #[arg(long)]
-    pub timeout_secs: Option<u64>,
     /// Poll interval in milliseconds when `--wait` is set.
     #[arg(long, default_value_t = 250)]
     pub poll_ms: u64,
