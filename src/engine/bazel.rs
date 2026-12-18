@@ -81,15 +81,19 @@ impl ImpactAnalyzer for BazelImpactAnalyzer {
         if use_delta {
             if let Some(delta_bin) = find_bazel_delta_bin() {
                 match analyze_with_bazel_delta(&delta_bin, &self.cfg, worktree, base_sha, changes) {
-                    Ok(map) => return map,
-                    Err(err) if self.require_bazel_delta => {
+                    DeltaOutcome::Ok(map) => return map,
+                    DeltaOutcome::TimedOut(msg) => {
+                        // Never pile a second `bazel query` onto the same server after a timeout.
+                        return barrier_all(&pairs, BarrierClass::ErrorOrTimeout, msg);
+                    }
+                    DeltaOutcome::Failed(err) if self.require_bazel_delta => {
                         return barrier_all(
                             &pairs,
                             BarrierClass::ErrorOrTimeout,
                             format!("bazel-delta mq-impact failed: {err}"),
                         );
                     }
-                    Err(_) => {
+                    DeltaOutcome::Failed(_) => {
                         // Fall back cleanly to built-in `bazel query` if an older `bazel-delta`
                         // binary lacks `mq-impact` or fails unexpectedly.
                     }
@@ -156,19 +160,28 @@ fn find_bazel_delta_bin() -> Option<String> {
     None
 }
 
+enum DeltaOutcome {
+    Ok(HashMap<String, ItemImpact>),
+    TimedOut(String),
+    Failed(String),
+}
+
 fn analyze_with_bazel_delta(
     delta_bin: &str,
     cfg: &ImpactConfig,
     worktree: &Path,
     base_sha: &str,
     changes: &[ImpactChange],
-) -> Result<HashMap<String, ItemImpact>> {
+) -> DeltaOutcome {
     let req = ImpactRequest {
         schema_version: 1,
         base_sha: base_sha.to_string(),
         changes: changes.to_vec(),
     };
-    let req_bytes = serde_json::to_vec(&req)?;
+    let req_bytes = match serde_json::to_vec(&req) {
+        Ok(b) => b,
+        Err(e) => return DeltaOutcome::Failed(format!("failed serializing request: {e}")),
+    };
 
     let mut cmd = Command::new(delta_bin);
     cmd.arg("mq-impact")
@@ -205,25 +218,35 @@ fn analyze_with_bazel_delta(
 
     let timeout = cfg.timeout_secs.max(1);
     let stem = std::env::temp_dir().join(format!("git-mq-bazel-delta-{}", std::process::id()));
-    let out = run_isolated(&mut cmd, &stem, Some(&req_bytes), timeout, false)
-        .with_context(|| format!("failed spawning '{delta_bin} mq-impact'"))?;
+    let out = match run_isolated(&mut cmd, &stem, Some(&req_bytes), timeout, false) {
+        Ok(o) => o,
+        Err(e) => {
+            return DeltaOutcome::Failed(format!("failed spawning '{delta_bin} mq-impact': {e}"));
+        }
+    };
     if out.timed_out {
-        bail!("bazel-delta mq-impact timed out after {timeout}s");
+        return DeltaOutcome::TimedOut(format!("bazel-delta mq-impact timed out after {timeout}s"));
     }
     if out.exit_code != Some(0) {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!(
+        return DeltaOutcome::Failed(format!(
             "bazel-delta mq-impact failed (exit {:?}): {err}",
             out.exit_code
-        );
+        ));
     }
-    let mut resp: ImpactResponse = serde_json::from_slice(&out.stdout)
-        .context("invalid JSON response from bazel-delta mq-impact")?;
+    let mut resp: ImpactResponse = match serde_json::from_slice(&out.stdout) {
+        Ok(r) => r,
+        Err(e) => {
+            return DeltaOutcome::Failed(format!(
+                "invalid JSON response from bazel-delta mq-impact: {e}"
+            ));
+        }
+    };
     if resp.schema_version != 1 {
-        bail!(
+        return DeltaOutcome::Failed(format!(
             "unsupported bazel-delta mq-impact schema_version {}",
             resp.schema_version
-        );
+        ));
     }
     for ch in changes {
         let entry = resp.results.entry(ch.id.clone()).or_insert_with(|| {
@@ -236,7 +259,7 @@ fn analyze_with_bazel_delta(
             entry.barrier_class = BarrierClass::Structural;
         }
     }
-    Ok(resp.results)
+    DeltaOutcome::Ok(resp.results)
 }
 
 /// Parse Bazel Build Event Protocol JSON lines for passed/failed test & build targets.
@@ -980,8 +1003,10 @@ JSON
             paths: vec!["crates/vfs/src/new_file.rs".into()],
             file_changes: Vec::new(),
         }];
-        let res = analyze_with_bazel_delta(shim.to_str().unwrap(), &cfg, wt, "deadbeef", &changes)
-            .unwrap();
+        let res = match analyze_with_bazel_delta(shim.to_str().unwrap(), &cfg, wt, "deadbeef", &changes) {
+            DeltaOutcome::Ok(map) => map,
+            DeltaOutcome::TimedOut(m) | DeltaOutcome::Failed(m) => panic!("unexpected outcome: {m}"),
+        };
         assert_eq!(res["c1"].mode, ImpactMode::Scoped);
         assert_eq!(
             res["c1"].verify,
@@ -993,5 +1018,51 @@ JSON
         assert!(recorded.contains("//site:smoke_test"));
         assert!(recorded.contains("//site:deploy"));
         assert!(recorded.contains("custom/**"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bazel_delta_timeout_sends_sigint_and_skips_second_bazel_query_pileup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        let sigint_marker = wt.join("got-sigint.txt");
+        let shim = wt.join("slow-bazel-delta.sh");
+        fs::write(
+            &shim,
+            format!(
+                r#"#!/bin/sh
+trap 'echo sigint > "{}"; exit 130' INT
+cat >/dev/null
+sleep 30
+"#,
+                sigint_marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&shim, perms).unwrap();
+
+        let cfg = ImpactConfig {
+            driver: Some("bazel".into()),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let changes = vec![ImpactChange {
+            id: "c1".into(),
+            paths: vec!["crates/a/src/lib.rs".into()],
+            file_changes: Vec::new(),
+        }];
+        let out = analyze_with_bazel_delta(shim.to_str().unwrap(), &cfg, wt, "deadbeef", &changes);
+        assert!(
+            matches!(out, DeltaOutcome::TimedOut(_)),
+            "expected TimedOut so caller skips duplicate analyze_bazel_batch pileup"
+        );
+        assert!(
+            sigint_marker.is_file(),
+            "kill_process_group must send SIGINT first so Bazel cancels server RPC cleanly"
+        );
     }
 }
