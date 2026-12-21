@@ -50,6 +50,8 @@ pub struct GateRunContext<'a> {
     pub trust_tier: TrustTier,
     /// Optional cancellation flag checked before retries and during gate execution.
     pub cancel: Option<&'a AtomicBool>,
+    /// Optional batch OTel tracer for recording gate stage spans & propagating `TRACEPARENT`.
+    pub otel_tracer: Option<&'a crate::engine::otel::BatchTracer>,
 }
 
 /// Terminal verdict of running a gate DAG.
@@ -310,6 +312,21 @@ fn run_single_gate(
     let mut attempts = 0u32;
     let mut last_attestation: Option<ExecAttestation> = None;
 
+    let mut gate_span = ctx.otel_tracer.map(|t| {
+        t.start_stage(
+            format!("gate:{}", gate.name),
+            vec![
+                ("git_mq.gate".into(), gate.name.clone()),
+                ("git_mq.verify_mode".into(), verify_mode.to_string()),
+                ("git_mq.executor".into(), executor.name().to_string()),
+            ],
+        )
+    });
+    let otel_env = gate_span
+        .as_ref()
+        .map(|s| s.child_env(ctx.candidate_sha))
+        .unwrap_or_default();
+
     for attempt in 1..=max_attempts {
         if ctx.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             break;
@@ -349,6 +366,7 @@ fn run_single_gate(
                 verify_targets: verify_targets.to_vec(),
                 changed_paths: ctx.changed_paths.to_vec(),
                 trust_tier: ctx.trust_tier,
+                otel_env: otel_env.clone(),
             },
             ctx.cancel,
         )?;
@@ -363,6 +381,15 @@ fn run_single_gate(
         last_attestation = exec_out.attestation;
 
         if !timed_out && last_code == Some(0) {
+            if let Some(sp) = gate_span.take() {
+                sp.finish(
+                    true,
+                    vec![
+                        ("git_mq.attempts".into(), attempts.to_string()),
+                        ("git_mq.exit_code".into(), "0".into()),
+                    ],
+                );
+            }
             let harvested = harvest_summary(&summary_path, gate.summary_format);
             return Ok(GateOutcome {
                 name: gate.name.clone(),
@@ -405,6 +432,22 @@ fn run_single_gate(
             continue;
         }
         break;
+    }
+
+    if let Some(sp) = gate_span.take() {
+        sp.finish(
+            false,
+            vec![
+                ("git_mq.attempts".into(), attempts.to_string()),
+                (
+                    "git_mq.exit_code".into(),
+                    last_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "none".into()),
+                ),
+                ("git_mq.timed_out".into(), timed_out.to_string()),
+            ],
+        );
     }
 
     let full_log = fs::read_to_string(&log_path).unwrap_or_default();
@@ -664,6 +707,7 @@ mod tests {
                 analysis_cache_local_dir: None,
                 trust_tier: TrustTier::Speculative,
                 cancel: None,
+                otel_tracer: None,
             },
             &crate::engine::executor::LocalShellExecutor,
         )

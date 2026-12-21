@@ -141,6 +141,7 @@ mod unix_tests {
                 verify_targets: targets,
                 changed_paths: Vec::new(),
                 trust_tier: TrustTier::Speculative,
+                otel_env: Vec::new(),
             })
             .unwrap();
 
@@ -354,6 +355,7 @@ mod unix_tests {
             verify_targets: Vec::new(),
             changed_paths: Vec::new(),
             trust_tier: TrustTier::Speculative,
+            otel_env: Vec::new(),
         })
         .unwrap();
 
@@ -749,6 +751,7 @@ summary_format = "bazel_bep"
                 verify_targets: Vec::new(),
                 changed_paths: Vec::new(),
                 trust_tier: TrustTier::Speculative,
+                otel_env: Vec::new(),
             })
             .unwrap_err();
         assert!(

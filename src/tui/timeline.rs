@@ -274,22 +274,9 @@ pub fn to_otlp_json(tl: &Timeline) -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
-/// Resolve an external trace viewer (`$MQ_TRACE_VIEWER` or `otel-explorer` on `PATH`).
+/// Resolve an external trace viewer (`$MQ_TRACE_VIEWER`, `otel-explorer`, or `ote` on `PATH`).
 pub fn resolve_trace_viewer() -> Option<String> {
-    if let Ok(v) = std::env::var("MQ_TRACE_VIEWER") {
-        let t = v.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join("otel-explorer");
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().into_owned());
-        }
-    }
-    None
+    crate::engine::otel::resolve_trace_viewer()
 }
 
 /// Export a batch's timeline to a temp OTLP JSON file for external viewers like `otel-explorer`.

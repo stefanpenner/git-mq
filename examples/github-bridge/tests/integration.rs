@@ -262,6 +262,7 @@ fn pure_reconcile_golden_invariant_stacking_and_fork_toctou() {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            traceparent: None,
         }],
         ..Default::default()
     };

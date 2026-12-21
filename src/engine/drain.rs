@@ -22,6 +22,7 @@ use crate::engine::git::{ApplyResult, GitRepo, PushOutcome};
 use crate::engine::impact::{analyze_batch, are_independent, BarrierClass, ImpactMode, ItemImpact};
 use crate::engine::lock::{DrainLock, MqPaths};
 use crate::engine::metrics::now_unix;
+use crate::engine::otel::{now_unix_nanos, BatchTracer};
 use crate::engine::queue::{cancel_in_state, quarantine_item, record_landed};
 use crate::engine::runner::{run_gates, DagVerdict, GateRunContext};
 use crate::engine::store::{load_state, update_state};
@@ -108,6 +109,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
     let mut pending_approval = false;
     let mut coalesced = false;
     let mut coalesce_slept_secs = 0.0f64;
+    let mut coalesce_window_ns: Option<(u128, u128)> = None;
     let mut max_logs = boot_cfg.queue.max_logs;
 
     let mut push_attempts = 0usize;
@@ -280,18 +282,48 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             }
             Phase1::Coalesce { wait_secs, eff_batch } => {
                 coalesced = true;
+                let c_start = now_unix_nanos();
                 coalesce_slept_secs +=
                     wait_coalesce(repo, paths, &target_branch, &base_sha, cfg.queue.batch_size, wait_secs, eff_batch);
+                let c_end = now_unix_nanos();
+                coalesce_window_ns = Some((
+                    coalesce_window_ns.map_or(c_start, |(s, _)| s),
+                    c_end,
+                ));
                 continue;
             }
             Phase1::Empty => break,
             Phase1::Batch { batch_number, batch_items } => (batch_number, batch_items),
         };
 
+        let item_traceparents: Vec<String> = batch_items
+            .iter()
+            .filter_map(|i| i.traceparent.clone())
+            .collect();
+        let batch_tracer = BatchTracer::start(
+            &paths.logs_dir,
+            batch_number,
+            repo.repo_name(),
+            &item_traceparents,
+        );
+        if let Some((cs, ce)) = coalesce_window_ns.take() {
+            batch_tracer.record_span(
+                "coalesce",
+                cs,
+                ce,
+                true,
+                vec![("git_mq.coalesce_secs".into(), format!("{coalesce_slept_secs:.2}"))],
+            );
+        }
+
         let mut stale_lease_hit = false;
         let allow_push = cfg.queue.push_policy != "approve" || opts.push;
         let mut quarantined_in_bisect: HashSet<String> = HashSet::new();
 
+        let impact_span = batch_tracer.start_stage(
+            "impact",
+            vec![("git_mq.batch_size".into(), batch_items.len().to_string())],
+        );
         let (impact_secs, item_paths_map, batch_impact_map) = resolve_batch_impact(
             repo,
             paths,
@@ -306,6 +338,13 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         );
         let (initial_verify_mode, initial_barrier_class, initial_targets_run) =
             summarize_batch_impact(&batch_items, cfg.impact.as_ref(), &batch_impact_map);
+        impact_span.finish(
+            true,
+            vec![
+                ("git_mq.verify_mode".into(), initial_verify_mode.to_string()),
+                ("git_mq.targets".into(), initial_targets_run.to_string()),
+            ],
+        );
         let bisect_lease_ctx = wt::build_lease_dep_context(
             paths,
             &load_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size).items,
@@ -345,6 +384,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
                     &mut cached_exec,
                     &mut spec_landed_ids,
                     &mut spec_verify_calls,
+                    &batch_tracer,
                 )
             },
             &mut |sub: &[QueueItem], fail: &BatchFailDetail| {
@@ -382,6 +422,15 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
             total_gate_retries,
             &mut total_quarantined,
         )?;
+        batch_tracer.finish(
+            outcome.quarantined.is_empty(),
+            vec![
+                ("git_mq.landed".into(), outcome.landed.len().to_string()),
+                ("git_mq.quarantined".into(), outcome.quarantined.len().to_string()),
+                ("git_mq.verify_calls".into(), outcome.verify_calls.to_string()),
+                ("git_mq.verify_mode".into(), initial_verify_mode.to_string()),
+            ],
+        );
         coalesce_slept_secs = 0.0;
 
         if stale_lease_hit {
@@ -585,6 +634,7 @@ fn verify_and_land_sub_batch(
     cached_exec: &mut Option<(String, MqConfig, Box<dyn GateExecutor>)>,
     spec_landed_ids: &mut Vec<String>,
     spec_verify_calls: &mut usize,
+    batch_tracer: &BatchTracer,
 ) -> BatchCheck<BatchFailDetail> {
     let dep_snapshot = load_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size);
     let lease_ctx = wt::build_lease_dep_context(paths, &dep_snapshot.items);
@@ -615,15 +665,23 @@ fn verify_and_land_sub_batch(
         return fail_simple(QuarantineReason::Unknown, "executor", "missing executor cache".into(), base_sha);
     };
 
+    let prep_span = batch_tracer.start_stage("prepare_worktree", Vec::new());
     if let Err(e) = repo.prepare_warm_worktree(wt_path, base_sha, trusted_cfg.worktrees.backend) {
+        prep_span.finish(false, vec![("error".into(), e.to_string())]);
         return fail_simple(QuarantineReason::Unknown, "worktree", e.to_string(), base_sha);
     }
+    prep_span.finish(true, Vec::new());
 
+    let apply_span = batch_tracer.start_stage(
+        "apply_commits",
+        vec![("git_mq.items".into(), sub.len().to_string())],
+    );
     let mut candidate_sha = base_sha.clone();
     for item in sub {
         match repo.apply_item(wt_path, &item.sha, item.base_sha.as_deref(), &trusted_cfg.queue.strategy) {
             Ok(ApplyResult::Applied { head_sha, .. }) => candidate_sha = head_sha,
             Ok(ApplyResult::Conflict { files, stderr }) => {
+                apply_span.finish(false, vec![("git_mq.conflict".into(), "true".into())]);
                 if sub.len() == 1 {
                     quarantined_in_bisect.insert(item.id.clone());
                 }
@@ -646,9 +704,13 @@ fn verify_and_land_sub_batch(
                     passed_targets: Vec::new(),
                 });
             }
-            Err(e) => return fail_simple(QuarantineReason::RebaseConflict, "rebase", e.to_string(), base_sha),
+            Err(e) => {
+                apply_span.finish(false, vec![("error".into(), e.to_string())]);
+                return fail_simple(QuarantineReason::RebaseConflict, "rebase", e.to_string(), base_sha);
+            }
         }
     }
+    apply_span.finish(true, vec![("git_mq.candidate_sha".into(), candidate_sha.clone())]);
 
     // Launch 2-slot speculative lookahead (Slot B) while Slot A runs gates on `candidate_sha`.
     // RAII `SpecSlotHandle::drop` cancels and joins Slot B on any failure/early return so
@@ -691,6 +753,7 @@ fn verify_and_land_sub_batch(
             analysis_cache_local_dir: Some(&analysis_cache_local_dir),
             trust_tier: TrustTier::Speculative,
             cancel: None,
+            otel_tracer: Some(batch_tracer),
         },
         executor.as_ref(),
     ) {
@@ -744,6 +807,10 @@ fn verify_and_land_sub_batch(
         return BatchCheck::Aborted;
     }
 
+    let push_span = batch_tracer.start_stage(
+        "push",
+        vec![("git_mq.candidate_sha".into(), candidate_sha.clone())],
+    );
     let del_refs: Vec<String> = sub.iter().map(|i| i.ref_name.clone()).collect();
     match repo.atomic_push_and_cleanup(
         wt_path,
@@ -755,6 +822,7 @@ fn verify_and_land_sub_batch(
         trusted_cfg.queue.sync_queue_refs(),
     ) {
         Ok(PushOutcome::Pushed) => {
+            push_span.finish(true, Vec::new());
             let _ = update_state(paths, repo, target_branch, &candidate_sha, cfg.queue.batch_size, |state| {
                 record_landed(repo, paths, trusted_cfg, target_branch, batch_number, sub, &candidate_sha, dag.total_secs, state);
                 Ok(())
@@ -784,10 +852,14 @@ fn verify_and_land_sub_batch(
             BatchCheck::PassedAndLanded
         }
         Ok(PushOutcome::StaleLease(_)) => {
+            push_span.finish(false, vec![("git_mq.stale_lease".into(), "true".into())]);
             *stale_lease_hit = true;
             BatchCheck::Aborted
         }
-        Err(e) => fail_simple(QuarantineReason::Unknown, "push", e.to_string(), base_sha),
+        Err(e) => {
+            push_span.finish(false, vec![("error".into(), e.to_string())]);
+            fail_simple(QuarantineReason::Unknown, "push", e.to_string(), base_sha)
+        }
     }
 }
 
@@ -1200,6 +1272,7 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
                 owner: None,
                 owner_expires_at: None,
                 owner_transfers: 0,
+                traceparent: None,
             });
         }
     }
@@ -1397,6 +1470,7 @@ fn spawn_speculative_slot_b(
                 analysis_cache_local_dir: Some(&spec_ac_local_dir),
                 trust_tier: TrustTier::Speculative,
                 cancel: Some(&cancel_bg),
+                otel_tracer: None,
             },
             executor.as_ref(),
         )

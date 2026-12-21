@@ -772,6 +772,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            traceparent: None,
         }
     }
 

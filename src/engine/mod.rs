@@ -10,6 +10,7 @@ pub mod hook;
 pub mod impact;
 pub mod lock;
 pub mod metrics;
+pub mod otel;
 pub mod proc;
 pub mod queue;
 pub mod runner;

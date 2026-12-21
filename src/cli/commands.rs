@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::fs;
-use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs, WtAction};
+use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs, TraceArgs, WtAction};
 use crate::core::failure::CARD_KIND_ABANDONED_WORKTREE;
 use crate::core::state::Priority;
 use crate::engine::app::{
@@ -132,6 +132,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             emit(&val, json, || format_impact_human(&val))?;
             Ok(0)
         }
+        Command::Trace(args) => cmd_trace(&paths, args, json),
         Command::Hook { action } => cmd_hook(&repo, &paths, action, json),
         Command::Worktree { action } => cmd_wt(&repo, &paths, action, json),
         Command::Mcp => {
@@ -1118,4 +1119,184 @@ fn format_impact_human(val: &serde_json::Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn cmd_trace(paths: &MqPaths, args: TraceArgs, json: bool) -> Result<i32> {
+    use crate::engine::otel::{
+        collect_batch_trace_files, collect_recent_trace_files, list_traced_batches,
+        prev_traced_batch, primary_diff_trace_file, resolve_trace_viewer,
+    };
+
+    let viewer = resolve_trace_viewer();
+
+    // Mode 1: Semantic diff between two batches (`git mq trace 1980 --diff 1975` or `--diff 0` for prev).
+    if let Some(other) = args.diff {
+        let after_b = match args.batch {
+            Some(b) => b,
+            None => list_traced_batches(paths)
+                .last()
+                .copied()
+                .ok_or_else(|| anyhow!("no batch traces found in {}", paths.logs_dir.display()))?,
+        };
+        let before_b = if other == 0 {
+            prev_traced_batch(paths, after_b)
+                .ok_or_else(|| anyhow!("no traced batch earlier than batch #{after_b}"))?
+        } else {
+            other
+        };
+        let before_f = primary_diff_trace_file(paths, before_b)
+            .ok_or_else(|| anyhow!("no trace files found for batch #{before_b}"))?;
+        let after_f = primary_diff_trace_file(paths, after_b)
+            .ok_or_else(|| anyhow!("no trace files found for batch #{after_b}"))?;
+
+        if args.files {
+            println!("{}", before_f.display());
+            println!("{}", after_f.display());
+            return Ok(0);
+        }
+        if args.open {
+            let v = viewer.ok_or_else(|| {
+                anyhow!("no trace viewer found (install otel-explorer/ote or set $MQ_TRACE_VIEWER)")
+            })?;
+            return launch_viewer_cli(
+                &v,
+                &[
+                    "diff".into(),
+                    before_f.to_string_lossy().into_owned(),
+                    after_f.to_string_lossy().into_owned(),
+                ],
+            );
+        }
+        if json {
+            if let Some(ref v) = viewer {
+                let out = std::process::Command::new(v)
+                    .args([
+                        "diff",
+                        &before_f.to_string_lossy(),
+                        &after_f.to_string_lossy(),
+                        "--output=json",
+                    ])
+                    .output()?;
+                if out.status.success() {
+                    print!("{}", String::from_utf8_lossy(&out.stdout));
+                    return Ok(0);
+                }
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "before_batch": before_b,
+                    "after_batch": after_b,
+                    "before_file": before_f.display().to_string(),
+                    "after_file": after_f.display().to_string(),
+                    "viewer": viewer,
+                })
+            );
+            return Ok(0);
+        }
+        println!(
+            "diff batch #{before_b} -> batch #{after_b}:\n  before: {}\n  after : {}",
+            before_f.display(),
+            after_f.display()
+        );
+        if let Some(v) = viewer {
+            println!("  open  : {v} diff {} {}", before_f.display(), after_f.display());
+        }
+        return Ok(0);
+    }
+
+    // Mode 2: Multi-batch timeline (`--last N`) or single batch (explicit or latest).
+    let (batches, files) = if let Some(n) = args.last {
+        collect_recent_trace_files(paths, n)
+    } else {
+        let bn = match args.batch {
+            Some(b) => b,
+            None => list_traced_batches(paths)
+                .last()
+                .copied()
+                .ok_or_else(|| anyhow!("no batch traces found in {}", paths.logs_dir.display()))?,
+        };
+        (vec![bn], collect_batch_trace_files(paths, bn))
+    };
+
+    if files.is_empty() {
+        bail!(
+            "no trace files found for batch(es) {:?} in {}",
+            batches,
+            paths.logs_dir.display()
+        );
+    }
+
+    let file_strs: Vec<String> = files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
+    if args.files {
+        for f in &file_strs {
+            println!("{f}");
+        }
+        return Ok(0);
+    }
+
+    if args.open {
+        let v = viewer.ok_or_else(|| {
+            anyhow!("no trace viewer found (install otel-explorer/ote or set $MQ_TRACE_VIEWER)")
+        })?;
+        return launch_viewer_cli(&v, &file_strs);
+    }
+
+    if json {
+        if let Some(ref v) = viewer {
+            let mut cmd_args = file_strs.clone();
+            cmd_args.push("--no-tui".into());
+            cmd_args.push("--output=json".into());
+            let out = std::process::Command::new(v).args(&cmd_args).output()?;
+            if out.status.success() {
+                print!("{}", String::from_utf8_lossy(&out.stdout));
+                return Ok(0);
+            }
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "batches": batches,
+                "files": file_strs,
+                "viewer": viewer,
+            })
+        );
+        return Ok(0);
+    }
+
+    println!("trace batch(es) {:?} ({} file(s)):", batches, file_strs.len());
+    for f in &file_strs {
+        println!("  {f}");
+    }
+    if let Some(v) = viewer {
+        println!("  open: {v} {}", file_strs.join(" "));
+    }
+    Ok(0)
+}
+
+fn launch_viewer_cli(viewer: &str, args: &[String]) -> Result<i32> {
+    if let Ok(block) = std::env::var("REX_BLOCK") {
+        let mut rex_args = vec![
+            "split".to_string(),
+            "-b".into(),
+            block,
+            "--split=below".into(),
+            "--".into(),
+            viewer.to_string(),
+        ];
+        rex_args.extend(args.iter().cloned());
+        std::process::Command::new("rex")
+            .args(&rex_args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        return Ok(0);
+    }
+    let status = std::process::Command::new(viewer).args(args).status()?;
+    Ok(status.code().unwrap_or(1))
 }

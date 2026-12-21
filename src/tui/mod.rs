@@ -2103,6 +2103,14 @@ fn run_loop(
                                         let msg = open_external_trace_viewer(&app, paths, terminal);
                                         app.set_toast(polish::ToastKind::Info, msg);
                                     }
+                                    KeyCode::Char('T') => {
+                                        let msg = open_recent_timeline_viewer(paths, terminal);
+                                        app.set_toast(polish::ToastKind::Info, msg);
+                                    }
+                                    KeyCode::Char('V') => {
+                                        let msg = open_diff_trace_viewer(&app, paths, terminal);
+                                        app.set_toast(polish::ToastKind::Info, msg);
+                                    }
                                     KeyCode::Char('s') if app.overlay == OverlayMode::Timeline => {
                                         app.timeline_sort_by_dur = !app.timeline_sort_by_dur;
                                     }
@@ -2506,33 +2514,111 @@ fn pop_out_rex_pane(
     "No verification log for this selection".into()
 }
 
-/// Launch an external trace viewer (`$MQ_TRACE_VIEWER` or `otel-explorer`) on the batch's
-/// exported OTLP JSON via `rex split` (when in Rex) or terminal suspend-and-resume.
+/// Launch an external trace viewer (`$MQ_TRACE_VIEWER`, `otel-explorer`, or `ote`) on all
+/// trace files for the selected batch (`batch-<N>.otlp.json`, child OTLP drops in
+/// `batch-<N>.traces/*`, and Bazel `batch-<N>-*-profile.gz`), via `rex split` when in Rex or
+/// terminal suspend-and-resume outside Rex.
 fn open_external_trace_viewer(
     app: &AppState,
     paths: &MqPaths,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> String {
-    let Some(viewer) = timeline::resolve_trace_viewer() else {
-        return "No trace viewer found (install otel-explorer or set $MQ_TRACE_VIEWER)".into();
+    let Some(viewer) = crate::engine::otel::resolve_trace_viewer() else {
+        return "No trace viewer found (install otel-explorer/ote or set $MQ_TRACE_VIEWER)".into();
     };
     let bn = app.batch_number();
     if bn == 0 {
         return "No batch trace available yet".into();
     }
-    let Some(otlp_path) = timeline::export_batch_otlp(paths, bn) else {
-        return format!("No profile/BEP trace found for batch #{bn}");
+    let mut files = crate::engine::otel::collect_batch_trace_files(paths, bn);
+    if files.is_empty() {
+        if let Some(fallback) = timeline::export_batch_otlp(paths, bn) {
+            files.push(fallback);
+        } else {
+            return format!("No profile/BEP trace found for batch #{bn}");
+        }
+    }
+    let args: Vec<String> = files
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    launch_external_viewer(&viewer, &args, &format!("batch #{bn}"), terminal)
+}
+
+/// Launch `otel-explorer` across the last 20 traced batches for a multi-batch MQ timeline.
+fn open_recent_timeline_viewer(
+    paths: &MqPaths,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> String {
+    let Some(viewer) = crate::engine::otel::resolve_trace_viewer() else {
+        return "No trace viewer found (install otel-explorer/ote or set $MQ_TRACE_VIEWER)".into();
     };
-    let otlp_s = otlp_path.to_string_lossy().into_owned();
+    let (batches, files) = crate::engine::otel::collect_recent_trace_files(paths, 20);
+    if files.is_empty() {
+        return "No batch traces found yet".into();
+    }
+    let args: Vec<String> = files
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let label = format!("last {} batches", batches.len());
+    launch_external_viewer(&viewer, &args, &label, terminal)
+}
+
+/// Launch `otel-explorer diff` comparing the selected batch against the previous traced batch.
+fn open_diff_trace_viewer(
+    app: &AppState,
+    paths: &MqPaths,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> String {
+    let Some(viewer) = crate::engine::otel::resolve_trace_viewer() else {
+        return "No trace viewer found (install otel-explorer/ote or set $MQ_TRACE_VIEWER)".into();
+    };
+    let bn = app.batch_number();
+    if bn == 0 {
+        return "No batch trace available yet".into();
+    }
+    let Some(prev) = crate::engine::otel::prev_traced_batch(paths, bn) else {
+        return format!("No earlier traced batch to diff against batch #{bn}");
+    };
+    let Some(before_f) = crate::engine::otel::primary_diff_trace_file(paths, prev) else {
+        return format!("No trace file found for batch #{prev}");
+    };
+    let Some(after_f) = crate::engine::otel::primary_diff_trace_file(paths, bn) else {
+        return format!("No trace file found for batch #{bn}");
+    };
+    let args = vec![
+        "diff".to_string(),
+        before_f.to_string_lossy().into_owned(),
+        after_f.to_string_lossy().into_owned(),
+    ];
+    launch_external_viewer(&viewer, &args, &format!("diff #{prev} -> #{bn}"), terminal)
+}
+
+fn launch_external_viewer(
+    viewer: &str,
+    viewer_args: &[String],
+    label: &str,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> String {
     if let Ok(block) = std::env::var("REX_BLOCK") {
+        let mut rex_args = vec![
+            "split".to_string(),
+            "-b".into(),
+            block,
+            "--split=below".into(),
+            "--".into(),
+            viewer.to_string(),
+        ];
+        rex_args.extend(viewer_args.iter().cloned());
         return match std::process::Command::new("rex")
-            .args(["split", "-b", &block, "--split=below", "--", &viewer, &otlp_s])
+            .args(&rex_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
         {
-            Ok(_) => format!("Opened batch #{bn} in {viewer} (Rex split)"),
+            Ok(_) => format!("Opened {label} in {viewer} (Rex split)"),
             Err(e) => format!("rex split failed: {e}"),
         };
     }
@@ -2540,12 +2626,12 @@ fn open_external_trace_viewer(
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), MOUSE_OFF, LeaveAlternateScreen);
     let _ = terminal.show_cursor();
-    let status = std::process::Command::new(&viewer).arg(&otlp_s).status();
+    let status = std::process::Command::new(viewer).args(viewer_args).status();
     let _ = enable_raw_mode();
     let _ = execute!(terminal.backend_mut(), EnterAlternateScreen, MOUSE_ON);
     let _ = terminal.clear();
     match status {
-        Ok(_) => format!("Closed {viewer} for batch #{bn}"),
+        Ok(_) => format!("Closed {viewer} for {label}"),
         Err(e) => format!("failed to launch {viewer}: {e}"),
     }
 }

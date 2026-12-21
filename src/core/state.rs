@@ -160,6 +160,9 @@ pub struct QueueItem {
     /// Live hand-offs so far (bounded: `MaxTransfers` in `formal/tla/ClaimLease.tla`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub owner_transfers: u32,
+    /// Optional W3C `TRACEPARENT` captured at submit time to link the caller's trace into the batch trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -595,6 +598,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            traceparent: None,
         }
     }
 

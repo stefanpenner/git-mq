@@ -4238,3 +4238,83 @@ printf "%s|%s\n" "$MQ_LANDED_SHA" "$MQ_ANALYSIS_CACHE_BASE_DIR" > "$common_dir/p
         format!("base-hit:{tip1}")
     );
 }
+
+#[test]
+fn t48_otel_batch_trace_propagates_traceparent_and_spools_child_otlp() {
+    let mq_toml = r#"[queue]
+batch_size = 4
+push_policy = "auto"
+
+[[gates]]
+name = "verify"
+run = "python3 child_gate.py"
+"#;
+    let f = TestRepo::new(mq_toml);
+    let gate_py = r#"import json, os, urllib.request
+tp = os.environ["TRACEPARENT"]
+ep = os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"]
+parts = tp.split("-")
+assert len(parts) == 4 and parts[0] == "00", tp
+assert "git_mq.batch=" in os.environ["OTEL_RESOURCE_ATTRIBUTES"]
+payload = json.dumps({
+  "resourceSpans": [{
+    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "child-gate"}}]},
+    "scopeSpans": [{"scope": {"name": "child"}, "spans": [{
+      "traceId": parts[1],
+      "spanId": "1111222233334444",
+      "parentSpanId": parts[2],
+      "name": "child-check",
+      "kind": 1,
+      "startTimeUnixNano": "1700000000000000000",
+      "endTimeUnixNano": "1700000001000000000",
+      "status": {"code": 1}
+    }]}]
+  }]
+}).encode()
+req = urllib.request.Request(ep + "/v1/traces", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+with urllib.request.urlopen(req, timeout=5) as r:
+    assert r.status == 200
+"#;
+    fs::write(f.work.join("child_gate.py"), gate_py).unwrap();
+    git(&f.work, &["add", "child_gate.py"]);
+    git(&f.work, &["commit", "-m", "add child gate"]);
+    git(&f.work, &["push", "origin", "main"]);
+
+    let wt = f.mq_json(&["wt", "new", "otel-e2e"]);
+    let p = PathBuf::from(wt["lease"]["path"].as_str().unwrap());
+    fs::write(p.join("otel.txt"), "hello\n").unwrap();
+    git(&p, &["add", "otel.txt"]);
+    git(&p, &["commit", "-m", "otel e2e"]);
+
+    // Submit with an incoming W3C TRACEPARENT to verify span-link propagation.
+    let parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let sub_out = bin_cmd()
+        .current_dir(&p)
+        .env("TRACEPARENT", parent_tp)
+        .args(["--json", "submit"])
+        .output()
+        .unwrap();
+    assert!(sub_out.status.success(), "submit failed: {:?}", sub_out);
+
+    let dr = f.mq_json(&["drain", "--once"]);
+    assert_eq!(dr["landed"].as_array().unwrap().len(), 1, "dr={dr}");
+
+    let (code, files_out, err) = mq_in(&f.work, &["trace", "1", "--files"]);
+    assert_eq!(code, 0, "git mq trace --files failed: {err}");
+    let files: Vec<&str> = files_out.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(files.len(), 2, "expected envelope + spooled child OTLP: {files:?}");
+    assert!(files[0].ends_with("batch-1.otlp.json"), "files={files:?}");
+    assert!(files[1].contains("batch-1.traces"), "files={files:?}");
+
+    let env_doc: Value = serde_json::from_str(&fs::read_to_string(files[0]).unwrap()).unwrap();
+    let spans = env_doc["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap();
+    assert_eq!(spans[0]["name"], "MQ Batch");
+    assert_eq!(spans[0]["links"][0]["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    let gate_span = spans.iter().find(|s| s["name"] == "gate:verify").expect("gate:verify span");
+
+    let child_doc: Value = serde_json::from_str(&fs::read_to_string(files[1]).unwrap()).unwrap();
+    let child_span = &child_doc["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(child_span["name"], "child-check");
+    assert_eq!(child_span["traceId"], gate_span["traceId"]);
+    assert_eq!(child_span["parentSpanId"], gate_span["spanId"]);
+}

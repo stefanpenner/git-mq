@@ -122,6 +122,8 @@ pub enum Command {
         #[arg(long)]
         local_only: bool,
     },
+    /// Inspect, diff, or open batch OTel + Bazel traces in `otel-explorer` (`ote`).
+    Trace(TraceArgs),
     /// Manage the single-writer pre-push guard hook.
     Hook {
         #[command(subcommand)]
@@ -172,6 +174,24 @@ pub struct SubmitArgs {
     /// Poll interval in milliseconds when `--wait` is set.
     #[arg(long, default_value_t = 250)]
     pub poll_ms: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct TraceArgs {
+    /// Batch number to inspect (defaults to latest traced batch).
+    pub batch: Option<u64>,
+    /// Collect trace files across the last N traced batches (multi-batch timeline).
+    #[arg(long)]
+    pub last: Option<usize>,
+    /// Diff against another batch number (e.g. `git mq trace 1980 --diff 1975`, or `--diff` with 0 to diff vs previous batch).
+    #[arg(long)]
+    pub diff: Option<u64>,
+    /// Open in `otel-explorer` / `$MQ_TRACE_VIEWER` (uses `rex split` inside Rex, interactive TUI outside).
+    #[arg(long)]
+    pub open: bool,
+    /// Print resolved trace file paths, one per line.
+    #[arg(long)]
+    pub files: bool,
 }
 
 #[derive(Debug, Args)]

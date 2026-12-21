@@ -73,6 +73,9 @@ pub struct ExecutorRequestV1 {
     #[serde(default)]
     pub changed_paths: Vec<String>,
     pub trust_tier: TrustTier,
+    /// Idiomatic W3C/OTel env vars (`TRACEPARENT`, `TRACESTATE`, `OTEL_EXPORTER_OTLP_*`, `OTEL_RESOURCE_ATTRIBUTES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub otel_env: Vec<(String, String)>,
 }
 
 /// Canonical gate response returned by any `GateExecutor`.
@@ -163,6 +166,9 @@ impl GateExecutor for LocalShellExecutor {
             command.env("MQ_VERIFY_TARGETS_FILE", targets_file);
         } else {
             command.env_remove("MQ_VERIFY_TARGETS_FILE");
+        }
+        for (k, v) in &req.otel_env {
+            command.env(k, v);
         }
 
         let out = run_isolated_with_cancel(
@@ -322,6 +328,7 @@ mod tests {
             verify_targets: Vec::new(),
             changed_paths: Vec::new(),
             trust_tier: TrustTier::Speculative,
+            otel_env: Vec::new(),
         }
     }
 

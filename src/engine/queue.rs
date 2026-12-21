@@ -227,6 +227,7 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         owner: None,
         owner_expires_at: None,
         owner_transfers: 0,
+        traceparent: crate::engine::otel::current_env_traceparent(),
     };
 
     // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.

@@ -1306,6 +1306,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            traceparent: None,
         });
         queue.items.push(QueueItem {
             id: "bad-2".into(),
@@ -1331,6 +1332,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            traceparent: None,
         });
         AppState {
             queue,
@@ -1481,6 +1483,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            traceparent: None,
         });
         let rows = app.selectable_rows();
         let item_ids: Vec<&str> = rows

@@ -103,6 +103,7 @@ fn mk_item(spec: &SimSpec) -> QueueItem {
         owner: Some("sim".into()),
         owner_expires_at: Some(1_000_000),
         owner_transfers: 0,
+        traceparent: None,
     }
 }
 
