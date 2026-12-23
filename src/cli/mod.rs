@@ -70,6 +70,8 @@ pub enum Command {
     },
     /// Claim a failure card and dispatch the configured `[fixer]` agent with a 3-way exit contract.
     Fix {
+        #[arg(long, conflicts_with = "item")]
+        next: bool,
         /// Specific failure or lease ID to fix (defaults to oldest unclaimed card).
         #[arg(long)]
         item: Option<String>,
@@ -103,11 +105,19 @@ pub enum Command {
         #[arg(long)]
         local_only: bool,
     },
-    /// Block passively until an item lands (exit 0) or is quarantined (exit 1).
+    /// Block passively until an item or group/session barrier settles (exit 0) or fails (exit 1).
     Watch {
-        id: String,
+        #[arg(required_unless_present_any = ["group", "session"], conflicts_with_all = ["group", "session"])]
+        id: Option<String>,
+        /// Observe the union of these groups without claiming failures.
+        #[arg(long, alias = "card")]
+        group: Vec<String>,
+        #[arg(long)]
+        session: Option<String>,
         #[arg(long, default_value_t = 250)]
         poll_ms: u64,
+        #[arg(long, hide = true)]
+        timeout_secs: Option<u64>,
     },
     /// Pause queue draining without stopping submissions.
     Pause,
@@ -166,6 +176,8 @@ pub struct SubmitArgs {
     /// Optional opaque external task ID stored on the queue item, `status --json`, and `events.jsonl`.
     #[arg(long)]
     pub task_id: Option<String>,
+    #[arg(long, alias = "card")]
+    pub group: Option<String>,
     #[arg(long)]
     pub local_only: bool,
     #[arg(long)]
@@ -274,9 +286,9 @@ pub enum WtAction {
         /// Optional external harness PID to watch for liveness (never auto-records git-mq's own PID).
         #[arg(long)]
         pid: Option<u32>,
-        /// Orchestrator card/task id shown in `git mq ui` (opaque to git-mq).
-        #[arg(long)]
-        card: Option<String>,
+        /// Orchestrator group shown in `git mq ui` (opaque to git-mq).
+        #[arg(long, alias = "card")]
+        group: Option<String>,
         /// One-line goal for this worktree.
         #[arg(long)]
         goal: Option<String>,
@@ -287,12 +299,14 @@ pub enum WtAction {
         #[arg(long)]
         activity_log: Option<String>,
     },
-    /// Stamp or update card/goal/acceptance/activity-log/owner metadata on a lease (empty string clears).
+    /// Enroll an active lease, attach its worker PID, or update descriptive metadata (empty string clears).
     Meta {
+        #[arg(long)]
+        pid: Option<u32>,
         /// Lease name (infers current worktree when omitted).
         name: Option<String>,
-        #[arg(long)]
-        card: Option<String>,
+        #[arg(long, alias = "card")]
+        group: Option<String>,
         /// Short UI-fitting goal shown as the worktree title in `git mq ui`.
         #[arg(long)]
         goal: Option<String>,

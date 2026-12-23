@@ -17,6 +17,23 @@ All commands print compact JSON when stdout is not a TTY. Set `MQ_OWNER` and `MQ
 
 For MCP clients (Codex, Claude Code, VS Code), `git mq mcp` exposes `mq_submit`, `mq_status`, `mq_impact`, `mq_stats`, `mq_claim`, and `mq_wt_*`.
 
+## Watching a group
+
+Use a unique group or session for each run. Create all its leases before starting the watch. A completed snapshot cannot account for workers that enroll later.
+
+```sh
+git mq wt new auth --group run-42 --session build-42
+git mq wt new api --group run-42 --after auth
+git mq wt meta auth --pid "$worker_pid"
+git mq watch --group run-42 --timeout-secs 1800 --json
+```
+
+Attach the actual worker PID while its lease is active. You can also set the group once with `wt meta --group`, or use `submit --group` for an unmanaged branch. The old `--card` flag still works. JSON includes both names for the same value. The external `task_id` stays independent.
+
+Repeated `--group` flags and `--session` select a union. A session matches the original session through handoffs. A selector watch leaves automatic fixers enabled and follows replacements and upstream blockers. It waits through a bounded dispatch reservation or an explicit claim. A submitter’s ownership window alone does not delay failure.
+
+Exit 0 means drained. Exit 1 signals actionable failure, including cancellation or a dead unsubmitted worker. Exit 2 means unknown selection, timeout or error. Failure receipts survive pruning, so use a new run ID when starting over. To watch and take responsibility for a single item, use `git mq watch <id>` alone.
+
 ## Stacked worktrees (optional)
 
 `git mq worktree` (`git mq wt`) is optional; if you manage Git worktrees yourself, you can ignore it.

@@ -9,13 +9,11 @@ use crate::engine::config::{load_trusted_target_config, MqConfig};
 use crate::engine::git::{GitRepo, LinkedWorktreeInfo};
 use crate::engine::lock::{write_atomic, MqPaths, StateLock};
 use crate::engine::metrics::now_unix;
-use crate::engine::proc::is_pid_alive;
-use crate::engine::store::{append_event, load_state};
+use crate::engine::store::append_event;
 use crate::engine::sync::{latest_target_sha, run_hook_envs};
 use crate::engine::wt::lease::{
     base_ref_name, canonicalize_best_effort, find_lease_by_worktree, live_dependents,
-    load_all_leases_unlocked, read_lease_unlocked, sanitize_lease_name, save_lease_unlocked,
-    wt_card_id,
+    read_lease_unlocked, sanitize_lease_name, save_lease_unlocked, strict_leases, wt_card_id,
 };
 use crate::engine::wt::pool::{
     is_internal_or_root_worktree, is_pool_slot_path, is_protected_worktree,
@@ -59,6 +57,7 @@ pub fn wt_adopt_single(
         );
     }
 
+    let _lock = StateLock::acquire_blocking(paths)?;
     let worktrees = repo.list_worktrees()?;
     let wt_info = worktrees
         .iter()
@@ -79,7 +78,7 @@ pub fn wt_adopt_single(
         );
     }
 
-    let existing_leases = load_all_leases_unlocked(paths);
+    let existing_leases = strict_leases(paths)?;
     let base_name = target_canon
         .file_name()
         .and_then(|s| s.to_str())
@@ -113,6 +112,7 @@ pub fn wt_adopt_single(
         .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty()));
 
     let lease = WorktreeLease {
+        generation: super::lease::next_generation(&existing_leases, &name)?,
         name,
         path: target_canon.display().to_string(),
         branch,
@@ -126,6 +126,7 @@ pub fn wt_adopt_single(
         session: session.clone(),
         origin_session: session,
         pid: None,
+        pid_start: None,
         created_at: now,
         updated_at: now,
         expires_at: now.saturating_add(ttl),
@@ -138,7 +139,6 @@ pub fn wt_adopt_single(
         meta: Default::default(),
     };
 
-    let _lock = StateLock::acquire_blocking(paths)?;
     save_lease_unlocked(paths, &lease)?;
     Ok(lease)
 }
@@ -156,9 +156,11 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
     let mut skipped = Vec::new();
 
     // Prune missing/stale worktree admin entries FIRST so we never inspect or adopt phantom paths.
+    let scan_lock = StateLock::acquire_blocking(paths)?;
     let pre_worktrees: Vec<LinkedWorktreeInfo> = repo.list_worktrees()?;
     let _ = GitRepo::run_git(&main_root, &["worktree", "prune", "--expire", "now"]);
     let worktrees: Vec<LinkedWorktreeInfo> = repo.list_worktrees()?;
+    drop(scan_lock);
     let live_wt_paths: HashSet<PathBuf> = worktrees.iter().map(|w| w.path.clone()).collect();
     for wt in &pre_worktrees {
         if !is_internal_or_root_worktree(&wt.path, &main_root, paths, &cfg)
@@ -167,21 +169,6 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             pruned.push(wt.path.display().to_string());
         }
     }
-
-    let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
-    let active_queue_shas: HashSet<String> = state
-        .items
-        .iter()
-        .filter(|i| matches!(i.state, ItemState::Queued | ItemState::Testing))
-        .map(|i| i.sha.clone())
-        .collect();
-
-    let mut existing_leases = load_all_leases_unlocked(paths);
-    let managed_paths: HashSet<PathBuf> = existing_leases
-        .iter()
-        .filter(|l| matches!(l.state, LeaseState::Active | LeaseState::Submitted | LeaseState::Claimable))
-        .map(|l| canonicalize_best_effort(Path::new(&l.path)))
-        .collect();
 
     for wt in worktrees {
         let wt_display = wt.path.display().to_string();
@@ -203,17 +190,31 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             skipped.push(wt_display);
             continue;
         }
-        if managed_paths.contains(&canon) {
+        let lock = StateLock::acquire_blocking(paths)?;
+        let existing_leases = strict_leases(paths)?;
+        if existing_leases
+            .iter()
+            .any(|l| l.state != LeaseState::Reaped && Path::new(&l.path) == canon)
+        {
             skipped.push(wt_display);
             continue;
         }
-
+        let state = crate::engine::store::strict_state(
+            paths,
+            repo,
+            &target_branch,
+            "",
+            cfg.queue.batch_size,
+        )?;
         let head = GitRepo::run_git(&canon, &["rev-parse", "--verify", "HEAD"])
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| wt.head.clone());
         // Protect active unmanaged workers: skip any worktree whose HEAD is currently Queued or
         // Testing in state.json, or whose git index/HEAD was modified within the last 5 minutes.
-        if (!head.is_empty() && active_queue_shas.contains(&head))
+        if (!head.is_empty()
+            && state.items.iter().any(|i| {
+                matches!(i.state, ItemState::Queued | ItemState::Testing) && i.sha == head
+            }))
             || is_worktree_recently_modified(&canon, ACTIVE_WORKTREE_GRACE_SECS)
         {
             skipped.push(wt_display);
@@ -237,7 +238,14 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
                 .and_then(|s| s.to_str())
                 .map(sanitize_lease_name)
                 .unwrap_or_else(|| "wt".into());
-            fire_on_prune(&cfg, &main_root, &canon.display().to_string(), &base_name, "landed_clean");
+            drop(lock);
+            fire_on_prune(
+                &cfg,
+                &main_root,
+                &canon.display().to_string(),
+                &base_name,
+                "landed_clean",
+            );
             reaped.push(canon.display().to_string());
             continue;
         }
@@ -272,6 +280,8 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             session: None,
             origin_session: None,
             pid: None,
+            pid_start: None,
+            generation: super::lease::next_generation(&existing_leases, &name)?,
             created_at: now,
             updated_at: now,
             expires_at: now,
@@ -284,10 +294,7 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             meta: Default::default(),
         };
 
-        {
-            let _lock = StateLock::acquire_blocking(paths)?;
-            save_lease_unlocked(paths, &lease)?;
-        }
+        save_lease_unlocked(paths, &lease)?;
         let card_path = write_abandoned_card(
             repo,
             paths,
@@ -297,8 +304,8 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             None,
             "unmanaged worktree with uncommitted or unlanded work discovered by scan",
         )?;
+        drop(lock);
         fire_on_abandon(&cfg, &main_root, &lease, None, &card_path);
-        existing_leases.push(lease);
         adopted_claimable.push(name);
     }
 
@@ -317,26 +324,39 @@ pub fn sweep_expired_leases(
     cfg: &MqConfig,
     target_sha: &str,
 ) -> Result<()> {
-    if !paths.leases_dir.exists() {
-        return Ok(());
-    }
-    let all_leases = load_all_leases_unlocked(paths);
-    if all_leases.is_empty() {
-        return Ok(());
-    }
-    let now = now_unix();
+    let candidates = {
+        let _lock = StateLock::acquire_blocking(paths)?;
+        strict_leases(paths)?
+    };
     let main_root = repo.main_root();
-
-    for lease in &all_leases {
-        if lease.state != LeaseState::Active {
+    for candidate in candidates {
+        if candidate.state != LeaseState::Active
+            || (now_unix() <= candidate.expires_at && !candidate.worker_dead())
+        {
             continue;
         }
-        let ttl_expired = now > lease.expires_at;
-        let pid_dead = lease.pid.is_some_and(|pid| !is_pid_alive(pid));
-        if !ttl_expired && !pid_dead {
+        // Fence stale scans, including same-name reuse and owner transfers.
+        // Keep the lock through physical removal; release it before user hooks.
+        let lock = StateLock::acquire_blocking(paths)?;
+        let all_leases = strict_leases(paths)?;
+        let Some(lease) = all_leases.iter().find(|l| **l == candidate) else {
+            continue;
+        };
+        let now = now_unix();
+        let pid_dead = lease.worker_dead();
+        if now <= lease.expires_at && !pid_dead {
             continue;
         }
-
+        let mut state =
+            crate::engine::store::strict_state(paths, repo, "", "", cfg.queue.batch_size)?;
+        if state.items.iter().any(|i| {
+            i.lease_id.as_ref() == Some(&lease.name)
+                && (matches!(i.state, ItemState::Testing | ItemState::Queued)
+                    || (i.state.is_active_failure()
+                        && (i.owner_alive(now) || i.dispatch_until.is_some_and(|t| t > now))))
+        }) {
+            continue;
+        }
         let wt_path = Path::new(&lease.path);
         if is_protected_worktree(wt_path, &main_root, &cfg.worktrees.protect) {
             continue;
@@ -352,21 +372,31 @@ pub fn sweep_expired_leases(
         };
 
         if is_empty && !has_live_dep {
-            let parked =
-                reap_or_park_worktree_and_refs(repo, paths, cfg, &main_root, lease, target_sha);
-            {
-                let _lock = StateLock::acquire_blocking(paths)?;
-                if let Some(mut cur) = read_lease_unlocked(paths, &lease.name) {
-                    if cur.state == LeaseState::Active {
-                        cur.state = LeaseState::Reaped;
-                        cur.owner = None;
-                        cur.pid = None;
-                        cur.locks.clear();
-                        cur.updated_at = now;
-                        save_lease_unlocked(paths, &cur)?;
-                    }
+            // Persist the receipt before removing the only evidence of enrollment.
+            if lease.meta.group.is_some() || lease.origin_session.is_some() {
+                let receipt = crate::core::state::FailureReceipt {
+                    id: None,
+                    lease_id: Some(lease.name.clone()),
+                    group: lease.meta.group.clone(),
+                    origin_session: lease.origin_session.clone(),
+                    generation: Some(lease.generation),
+                };
+                if !state.failure_receipts.contains(&receipt) {
+                    state.failure_receipts.push(receipt);
+                    crate::engine::store::save_state(paths, &state)?;
                 }
             }
+            let parked =
+                reap_or_park_worktree_and_refs(repo, paths, cfg, &main_root, lease, target_sha);
+            let mut cur = lease.clone();
+            cur.state = LeaseState::Reaped;
+            cur.owner = None;
+            cur.pid = None;
+            cur.pid_start = None;
+            cur.locks.clear();
+            cur.updated_at = now;
+            save_lease_unlocked(paths, &cur)?;
+            drop(lock);
             if !parked {
                 fire_on_prune(cfg, &main_root, &lease.path, &lease.name, "expired_empty");
             }
@@ -387,23 +417,14 @@ pub fn sweep_expired_leases(
             );
         } else {
             let prev_owner = lease.owner.clone();
-            let updated = {
-                let _lock = StateLock::acquire_blocking(paths)?;
-                if let Some(mut cur) = read_lease_unlocked(paths, &lease.name) {
-                    if cur.state != LeaseState::Active {
-                        continue;
-                    }
-                    cur.state = LeaseState::Claimable;
-                    cur.owner = None;
-                    cur.pid = None;
-                    cur.failure_id = Some(wt_card_id(&cur.name));
-                    cur.updated_at = now;
-                    save_lease_unlocked(paths, &cur)?;
-                    cur
-                } else {
-                    continue;
-                }
-            };
+            let mut updated = lease.clone();
+            updated.state = LeaseState::Claimable;
+            updated.owner = None;
+            updated.pid = None;
+            updated.pid_start = None;
+            updated.failure_id = Some(wt_card_id(&updated.name));
+            updated.updated_at = now;
+            save_lease_unlocked(paths, &updated)?;
             // Remove any stale claim ref so the newly Claimable card is immediately claimable.
             let card_id = wt_card_id(&updated.name);
             repo.delete_local_ref(&format!(
@@ -428,6 +449,7 @@ pub fn sweep_expired_leases(
                 prev_owner.as_deref(),
                 &reason_summary,
             )?;
+            drop(lock);
             fire_on_abandon(cfg, &main_root, &updated, prev_owner.as_deref(), &card_path);
             let _ = append_event(
                 paths,
@@ -460,139 +482,116 @@ pub fn on_item_settled(
     failure_id: Option<&str>,
     target_sha: &str,
 ) -> Result<()> {
-    let Some(ref lease_name) = item.lease_id else {
-        return Ok(());
-    };
-    let Some(lease) = read_lease_unlocked(paths, lease_name) else {
-        return Ok(());
-    };
+    let lock = StateLock::acquire_blocking(paths)?;
+    let leases = strict_leases(paths)?;
     let main_root = repo.main_root();
     let now = now_unix();
-
-    if landed {
-        let wt_path = Path::new(&lease.path);
-        let safe_to_reap = if !wt_path.exists() {
-            true
-        } else if is_protected_worktree(wt_path, &main_root, &cfg.worktrees.protect) {
-            false
-        } else {
-            let clean = GitRepo::is_worktree_clean_at(wt_path).unwrap_or(false);
-            let wt_head = GitRepo::run_git(wt_path, &["rev-parse", "--verify", "HEAD"])
-                .ok()
-                .map(|s| s.trim().to_string());
-            let head_matches = wt_head.as_deref() == lease.submitted_sha.as_deref()
-                || wt_head.as_deref() == Some(item.sha.as_str())
-                || !GitRepo::has_unlanded_commits_at(wt_path, target_sha);
-            clean && head_matches
-        };
-
-        if safe_to_reap {
-            let parked =
-                reap_or_park_worktree_and_refs(repo, paths, cfg, &main_root, &lease, target_sha);
-            crate::engine::metrics::record(
-                &crate::engine::metrics::repo_metrics_path(&paths.root),
-                &crate::engine::metrics::MetricsEvent::Worktree {
-                    ts: crate::engine::metrics::now_unix(),
-                    repo: repo.repo_name(),
-                    action: "prune".into(),
-                },
-            );
-            {
-                let _lock = StateLock::acquire_blocking(paths)?;
-                if let Some(mut cur) = read_lease_unlocked(paths, lease_name) {
-                    cur.landed = true;
-                    cur.state = LeaseState::Reaped;
-                    cur.owner = None;
-                    cur.pid = None;
-                    cur.locks.clear();
-                    cur.updated_at = now;
-                    save_lease_unlocked(paths, &cur)?;
-                }
-            }
-            if !parked {
-                fire_on_prune(cfg, &main_root, &lease.path, lease_name, "landed");
-            }
-        } else {
-            // Safety belt: mark landed=true (monotonic), NEVER delete stray dirty/unsubmitted files!
-            let all_leases = load_all_leases_unlocked(paths);
-            let updated = {
-                let _lock = StateLock::acquire_blocking(paths)?;
-                if let Some(mut cur) = read_lease_unlocked(paths, lease_name) {
-                    cur.landed = true;
-                    cur.state = LeaseState::Claimable;
-                    cur.owner = None;
-                    cur.pid = None;
-                    cur.locks.clear();
-                    cur.failure_id = Some(wt_card_id(&cur.name));
-                    cur.updated_at = now;
-                    save_lease_unlocked(paths, &cur)?;
-                    cur
-                } else {
-                    return Ok(());
-                }
-            };
-            let _ = write_abandoned_card(
-                repo,
-                paths,
-                &updated,
-                &all_leases,
-                target_sha,
-                lease.owner.as_deref(),
-                "submitted commit landed, but stray uncommitted/unsubmitted changes remain in worktree",
-            );
+    let mut pruned = Vec::new();
+    for lease in &leases {
+        if !owns_submission(lease, item) {
+            continue;
         }
-    } else {
-        // Quarantined -> the SUBMITTER keeps the worktree to fix it (StackOwnership.tla): lease
-        // returns to Active, owned by the item's owner for the owner window. If that lapses, the
-        // expired-lease sweep turns it Claimable (salvage = a new submission, never a revival).
-        let _lock = StateLock::acquire_blocking(paths)?;
-        if let Some(mut cur) = read_lease_unlocked(paths, lease_name) {
+        let mut cur = lease.clone();
+        cur.updated_at = now;
+        cur.pid = None;
+        cur.pid_start = None;
+        if !landed {
+            // Keep the submitter's worktree available for a fix during the owner window.
             cur.state = LeaseState::Active;
             cur.owner = item
                 .owner
                 .clone()
                 .or_else(|| item.submitted_by.clone())
-                .or_else(|| cur.owner.clone());
-            cur.pid = None;
-            cur.failure_id = failure_id.map(str::to_string).or_else(|| Some(item.id.clone()));
-            cur.expires_at = cur.expires_at.max(now.saturating_add(cfg.queue.owner_ttl_secs.max(1)));
-            cur.updated_at = now;
+                .or(cur.owner);
+            cur.failure_id = Some(failure_id.unwrap_or(&item.id).to_string());
+            cur.expires_at = cur
+                .expires_at
+                .max(now.saturating_add(cfg.queue.owner_ttl_secs.max(1)));
             save_lease_unlocked(paths, &cur)?;
+            continue;
+        }
+
+        cur.landed = true;
+        cur.owner = None;
+        cur.locks.clear();
+        let wt_path = Path::new(&lease.path);
+        let safe_to_reap = if !wt_path.try_exists()? {
+            true
+        } else if is_protected_worktree(wt_path, &main_root, &cfg.worktrees.protect) {
+            false
+        } else {
+            let clean = GitRepo::is_worktree_clean_at(wt_path).unwrap_or(false);
+            let head = GitRepo::run_git(wt_path, &["rev-parse", "--verify", "HEAD"])?;
+            clean
+                && (Some(head.trim()) == lease.submitted_sha.as_deref()
+                    || head.trim() == item.sha
+                    || !GitRepo::has_unlanded_commits_at(wt_path, target_sha))
+        };
+        if safe_to_reap {
+            let parked =
+                reap_or_park_worktree_and_refs(repo, paths, cfg, &main_root, lease, target_sha);
+            cur.state = LeaseState::Reaped;
+            save_lease_unlocked(paths, &cur)?;
+            pruned.push((lease, parked));
+        } else {
+            cur.state = LeaseState::Claimable;
+            cur.failure_id = Some(wt_card_id(&cur.name));
+            save_lease_unlocked(paths, &cur)?;
+            write_abandoned_card(
+                repo, paths, &cur, &leases, target_sha, lease.owner.as_deref(),
+                "submitted commit landed, but stray uncommitted/unsubmitted changes remain in worktree",
+            )?;
+        }
+    }
+    drop(lock);
+    for (lease, parked) in pruned {
+        crate::engine::metrics::record(
+            &crate::engine::metrics::repo_metrics_path(&paths.root),
+            &crate::engine::metrics::MetricsEvent::Worktree {
+                ts: now,
+                repo: repo.repo_name(),
+                action: "prune".into(),
+            },
+        );
+        if !parked {
+            fire_on_prune(cfg, &main_root, &lease.path, &lease.name, "landed");
         }
     }
     Ok(())
+}
+
+fn owns_submission(lease: &WorktreeLease, item: &QueueItem) -> bool {
+    matches!(lease.state, LeaseState::Submitted | LeaseState::Active)
+        && (lease.submitted_item_id.as_ref() == Some(&item.id)
+            || lease.failure_id.as_ref() == Some(&item.id))
+        && (item.lease_id.as_ref() != Some(&lease.name)
+            || item.lease_generation.is_none_or(|g| g == lease.generation))
 }
 
 /// Called after an item is cancelled/reaped (outside `StateLock`): hand its worktree back to the
 /// item's submitter as an Active lease so they can resubmit fresh (their answer was
 /// `cancelled`/`parent_cancelled`). If nobody returns, the normal expired-lease sweep applies.
 pub fn on_item_cancelled(paths: &MqPaths, cfg: &MqConfig, item: &QueueItem) -> Result<()> {
-    let Some(ref lease_name) = item.lease_id else {
-        return Ok(());
-    };
     let _lock = StateLock::acquire_blocking(paths)?;
-    let Some(mut cur) = read_lease_unlocked(paths, lease_name) else {
-        return Ok(());
-    };
-    let ours = cur.submitted_item_id.as_deref() == Some(item.id.as_str())
-        || cur.failure_id.as_deref() == Some(item.id.as_str());
-    if !ours || !matches!(cur.state, LeaseState::Submitted | LeaseState::Active) {
-        return Ok(());
+    for mut cur in strict_leases(paths)?
+        .into_iter()
+        .filter(|l| owns_submission(l, item))
+    {
+        let now = now_unix();
+        cur.state = LeaseState::Active;
+        cur.owner = item
+            .owner
+            .clone()
+            .or_else(|| item.submitted_by.clone())
+            .or_else(|| cur.owner.clone());
+        cur.pid = None;
+        cur.failure_id = None;
+        cur.submitted_item_id = None;
+        cur.submitted_sha = None;
+        cur.expires_at = now.saturating_add(cfg.worktrees.default_ttl_secs.max(1));
+        cur.updated_at = now;
+        save_lease_unlocked(paths, &cur)?;
     }
-    let now = now_unix();
-    cur.state = LeaseState::Active;
-    cur.owner = item
-        .owner
-        .clone()
-        .or_else(|| item.submitted_by.clone())
-        .or_else(|| cur.owner.clone());
-    cur.pid = None;
-    cur.failure_id = None;
-    cur.submitted_item_id = None;
-    cur.submitted_sha = None;
-    cur.expires_at = now.saturating_add(cfg.worktrees.default_ttl_secs.max(1));
-    cur.updated_at = now;
-    save_lease_unlocked(paths, &cur)?;
     Ok(())
 }
 
@@ -605,6 +604,7 @@ pub fn on_lease_claimed(
     session: Option<&str>,
     ttl_secs: u64,
     remove_abandoned_card: bool,
+    expected_id: &str,
 ) -> Result<Option<WorktreeLease>> {
     let _lock = StateLock::acquire_blocking(paths)?;
     let Some(mut lease) = read_lease_unlocked(paths, lease_name) else {
@@ -612,18 +612,30 @@ pub fn on_lease_claimed(
     };
     let now = now_unix();
     let ttl = ttl_secs.max(1);
+    if lease.failure_id.as_deref() != Some(expected_id) {
+        return Ok(None);
+    }
+    if remove_abandoned_card {
+        if lease.state != LeaseState::Claimable {
+            return Ok(None);
+        }
+        lease.generation = lease
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("lease generation overflow"))?;
+        lease.failure_id = None;
+        lease.submitted_item_id = None;
+        lease.submitted_sha = None;
+    } else if lease.state != LeaseState::Active || lease.failure_id.is_none() {
+        return Ok(None);
+    }
     lease.state = LeaseState::Active;
     lease.owner = Some(owner.to_string());
-    if lease.origin_session.is_none() {
-        lease.origin_session = lease.session.clone();
-    }
     if let Some(s) = session {
         lease.session = Some(s.to_string());
     }
     lease.expires_at = now.saturating_add(ttl);
     lease.updated_at = now;
-    lease.submitted_item_id = None;
-    lease.submitted_sha = None;
     save_lease_unlocked(paths, &lease)?;
 
     if remove_abandoned_card {
@@ -849,6 +861,8 @@ mod tests {
             session: None,
             origin_session: None,
             pid: None,
+            pid_start: None,
+            generation: 1,
             created_at: 0,
             updated_at: 0,
             expires_at: 100,

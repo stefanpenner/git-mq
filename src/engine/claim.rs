@@ -60,7 +60,7 @@ pub fn has_active_claim(
     now: u64,
 ) -> bool {
     read_claim(repo, cfg, remote, item_id)
-        .map(|l| l.expires_at > now)
+        .map(|l| l.item_id == item_id && l.expires_at > now && !super::fixer::crashed(repo, &l))
         .unwrap_or(false)
 }
 
@@ -119,6 +119,9 @@ pub fn claim_failure(
         let queue_item = (fail.kind == CARD_KIND_QUARANTINED)
             .then(|| state.items.iter().find(|i| i.id == fail.item_id))
             .flatten();
+        if fail.kind == CARD_KIND_QUARANTINED && queue_item.is_none() {
+            continue;
+        }
         if let Some(it) = queue_item {
             if !it.state.is_active_failure() {
                 continue;
@@ -144,7 +147,11 @@ pub fn claim_failure(
         });
 
         let expected_old = match existing {
-            Some(ref cur) if cur.expires_at > now && cur.owner != owner => {
+            Some(ref cur)
+                if cur.expires_at > now
+                    && !super::fixer::crashed(repo, cur)
+                    && (cur.owner != owner || owner == "git-mq-fix") =>
+            {
                 last_owner = Some(cur.clone());
                 continue;
             }
@@ -193,6 +200,7 @@ pub fn claim_failure(
                     session,
                     ttl,
                     is_abandoned_wt,
+                    &fail.item_id,
                 );
             }
             let _ = append_event(
@@ -305,8 +313,17 @@ pub fn reap_expired_owners_in_state(
     let roots: Vec<(String, Option<String>)> = state
         .items
         .iter()
-        .filter(|i| i.state.is_active_failure() && !i.owner_alive(now))
-        .map(|i| (i.id.clone(), i.owner.clone().or_else(|| i.submitted_by.clone())))
+        .filter(|i| {
+            i.state.is_active_failure()
+                && !i.owner_alive(now)
+                && i.dispatch_until.is_none_or(|t| t <= now)
+        })
+        .map(|i| {
+            (
+                i.id.clone(),
+                i.owner.clone().or_else(|| i.submitted_by.clone()),
+            )
+        })
         .collect();
     let mut out = Vec::new();
     for (root, owner) in roots {
@@ -401,6 +418,9 @@ pub fn extend_owner_window(
             .unwrap_or(now)
             .max(now.saturating_add(ttl_secs.max(1)));
         item.owner_expires_at = Some(until);
+        if new_owner.is_some() {
+            item.dispatch_until = None;
+        }
         if let Some(o) = handoff {
             item.owner = Some(o.to_string());
         }

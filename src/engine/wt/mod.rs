@@ -17,8 +17,8 @@ pub use lease::{
     read_lease_unlocked, validate_lease_name, wt_card_id,
 };
 pub use ops::{
-    auto_renew_if_active, format_dag_human, mark_lease_submitted, prepare_leased_submit,
-    sync_leased_worktree, wt_dag, wt_meta, wt_new, wt_renew, wt_rm,
+    auto_renew_if_active, format_dag_human, prepare_leased_submit, sync_leased_worktree, wt_dag,
+    wt_meta, wt_new, wt_renew, wt_rm,
 };
 
 pub(crate) static ARCHIVE_IDX_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -54,8 +54,8 @@ impl LeaseState {
 /// interprets these; the TUI/JSON surfaces them so any harness can describe its work.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseMeta {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub card: Option<String>,
+    #[serde(flatten, with = "crate::core::state::group_keys")]
+    pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,7 +67,7 @@ pub struct LeaseMeta {
 
 impl LeaseMeta {
     pub fn is_empty(&self) -> bool {
-        self.card.is_none()
+        self.group.is_none()
             && self.goal.is_none()
             && self.acceptance.is_none()
             && self.activity_log.is_none()
@@ -82,7 +82,7 @@ impl LeaseMeta {
                 Some(v) => *dst = Some(v.to_string()),
             }
         }
-        set(&mut self.card, &update.card);
+        set(&mut self.group, &update.group);
         set(&mut self.goal, &update.goal);
         set(&mut self.acceptance, &update.acceptance);
         set(&mut self.activity_log, &update.activity_log);
@@ -114,6 +114,10 @@ pub struct WorktreeLease {
     pub origin_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start: Option<u64>,
+    #[serde(default)]
+    pub generation: u64,
     pub created_at: u64,
     pub updated_at: u64,
     pub expires_at: u64,
@@ -134,6 +138,11 @@ pub struct WorktreeLease {
 }
 
 impl WorktreeLease {
+    pub fn worker_dead(&self) -> bool {
+        self.pid
+            .is_some_and(|pid| crate::engine::proc::pid_dead(pid, self.pid_start))
+    }
+
     pub fn display_path(&self) -> &str {
         self.alias_path.as_deref().unwrap_or(&self.path)
     }
@@ -244,10 +253,37 @@ pub struct AdoptScanReport {
 /// Metadata extracted for `submit` when running inside a leased worktree.
 #[derive(Debug, Clone)]
 pub struct LeasedSubmitMeta {
+    pub generation: u64,
     pub lease_name: String,
     pub base_sha: String,
     pub deps: Vec<String>,
     pub owner: Option<String>,
     pub session: Option<String>,
     pub replaces_failure_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LeaseMeta;
+
+    #[test]
+    fn group_compatibility_keys_must_agree() {
+        for raw in [
+            r#"{"card":"g"}"#,
+            r#"{"group":"g"}"#,
+            r#"{"group":"g","card":"g"}"#,
+            r#"{"card":"g","card":"g"}"#,
+        ] {
+            let meta: LeaseMeta = serde_json::from_str(raw).unwrap();
+            assert_eq!(meta.group.as_deref(), Some("g"));
+            let json = serde_json::to_value(meta).unwrap();
+            assert_eq!(json, serde_json::json!({"group":"g","card":"g"}));
+        }
+        for raw in [
+            r#"{"card":"a","group":"b"}"#,
+            r#"{"group":null,"card":"a"}"#,
+        ] {
+            assert!(serde_json::from_str::<LeaseMeta>(raw).is_err());
+        }
+    }
 }

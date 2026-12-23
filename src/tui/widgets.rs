@@ -1307,6 +1307,10 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            group: None,
+            origin_session: None,
+            lease_generation: None,
+            dispatch_until: None,
             replaced_by: None,
             traceparent: None,
         });
@@ -1335,6 +1339,10 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            group: None,
+            origin_session: None,
+            lease_generation: None,
+            dispatch_until: None,
             replaced_by: None,
             traceparent: None,
         });
@@ -1351,8 +1359,8 @@ mod tests {
                         branch: "auth".into(),
                         from: vec![],
                         deps: vec![],
-                        dependents: vec!["api".into()],
                         locks: vec![],
+                        dependents: vec!["api".into()],
                         owner: None,
                         session: None,
                         origin_session: None,
@@ -1374,8 +1382,8 @@ mod tests {
                         branch: "api".into(),
                         from: vec!["auth".into()],
                         deps: vec!["auth".into()],
-                        dependents: vec![],
                         locks: vec![],
+                        dependents: vec![],
                         owner: None,
                         session: None,
                         origin_session: None,
@@ -1490,6 +1498,10 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            group: None,
+            origin_session: None,
+            lease_generation: None,
+            dispatch_until: None,
             replaced_by: None,
             traceparent: None,
         });
@@ -1517,8 +1529,8 @@ mod tests {
             branch: "wt/feat-x".into(),
             from: vec![],
             deps: vec![],
-            dependents: vec![],
             locks: vec![],
+            dependents: vec![],
             owner: Some("builder-qb".into()),
             session: None,
             origin_session: None,
@@ -1586,8 +1598,8 @@ mod tests {
             branch: "wt/stale-claim".into(),
             from: vec![],
             deps: vec![],
-            dependents: vec![],
             locks: vec![],
+            dependents: vec![],
             owner: Some("custodian".into()),
             session: None,
             origin_session: None,
@@ -1945,7 +1957,7 @@ mod tests {
         app.active_lane = 1;
         app.lane_selected[1] = 0; // "api" (Active) sorts first
         app.dag.nodes[1].owner = Some("d3d9-bringup".into());
-        app.dag.nodes[1].meta.card = Some("FW-0006".into());
+        app.dag.nodes[1].meta.group = Some("FW-0006".into());
         app.dag.nodes[1].meta.goal = Some("Halo F0 unblock".into());
         app.dag.nodes[1].meta.acceptance = Some("F0 launches".into());
         app.dag.nodes[1].meta.activity_log = Some("/tmp/x.jsonl".into());

@@ -45,6 +45,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         Command::Sync { local_only } => cmd_sync(&repo, local_only, json),
         Command::Stats { global } => cmd_stats(&repo, &paths, global, json),
         Command::Fix {
+            next: _,
             item,
             background,
             dry_run,
@@ -106,7 +107,58 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             })?;
             Ok(0)
         }
-        Command::Watch { id, poll_ms } => cmd_watch(&repo, &paths, &id, poll_ms, json),
+        Command::Watch {
+            id,
+            group,
+            session,
+            poll_ms,
+            timeout_secs,
+        } => {
+            use crate::engine::watch::{watch, Report, Selector};
+            if let Some(id) = id {
+                return cmd_watch(&repo, &paths, &id, poll_ms, json);
+            }
+            let selector = Selector {
+                groups: group,
+                session,
+            };
+            let report =
+                watch(&repo, &paths, &selector, poll_ms, timeout_secs).unwrap_or_else(|err| {
+                    eprintln!("error: {err:#}");
+                    Report {
+                        status: "error",
+                        selector: &selector,
+                        pending: 0,
+                        failures: Vec::new(),
+                    }
+                });
+            emit(&report, json, || {
+                let mut summary = format!(
+                    "{} ({} pending, {} failures)",
+                    report.status,
+                    report.pending,
+                    report.failures.len()
+                );
+                for failure in &report.failures {
+                    let id = failure
+                        .id
+                        .as_ref()
+                        .or(failure.lease_id.as_ref())
+                        .map_or("?", String::as_str);
+                    let line = format!("\n{} {id}", failure.kind);
+                    if summary.len() + line.len() >= 2048 {
+                        break;
+                    }
+                    summary.push_str(&line);
+                }
+                summary
+            })?;
+            Ok(match report.status {
+                "drained" => 0,
+                "failed" => 1,
+                _ => 2,
+            })
+        }
         Command::Pause => {
             let st = set_queue_paused(&repo, &paths, true)?;
             emit(
@@ -192,6 +244,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             owner,
             session,
             task_id: args.task_id,
+            group: args.group,
             local_only,
             allow_dirty: args.allow_dirty,
             no_preflight: args.no_preflight,
@@ -277,6 +330,13 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
     }
     if let Some(ref lid) = item.lease_id {
         payload["lease_id"] = serde_json::json!(lid);
+    }
+    if let Some(group) = &item.group {
+        payload["group"] = group.clone().into();
+        payload["card"] = group.clone().into();
+    }
+    if let Some(session) = &item.origin_session {
+        payload["origin_session"] = session.clone().into();
     }
     if let Some(ref tid) = item.task_id {
         payload["task_id"] = serde_json::json!(tid);
@@ -1215,7 +1275,7 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
             owner,
             session,
             pid,
-            card,
+            group,
             goal,
             acceptance,
             activity_log,
@@ -1233,7 +1293,12 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
                     owner,
                     session,
                     pid,
-                    meta: LeaseMeta { card, goal, acceptance, activity_log },
+                    meta: LeaseMeta {
+                        group,
+                        goal,
+                        acceptance,
+                        activity_log,
+                    },
                 },
             )?;
             emit(&rep, json, || {
@@ -1257,22 +1322,28 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
             Ok(0)
         }
         WtAction::Meta {
+            pid,
             name,
-            card,
+            group,
             goal,
             owner,
             acceptance,
             activity_log,
         } => {
-            let update = LeaseMeta { card, goal, acceptance, activity_log };
-            let lease = wt_meta(repo, paths, name.as_deref(), &update, owner.as_deref())?;
+            let update = LeaseMeta {
+                group,
+                goal,
+                acceptance,
+                activity_log,
+            };
+            let lease = wt_meta(repo, paths, name.as_deref(), &update, owner.as_deref(), pid)?;
             emit(&lease, json, || {
                 let m = &lease.meta;
                 format!(
-                    "lease '{}': owner={} card={} goal={} activity_log={}",
+                    "lease '{}': owner={} group={} goal={} activity_log={}",
                     lease.name,
                     lease.owner.as_deref().unwrap_or("-"),
-                    m.card.as_deref().unwrap_or("-"),
+                    m.group.as_deref().unwrap_or("-"),
                     m.goal.as_deref().unwrap_or("-"),
                     m.activity_log.as_deref().unwrap_or("-")
                 )

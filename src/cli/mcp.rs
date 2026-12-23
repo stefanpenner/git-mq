@@ -123,6 +123,8 @@ fn tool_definitions() -> Value {
                     "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
                     "after": { "type": "array", "items": { "type": "string" } },
                     "replaces": { "type": "string" },
+                    "group": { "type": "string" },
+                    "task_id": { "type": "string" },
                     "owner": { "type": "string" },
                     "session": { "type": "string" },
                     "local_only": { "type": "boolean" },
@@ -211,6 +213,7 @@ fn tool_definitions() -> Value {
                 "required": ["name"],
                 "properties": {
                     "name": { "type": "string" },
+                    "group": { "type": "string" },
                     "from": { "type": "array", "items": { "type": "string" } },
                     "after": { "type": "array", "items": { "type": "string" } },
                     "path": { "type": "string" },
@@ -305,8 +308,19 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .get("session")
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned)
-                        .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty())),
-                    task_id: args.get("task_id").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+                        .or_else(|| {
+                            std::env::var("MQ_SESSION")
+                                .ok()
+                                .filter(|v| !v.trim().is_empty())
+                        }),
+                    group: args
+                        .get("group")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    task_id: args
+                        .get("task_id")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
                     local_only,
                     allow_dirty: args.get("allow_dirty").and_then(|v| v.as_bool()).unwrap_or(false),
                     no_preflight: args
@@ -468,7 +482,13 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                     owner,
                     session,
                     pid,
-                    meta: Default::default(),
+                    meta: wt::LeaseMeta {
+                        group: args
+                            .get("group")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned),
+                        ..Default::default()
+                    },
                 },
             )?;
             Ok(serde_json::to_value(rep)?)

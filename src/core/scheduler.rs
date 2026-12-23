@@ -1277,6 +1277,10 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            group: None,
+            origin_session: None,
+            lease_generation: None,
+            dispatch_until: None,
             replaced_by: None,
             traceparent: None,
         }
@@ -1856,7 +1860,7 @@ mod tests {
             &["never-existed-id"],
             ItemState::Queued,
         );
-        let plan_missing = select_batch(&[dangling.clone()], 4);
+        let plan_missing = select_batch(std::slice::from_ref(&dangling), 4);
         assert!(plan_missing.batch.is_empty(), "must park missing dep, never admit");
         assert_eq!(
             plan_missing.blocked,

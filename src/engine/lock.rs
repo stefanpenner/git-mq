@@ -341,7 +341,9 @@ impl StateLock {
             })?;
         file.lock_exclusive()
             .with_context(|| format!("failed to lock {}", paths.state_lock_file.display()))?;
-        Ok(Self { file })
+        let guard = Self { file };
+        super::queue::recover_submit(paths)?;
+        Ok(guard)
     }
 }
 

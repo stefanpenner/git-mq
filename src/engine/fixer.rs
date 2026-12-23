@@ -42,6 +42,70 @@ pub struct FixReport {
     pub next_action: String,
 }
 
+/// Release only the claim acquired by this dispatch, even if a later worker
+/// has already taken over. Background wrappers inherit this responsibility.
+struct FixClaim<'a> {
+    repo: &'a GitRepo,
+    name: String,
+    sha: String,
+    remote: Option<String>,
+}
+
+fn process_path(repo: &GitRepo, sha: &str) -> PathBuf {
+    repo.common_dir()
+        .join("mq/fixers")
+        .join(format!("{sha}.process"))
+}
+
+impl FixClaim<'_> {
+    fn track(&self, pid: u32) -> Result<()> {
+        let birth = super::proc::pid_start(pid)?;
+        super::lock::write_atomic(
+            &process_path(self.repo, &self.sha),
+            &serde_json::to_vec(&(pid, birth))?,
+        )
+    }
+}
+
+/// An explicit human claim has only a TTL. Local fixer claims also have a
+/// process identity, keyed by claim commit so we cannot expire a successor.
+pub(super) fn crashed(repo: &GitRepo, lease: &super::claim::ClaimLease) -> bool {
+    if lease.owner != "git-mq-fix" {
+        return false;
+    }
+    let Some((pid, birth)) = fs::read(process_path(repo, &lease.lease_sha))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+    else {
+        return false;
+    };
+    super::proc::pid_dead(pid, birth)
+}
+
+impl Drop for FixClaim<'_> {
+    fn drop(&mut self) {
+        if self.sha.is_empty() {
+            return;
+        }
+        if let Some(rem) = &self.remote {
+            let _ = GitRepo::run_git(
+                self.repo.root(),
+                &[
+                    "push",
+                    &format!("--force-with-lease={}:{}", self.name, self.sha),
+                    rem,
+                    &format!(":{}", self.name),
+                ],
+            );
+        }
+        let _ = GitRepo::run_git(
+            self.repo.common_dir(),
+            &["update-ref", "-d", &self.name, &self.sha],
+        );
+        let _ = fs::remove_file(process_path(self.repo, &self.sha));
+    }
+}
+
 pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<FixReport> {
     let (cfg, _, _, target_branch) = load_trusted_target_config(repo, opts.local_only)?;
     if cfg.fixer.command.trim().is_empty() {
@@ -57,6 +121,9 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
     }
 
     let fixers_dir = paths.root.join("fixers");
+    fs::create_dir_all(&fixers_dir)?;
+    let dispatch = fs::File::create(fixers_dir.join("dispatch.lock"))?;
+    fs2::FileExt::lock_exclusive(&dispatch)?;
     let active = prune_and_count_active(&fixers_dir);
     if cfg.fixer.max_concurrent > 0 && active >= cfg.fixer.max_concurrent {
         return Ok(FixReport {
@@ -123,15 +190,65 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         });
     }
 
-    let claim = claim_failure(
-        repo,
-        paths,
-        opts.item_id.as_deref(),
-        "git-mq-fix",
-        None,
-        cfg.fixer.ttl_secs,
-        opts.local_only,
-    )?;
+    // Serialize selection and attempt accounting (including --next). The live
+    // CAS claim excludes a second dispatch after this short lock is dropped.
+    let attempts_path = paths.root.join("fix-attempts.json");
+    let mut exhausted = None;
+    let mut selected = None;
+    for card in load_failures(paths)? {
+        let id = &card.item_id;
+        if opts.item_id.as_ref().is_some_and(|q| {
+            !crate::engine::wt::matches_card_or_lease(id, card.lease_id.as_deref(), q)
+        }) {
+            continue;
+        }
+        if !opts.force
+            && (active_watcher_pid(&paths.root, id).is_some()
+                || std::env::var("MQ_WATCHED_ITEM").as_ref() == Ok(id))
+        {
+            continue;
+        }
+        if opts.item_id.is_none() && card.owner.as_deref().is_some_and(|o| o != "git-mq-fix") {
+            continue;
+        }
+        if peek_attempt(&attempts_path, id, cfg.fixer.max_attempts).is_none() {
+            exhausted = Some(id.clone());
+            continue;
+        }
+        let claim = claim_failure(
+            repo,
+            paths,
+            Some(id),
+            "git-mq-fix",
+            None,
+            cfg.fixer.ttl_secs,
+            opts.local_only,
+        )?;
+        if claim.status == "claimed" || opts.item_id.is_some() {
+            selected = Some(claim);
+            break;
+        }
+    }
+    let Some(claim) = selected else {
+        let status = if exhausted.is_some() {
+            "max_attempts_reached"
+        } else {
+            "none_available"
+        };
+        return Ok(FixReport {
+            status: status.into(),
+            attempt: if exhausted.is_some() {
+                cfg.fixer.max_attempts
+            } else {
+                0
+            },
+            item_id: exhausted,
+            worktree: None,
+            pid: None,
+            prompt: None,
+            next_action: "No eligible failures remain for automatic dispatch.".into(),
+        });
+    };
     if claim.status != "claimed" {
         return Ok(FixReport {
             status: claim.status,
@@ -143,46 +260,32 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
             next_action: claim.next_action,
         });
     }
-
-    let item_id = claim
-        .lease
-        .as_ref()
-        .map(|l| l.item_id.clone())
-        .or_else(|| opts.item_id.clone())
-        .unwrap_or_default();
-
-    let attempts_path = paths.root.join("fix-attempts.json");
-    let attempt = {
-        metrics::record(
-            &metrics::repo_metrics_path(&paths.root),
-            &MetricsEvent::Claim {
-                ts: metrics::now_unix(),
-                repo: repo.repo_name(),
-            },
-        );
-        next_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts)
+    let lease = claim.lease.context("missing fixer claim")?;
+    let item_id = lease.item_id;
+    let mut guard = FixClaim {
+        repo,
+        name: format!("{}{}", cfg.queue.normalized_claimed_prefix(), item_id),
+        sha: lease.lease_sha,
+        remote: super::drain::effective_queue_remote(repo, &cfg, opts.local_only),
     };
-    let Some(attempt) = attempt else {
-        metrics::record(
-            &metrics::repo_metrics_path(&paths.root),
-            &MetricsEvent::Fix {
-                ts: metrics::now_unix(),
-                repo: repo.repo_name(),
-                status: "max_attempts_reached".into(),
-            },
-        );
-        return Ok(FixReport {
-            status: "max_attempts_reached".into(),
-            item_id: Some(item_id),
-            attempt: cfg.fixer.max_attempts,
-            worktree: None,
-            pid: None,
-            prompt: None,
-            next_action: "Max auto-fix attempts reached; leaving card for human review.".into(),
-        });
-    };
-
-    let worktree = resolve_fixer_worktree(repo, paths, &item_id, claim.worktree_path.as_deref(), cfg.fixer.ttl_secs)?;
+    guard.track(std::process::id())?;
+    let attempt = next_attempt(&attempts_path, &item_id, cfg.fixer.max_attempts)
+        .context("failed to reserve fixer attempt")?;
+    drop(dispatch);
+    metrics::record(
+        &metrics::repo_metrics_path(&paths.root),
+        &MetricsEvent::Claim {
+            ts: metrics::now_unix(),
+            repo: repo.repo_name(),
+        },
+    );
+    let worktree = resolve_fixer_worktree(
+        repo,
+        paths,
+        &item_id,
+        claim.worktree_path.as_deref(),
+        cfg.fixer.ttl_secs,
+    )?;
     let failure_json = claim
         .failure
         .as_ref()
@@ -199,7 +302,12 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
         &prompt,
         attempt,
         opts.background,
+        &guard,
     )?;
+    if opts.background {
+        guard.track(rep.pid.context("missing background fixer PID")?)?;
+        guard.sha.clear();
+    }
     metrics::record(
         &metrics::repo_metrics_path(&paths.root),
         &MetricsEvent::Fix {
@@ -274,6 +382,20 @@ pub fn run_detached_fixer(
     command: &str,
 ) -> Result<i32> {
     let fixers_dir = paths.root.join("fixers");
+    let (cfg, _, _, _) = load_trusted_target_config(repo, false)?;
+    let _guard = FixClaim {
+        repo,
+        name: format!("{}{}", cfg.queue.normalized_claimed_prefix(), item_id),
+        sha: std::env::var("MQ_FIX_CLAIM_SHA")
+            .ok()
+            .filter(|sha| {
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            .unwrap_or_default(),
+        remote: std::env::var("MQ_FIX_CLAIM_REMOTE")
+            .ok()
+            .filter(|s| !s.is_empty()),
+    };
     let pid_file = fixers_dir.join(format!("{item_id}.pid"));
     let failure_file = fixers_dir.join(format!("{item_id}.failure.json"));
     let prompt = fs::read_to_string(prompt_file).unwrap_or_default();
@@ -316,6 +438,7 @@ fn spawn_fixer(
     prompt: &str,
     attempt: u32,
     background: bool,
+    claim: &FixClaim,
 ) -> Result<FixReport> {
     if background {
         let prompt_file = fixers_dir.join(format!("{item_id}.prompt"));
@@ -330,6 +453,11 @@ fn spawn_fixer(
         let exe = std::env::current_exe().context("resolve git-mq executable for detached fixer")?;
         let mut cmd = Command::new(exe);
         cmd.current_dir(worktree)
+            .env("MQ_FIX_CLAIM_SHA", &claim.sha)
+            .env(
+                "MQ_FIX_CLAIM_REMOTE",
+                claim.remote.as_deref().unwrap_or_default(),
+            )
             .args(["fix", "--internal-run", "--item", item_id, "--worktree"])
             .arg(worktree)
             .arg("--prompt-file")
@@ -418,9 +546,7 @@ fn next_attempt(path: &Path, item_id: &str, max_attempts: u32) -> Option<u32> {
     }
     let next = count + 1;
     map.insert(item_id.to_string(), next);
-    if let Ok(json) = serde_json::to_string_pretty(&map) {
-        let _ = write_file_ensuring_dir(path, json.as_bytes());
-    }
+    crate::engine::lock::write_atomic(path, &serde_json::to_vec_pretty(&map).ok()?).ok()?;
     Some(next)
 }
 

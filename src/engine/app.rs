@@ -161,7 +161,14 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
     let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
     let _ = wt::auto_renew_if_active(repo, paths, &cfg);
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
-    let state = load_state(paths, repo, &target_branch, &target_sha, cfg.queue.batch_size);
+    let _lock = crate::engine::lock::StateLock::acquire_blocking(paths)?;
+    let state = crate::engine::store::strict_state(
+        paths,
+        repo,
+        &target_branch,
+        &target_sha,
+        cfg.queue.batch_size,
+    )?;
     let behind_target = repo.commits_behind(&state.target_sha);
     let stats = state.compute_stats();
     let queued = state
@@ -204,7 +211,7 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         state.next_action()
     };
     let mut active_locks: Vec<serde_json::Value> = Vec::new();
-    for lease in wt::load_all_leases_unlocked(paths) {
+    for lease in wt::lease::strict_leases(paths)? {
         if lease.state == wt::LeaseState::Reaped || lease.landed || lease.locks.is_empty() {
             continue;
         }

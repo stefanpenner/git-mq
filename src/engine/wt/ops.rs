@@ -9,15 +9,14 @@ use crate::engine::config::{load_trusted_target_config, MqConfig};
 use crate::engine::git::{GitRepo, RebaseOutcome};
 use crate::engine::lock::{MqPaths, StateLock};
 use crate::engine::metrics::now_unix;
-use crate::engine::proc::is_pid_alive;
-use crate::engine::store::{append_event, load_state};
+use crate::engine::proc::pid_start;
+use crate::engine::store::append_event;
 use crate::engine::sync::{latest_target_sha, SyncReport};
 use crate::engine::wt::gc::fire_on_prune;
 use crate::engine::wt::lease::{
     archive_ref_name, base_ref_name, canonicalize_best_effort, find_lease_by_worktree,
     live_dependents, load_all_leases_unlocked, read_lease_unlocked, resolve_from_parent,
     resolve_lease_name_unlocked, save_lease_unlocked, validate_lease_name, would_introduce_cycle,
-    wt_card_id,
 };
 use crate::engine::wt::pool::{
     allocate_free_slot_unlocked, clean_slot_worktree, create_slot_alias_symlink,
@@ -31,6 +30,7 @@ use crate::engine::wt::{
 
 pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<WtNewReport> {
     validate_lease_name(&opts.name)?;
+    let birth = opts.pid.map(pid_start).transpose()?.flatten();
     paths.ensure_dirs()?;
 
     let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
@@ -52,13 +52,9 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
     }
 
     let main_root = repo.main_root();
-    let _pool_lock = if (cfg.worktrees.pool_size > 0 && opts.path.is_none()) || !locks.is_empty() {
-        Some(StateLock::acquire_blocking(paths)?)
-    } else {
-        None
-    };
-
-    let existing = load_all_leases_unlocked(paths);
+    // Register dependencies under the same lock used by the expired-lease sweep.
+    let lock = StateLock::acquire_blocking(paths)?;
+    let existing = super::lease::strict_leases(paths)?;
     if !locks.is_empty() {
         for scope in &locks {
             if let Some(holder) = existing.iter().find(|l| {
@@ -200,6 +196,8 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty()));
 
     let lease = WorktreeLease {
+        pid_start: birth,
+        generation: super::lease::next_generation(&existing, &opts.name)?,
         name: opts.name.clone(),
         path: canonical_path.display().to_string(),
         branch,
@@ -225,21 +223,8 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         meta: opts.meta.clone(),
     };
 
-    {
-        let _lock = if _pool_lock.is_none() {
-            Some(StateLock::acquire_blocking(paths)?)
-        } else {
-            None
-        };
-        // Re-check uniqueness under lock.
-        if let Some(dup) = read_lease_unlocked(paths, &lease.name) {
-            if dup.state != LeaseState::Reaped {
-                bail!("lease '{}' was created concurrently", lease.name);
-            }
-        }
-        save_lease_unlocked(paths, &lease)?;
-    }
-    drop(_pool_lock);
+    save_lease_unlocked(paths, &lease)?;
+    drop(lock);
 
     let _ = append_event(
         paths,
@@ -310,14 +295,15 @@ pub fn wt_renew(
     Ok(lease)
 }
 
-/// Stamp/update first-class metadata (`card`/`goal`/`acceptance`/`activity_log`) and optional
-/// `owner` identity on a lease.
+/// Stamp/update first-class metadata (`group`/`goal`/`acceptance`/`activity_log`), optional
+/// `owner` identity, and optional worker `pid` attachment on a lease.
 pub fn wt_meta(
     repo: &GitRepo,
     paths: &MqPaths,
     name: Option<&str>,
     update: &LeaseMeta,
     owner: Option<&str>,
+    pid: Option<u32>,
 ) -> Result<WorktreeLease> {
     let lease_name = match name {
         Some(n) => resolve_lease_name_unlocked(paths, n).unwrap_or_else(|| n.to_string()),
@@ -328,6 +314,27 @@ pub fn wt_meta(
     let _lock = StateLock::acquire_blocking(paths)?;
     let mut lease = read_lease_unlocked(paths, &lease_name)
         .ok_or_else(|| anyhow!("lease '{lease_name}' not found"))?;
+    if update.group.is_some()
+        && update.group != lease.meta.group
+        && (lease.meta.group.is_some()
+            || lease.state != LeaseState::Active
+            || lease.failure_id.is_some())
+    {
+        bail!("cannot change group after enrollment");
+    }
+    if let Some(pid) = pid {
+        if lease.state != LeaseState::Active
+            || lease.submitted_item_id.is_some()
+            || lease.failure_id.is_some()
+        {
+            bail!("PID attachment requires an active unsubmitted lease");
+        }
+        if lease.pid.is_some_and(|old| old != pid) || lease.worker_dead() {
+            bail!("worker already attached to this lease");
+        }
+        lease.pid_start = pid_start(pid)?;
+        lease.pid = Some(pid);
+    }
     lease.meta.apply(update);
     if let Some(o) = owner {
         let trimmed = o.trim();
@@ -357,7 +364,7 @@ pub fn auto_renew_if_active(repo: &GitRepo, paths: &MqPaths, cfg: &MqConfig) -> 
         let _lock = StateLock::acquire_blocking(paths)?;
         let mut fid = None;
         if let Some(mut lease) = read_lease_unlocked(paths, &found.name) {
-            if lease.state == LeaseState::Active {
+            if lease.state == LeaseState::Active && lease.generation == found.generation {
                 let now = now_unix();
                 let ttl = cfg.worktrees.default_ttl_secs.max(1);
                 lease.expires_at = lease.expires_at.max(now.saturating_add(ttl));
@@ -379,8 +386,10 @@ pub fn auto_renew_if_active(repo: &GitRepo, paths: &MqPaths, cfg: &MqConfig) -> 
 /// `git mq wt dag`
 pub fn wt_dag(repo: &GitRepo, paths: &MqPaths) -> Result<DagReport> {
     let (cfg, _, _, target_branch) = load_trusted_target_config(repo, false)?;
-    let state: QueueState = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
-    let leases = load_all_leases_unlocked(paths);
+    let _lock = StateLock::acquire_blocking(paths)?;
+    let state: QueueState =
+        crate::engine::store::strict_state(paths, repo, &target_branch, "", cfg.queue.batch_size)?;
+    let leases = super::lease::strict_leases(paths)?;
     let now = now_unix();
 
     let by_name: HashMap<&str, &WorktreeLease> =
@@ -406,8 +415,7 @@ pub fn wt_dag(repo: &GitRepo, paths: &MqPaths) -> Result<DagReport> {
             continue;
         }
         let dependents = live_dependents(&leases, &l.name);
-        let expired = l.state == LeaseState::Active
-            && (now > l.expires_at || l.pid.is_some_and(|pid| !is_pid_alive(pid)));
+        let expired = l.state == LeaseState::Active && (now > l.expires_at || l.worker_dead());
         let queue_state = l.submitted_item_id.as_deref().and_then(|id| {
             state
                 .items
@@ -534,7 +542,8 @@ pub fn wt_rm(
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     let main_root = repo.main_root();
 
-    let all_leases = load_all_leases_unlocked(paths);
+    let lock = StateLock::acquire_blocking(paths)?;
+    let all_leases = super::lease::strict_leases(paths)?;
     let lease = all_leases
         .iter()
         .find(|l| l.name == name)
@@ -610,7 +619,6 @@ pub fn wt_rm(
     };
 
     {
-        let _lock = StateLock::acquire_blocking(paths)?;
         if let Some(mut cur) = read_lease_unlocked(paths, name) {
             cur.state = LeaseState::Reaped;
             cur.owner = None;
@@ -625,6 +633,7 @@ pub fn wt_rm(
         }
     }
 
+    drop(lock);
     if !parked {
         fire_on_prune(&cfg, &main_root, &lease.path, name, outcome);
     }
@@ -669,7 +678,10 @@ pub fn prepare_leased_submit(
     head_sha: &str,
     explicit_branch: Option<&str>,
 ) -> Result<Option<LeasedSubmitMeta>> {
-    let Some(lease) = find_lease_by_worktree(paths, repo.root()) else {
+    let Some(lease) = super::lease::strict_leases(paths)?.into_iter().find(|l| {
+        l.state != LeaseState::Reaped
+            && canonicalize_best_effort(std::path::Path::new(&l.path)) == repo.root()
+    }) else {
         return Ok(None);
     };
     if let Some(br) = explicit_branch {
@@ -722,6 +734,7 @@ pub fn prepare_leased_submit(
     }
 
     Ok(Some(LeasedSubmitMeta {
+        generation: lease.generation,
         lease_name: lease.name,
         base_sha,
         deps: lease.deps,
@@ -729,31 +742,6 @@ pub fn prepare_leased_submit(
         session: lease.session.or(lease.origin_session),
         replaces_failure_id: lease.failure_id,
     }))
-}
-
-/// Transition lease `Active -> Submitted` (clearing `owner`: 1 Lease = 1 Deliverable).
-pub fn mark_lease_submitted(
-    repo: &GitRepo,
-    paths: &MqPaths,
-    lease_name: &str,
-    item_id: &str,
-    sha: &str,
-) -> Result<()> {
-    let _lock = StateLock::acquire_blocking(paths)?;
-    if let Some(mut lease) = read_lease_unlocked(paths, lease_name) {
-        lease.state = LeaseState::Submitted;
-        lease.owner = None;
-        lease.pid = None;
-        lease.submitted_item_id = Some(item_id.to_string());
-        lease.submitted_sha = Some(sha.to_string());
-        lease.failure_id = None;
-        lease.updated_at = now_unix();
-        save_lease_unlocked(paths, &lease)?;
-    }
-    let card_id = wt_card_id(lease_name);
-    let _ = fs::remove_file(paths.failure_path(&card_id));
-    repo.delete_local_ref(&format!("refs/mq/claimed/{card_id}"));
-    Ok(())
 }
 
 /// Rebase a leased worktree via `git rebase --onto <new_base> refs/mq/base/<name>`,

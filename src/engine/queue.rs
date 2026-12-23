@@ -14,7 +14,7 @@ use crate::engine::git::{GitRepo, PreflightResult};
 use crate::engine::lock::{write_atomic, DrainLock, FastLaneLock, MqPaths};
 use crate::engine::metrics::now_unix;
 use crate::engine::store::{append_event, load_state, update_state};
-use crate::engine::sync::{latest_target_sha, run_hook, run_hook_envs};
+use crate::engine::sync::{latest_target_sha, run_hook};
 use crate::engine::wt;
 
 /// Options for `git mq submit`.
@@ -28,6 +28,7 @@ pub struct SubmitOptions {
     pub owner: Option<String>,
     pub session: Option<String>,
     pub task_id: Option<String>,
+    pub group: Option<String>,
     pub local_only: bool,
     pub allow_dirty: bool,
     pub no_preflight: bool,
@@ -200,12 +201,11 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         run_hook(&cfg.hooks.pre_submit, repo.root(), "MQ_SUBMIT_SHA", &sha)?;
     }
 
-    repo.publish_queue_ref(queue_remote.as_deref(), &ref_name, &sha)?;
-
-    let effective_replaces = opts
-        .replaces
-        .clone()
-        .or_else(|| leased_meta.as_ref().and_then(|m| m.replaces_failure_id.clone()));
+    let effective_replaces = opts.replaces.clone().or_else(|| {
+        leased_meta
+            .as_ref()
+            .and_then(|m| m.replaces_failure_id.clone())
+    });
 
     let effective_owner = opts
         .owner
@@ -241,145 +241,212 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         owner: None,
         owner_expires_at: None,
         owner_transfers: 0,
+        group: opts.group.clone(),
+        origin_session: opts.session.clone(),
+        lease_generation: None,
+        dispatch_until: None,
         replaced_by: None,
         traceparent: crate::engine::otel::current_env_traceparent(),
     };
 
-    // Short StateLock RMW ONLY — never blocks on DrainLock while a batch is verifying.
-    let new_ref_name = item.ref_name.clone();
-    let mut reaped_on_replace: Vec<QueueItem> = Vec::new();
-    if let Err(err) = update_state(
+    // Prepare the entire handoff before creating the ref. StateLock acquisition
+    // replays an interrupted publication before any subsequent writer can run.
+    let lock = crate::engine::lock::StateLock::acquire_blocking(paths)?;
+    let mut state = crate::engine::store::strict_state(
         paths,
         repo,
         &target_branch,
         &target_sha,
         cfg.queue.batch_size,
-        |state| {
-            if let Some(ref old_id) = effective_replaces {
-                let now = now_unix();
-                let old_snapshot = state.items.iter().find(|i| i.id == *old_id).cloned();
-                if let Some(ref old_item) = old_snapshot {
-                    if matches!(old_item.state, ItemState::Testing) {
-                        bail!(
-                            "item '{old_id}' is currently testing in an active batch; wait for completion before replacing"
-                        );
-                    }
-                }
-                // No resurrection (StackOwnership.tla): replacing a failure whose owner window already
-                // lapsed is a FRESH submission. The old item is reaped first (its blocked dependents
-                // get `parent_cancelled`) and nothing is rewired onto the new item.
-                let expired = old_snapshot.as_ref().is_some_and(|o| {
-                    o.state.is_active_failure()
-                        && o.owner_expires_at.is_some()
-                        && !o.owner_alive(now)
-                });
-                if expired && *old_id != id {
-                    let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
-                    let mut plan = vec![(
-                        old_id.clone(),
-                        QuarantineReason::Abandoned,
-                        format!("owner window expired; superseded by fresh submission {id}"),
-                    )];
-                    for d in unlanded_descendants(&state.items, old_id, &lease_ctx) {
-                        plan.push((
-                            d,
-                            QuarantineReason::Cancelled,
-                            format!("parent {old_id} abandoned: owner window expired"),
-                        ));
-                    }
-                    reaped_on_replace =
-                        cancel_in_state(repo, paths, &cfg, queue_remote.as_deref(), state, &plan)?;
-                } else {
-                    if *old_id != id {
-                        let old_queue_ref =
-                            format!("{}{old_id}", cfg.queue.normalized_ref_prefix());
-                        let _ = repo.delete_ref(queue_remote.as_deref(), &old_queue_ref);
-                    }
-                    let old_failed = format!("{}{old_id}", cfg.queue.normalized_failed_prefix());
-                    let old_claimed = format!("{}{old_id}", cfg.queue.normalized_claimed_prefix());
-                    let _ = repo.delete_ref(queue_remote.as_deref(), &old_failed);
-                    let _ = repo.delete_ref(queue_remote.as_deref(), &old_claimed);
-                    let _ = fs::remove_file(paths.failure_path(old_id));
-
-                    // Retarget EVERY unlanded dependent of `old_id` onto the replacement `id`.
-                    for dep_item in state.items.iter_mut().filter(|i| {
-                        !matches!(i.state, ItemState::Landed) && i.id != *old_id && i.id != id
-                    }) {
-                        if dep_item.after.iter().any(|d| d == old_id) {
-                            let mut rewritten = Vec::with_capacity(dep_item.after.len());
-                            for dep in &dep_item.after {
-                                let next_dep = if dep == old_id { &id } else { dep };
-                                if !rewritten.iter().any(|existing: &String| existing == next_dep) {
-                                    rewritten.push(next_dep.clone());
-                                }
-                            }
-                            dep_item.after = rewritten;
-                        }
-                    }
-
-                    if *old_id != id {
-                        state.replacements.insert(old_id.clone(), id.clone());
-                        if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
-                            if !matches!(old_item.state, ItemState::Quarantined(r) if r.is_cancellation()) {
-                                old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
-                                old_item.finished_at = Some(ts);
-                                old_item.failure_summary = Some(format!("replaced by {id}"));
-                                old_item.replaced_by = Some(id.clone());
-                                old_item.owner_expires_at = None;
-                            } else if old_item.replaced_by.is_none() {
-                                old_item.replaced_by = Some(id.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
-            item.after = validate_and_canonicalize_after(
-                &state.items,
-                &lease_ctx,
-                &raw_after,
-                Some(&id),
-            )?;
-            if let Some(existing) = state.items.iter_mut().find(|i| i.id == id) {
-                *existing = item.clone();
-            } else {
-                state.items.push(item.clone());
-            }
-            if let Some(pid) = opts.register_watcher_pid {
-                crate::engine::fixer::write_watcher_pid(&paths.root, &id, pid);
-            }
-            Ok(())
-        },
-    ) {
-        if effective_replaces.as_deref() != Some(id.as_str()) {
-            let _ = repo.delete_ref(queue_remote.as_deref(), &new_ref_name);
-        }
-        return Err(err);
+    )?;
+    let leases = wt::lease::strict_leases(paths)?;
+    if state.items.iter().any(|i| i.id == id)
+        || state.replacements.contains_key(&id)
+        || state
+            .failure_receipts
+            .iter()
+            .any(|r| r.id.as_ref() == Some(&id))
+        || repo.rev_parse_opt(&item.ref_name).is_some()
+    {
+        bail!("queue item '{id}' already exists; use a unique name");
     }
-    for it in &reaped_on_replace {
+    let submitting = if let Some(meta) = &leased_meta {
+        let lease = leases
+            .iter()
+            .find(|l| l.name == meta.lease_name)
+            .context("lease disappeared during submission")?;
+        if lease.generation != meta.generation
+            || lease.state != wt::LeaseState::Active
+            || lease.failure_id != meta.replaces_failure_id
+            || lease.worker_dead()
+            || lease.owner != meta.owner
+        {
+            bail!("lease changed or expired during submission");
+        }
+        if lease.meta.group.is_some() && item.group.is_some() && lease.meta.group != item.group {
+            bail!("cannot override the enrolled group");
+        }
+        item.group = lease.meta.group.clone().or(item.group);
+        item.origin_session = lease.origin_session.clone();
+        Some(lease)
+    } else {
+        None
+    };
+
+    let mut removed = Vec::new();
+    let mut cancelled = Vec::new();
+    let mut deps = raw_after;
+    let mut predecessor = None;
+    if let Some(old_id) = effective_replaces.as_ref() {
+        let old = state
+            .items
+            .iter()
+            .find(|i| i.id == *old_id)
+            .with_context(|| format!("unknown or superseded replacement target '{old_id}'"))?
+            .clone();
+        if !matches!(old.state, ItemState::Queued) && !old.state.is_active_failure() {
+            bail!("cannot replace '{old_id}' while {}", old.state.label());
+        }
+        if old.state.is_active_failure()
+            && old.owner_expires_at.is_some()
+            && !old.owner_alive(now_unix())
+        {
+            // StackOwnership: expiry starts a fresh submission, never a revival.
+            let ctx = wt::build_lease_dep_context_for_state(paths, &state);
+            let mut plan = vec![(
+                old_id.clone(),
+                QuarantineReason::Abandoned,
+                format!("owner window expired; superseded by fresh submission {id}"),
+            )];
+            for d in unlanded_descendants(&state.items, old_id, &ctx) {
+                plan.push((
+                    d,
+                    QuarantineReason::Cancelled,
+                    format!("parent {old_id} abandoned: owner window expired"),
+                ));
+            }
+            cancelled = stage_cancellations(&mut state, &plan, ts);
+            removed.clone_from(&cancelled);
+        } else {
+            predecessor = Some(old_id);
+            item.group.clone_from(&old.group);
+            item.origin_session.clone_from(&old.origin_session);
+            item.lease_id.clone_from(&old.lease_id);
+            deps.extend(old.after.iter().cloned());
+            for dep in &mut state.items {
+                if dep.id == *old_id {
+                    dep.state = ItemState::Quarantined(QuarantineReason::Cancelled);
+                    dep.finished_at = Some(ts);
+                    dep.failure_summary = Some(format!("replaced by {id}"));
+                    dep.replaced_by = Some(id.clone());
+                    dep.owner_expires_at = None;
+                    dep.dispatch_until = None;
+                } else if !matches!(dep.state, ItemState::Landed) && dep.after.contains(old_id) {
+                    dep.after.retain(|d| d != old_id);
+                    if !dep.after.contains(&id) {
+                        dep.after.push(id.clone());
+                    }
+                }
+            }
+            state.replacements.insert(old_id.clone(), id.clone());
+            removed.push(old);
+        }
+    }
+    let ctx = wt::build_lease_dep_context_for_state(paths, &state);
+    item.after = validate_and_canonicalize_after(&state.items, &ctx, &deps, Some(&id))?;
+
+    let mut submitted = Vec::new();
+    for lease in &leases {
+        let original = item.lease_id.as_ref() == Some(&lease.name);
+        let follows = predecessor.is_some() && lease.submitted_item_id.as_ref() == predecessor;
+        if !original && !follows && submitting != Some(lease) {
+            continue;
+        }
+        if original {
+            if submitting != Some(lease)
+                && (lease.state == wt::LeaseState::Reaped
+                    || (lease.submitted_item_id != effective_replaces
+                        && lease.failure_id != effective_replaces))
+            {
+                bail!("replacement lease changed during submission");
+            }
+            item.lease_generation = Some(lease.generation);
+        }
+        let mut next = lease.clone();
+        if original {
+            next.meta.group.clone_from(&item.group);
+        }
+        next.state = wt::LeaseState::Submitted;
+        next.owner = None;
+        next.pid = None;
+        next.pid_start = None;
+        next.submitted_item_id = Some(id.clone());
+        // Cross-worktree replacements do not move the original worktree HEAD.
+        if submitting == Some(lease) || !follows {
+            next.submitted_sha = Some(sha.clone());
+        }
+        next.failure_id = None;
+        next.updated_at = ts;
+        submitted.push(next);
+    }
+    state.items.push(item.clone());
+    state.updated_at = ts;
+    state.prune_cancelled_items(|id| {
+        crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some()
+    });
+    let mut obsolete_refs = Vec::new();
+    let mut cards = Vec::new();
+    for old in &removed {
+        obsolete_refs.push(old.ref_name.clone());
+        obsolete_refs.push(format!(
+            "{}{}",
+            cfg.queue.normalized_failed_prefix(),
+            old.id
+        ));
+        cards.push(old.id.clone());
+    }
+    cards.extend(submitted.iter().map(|l| wt::wt_card_id(&l.name)));
+    obsolete_refs.extend(
+        cards
+            .iter()
+            .map(|c| format!("{}{c}", cfg.queue.normalized_claimed_prefix())),
+    );
+    let intent = SubmitIntent {
+        state,
+        submitted,
+        obsolete_refs,
+        cards,
+    };
+    write_atomic(&paths.root.join(INTENT), &serde_json::to_vec(&intent)?)?;
+    repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &sha)?;
+    if let Some(pid) = opts.register_watcher_pid {
+        crate::engine::fixer::write_watcher_pid(&paths.root, &id, pid);
+    }
+    intent.commit(paths)?;
+    drop(lock);
+    if let Some(remote) = queue_remote {
+        for name in &intent.obsolete_refs {
+            let _ = GitRepo::run_git(repo.root(), &["push", &remote, &format!(":{name}")]);
+        }
+    }
+    for it in &cancelled {
         let _ = wt::on_item_cancelled(paths, &cfg, it);
     }
-    let post_submit = (|| -> Result<()> {
-        if let Some(ref meta) = leased_meta {
-            wt::mark_lease_submitted(repo, paths, &meta.lease_name, &id, &sha)?;
-        }
-        append_event(
-            paths,
-            &EventRecord {
-                ts,
-                kind: "submitted".into(),
-                item_id: Some(id.clone()),
-                slug: Some(item.slug.clone()),
-                task_id: item.task_id.clone(),
-                state: Some(item.state.label().into()),
-                batch_number: None,
-                sha: Some(sha),
-                duration_secs: None,
-                detail: Some(format!("priority={}", opts.priority)),
-            },
-        )?;
-        Ok(())
-    })();
+    let post_submit = append_event(
+        paths,
+        &EventRecord {
+            ts,
+            kind: "submitted".into(),
+            item_id: Some(id.clone()),
+            slug: Some(item.slug.clone()),
+            task_id: item.task_id.clone(),
+            state: Some(item.state.label().into()),
+            batch_number: None,
+            sha: Some(sha),
+            duration_secs: None,
+            detail: Some(format!("priority={}", opts.priority)),
+        },
+    );
     if let Err(err) = post_submit {
         if opts.register_watcher_pid.is_some() {
             let _ = fs::remove_file(crate::engine::fixer::watcher_pid_path(&paths.root, &id));
@@ -390,9 +457,66 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     Ok(item)
 }
 
+const INTENT: &str = "submit-intent.json";
+
+/// A single redo record is sufficient: the writer holds StateLock from prepare
+/// through commit, and every new lock holder first resolves the previous record.
+/// The last item is the new submission. Its exact Git ref is the commit marker.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SubmitIntent {
+    state: QueueState,
+    submitted: Vec<wt::WorktreeLease>,
+    obsolete_refs: Vec<String>,
+    cards: Vec<String>,
+}
+
+impl SubmitIntent {
+    fn commit(&self, paths: &MqPaths) -> Result<()> {
+        for lease in &self.submitted {
+            wt::validate_lease_name(&lease.name)?;
+            wt::lease::save_lease_unlocked(paths, lease)?;
+        }
+        for name in &self.obsolete_refs {
+            GitRepo::run_git(paths.root.parent().unwrap(), &["update-ref", "-d", name])?;
+        }
+        for card in &self.cards {
+            let _ = fs::remove_file(paths.failure_path(card));
+        }
+        crate::engine::store::save_state(paths, &self.state)?;
+        fs::remove_file(paths.root.join(INTENT))?;
+        Ok(())
+    }
+}
+
+pub(super) fn recover_submit(paths: &MqPaths) -> Result<()> {
+    let path = paths.root.join(INTENT);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let intent: SubmitIntent = serde_json::from_slice(&fs::read(&path)?)?;
+    let item = intent.state.items.last().context("empty submit intent")?;
+    let refs = GitRepo::run_git(
+        paths.root.parent().unwrap(),
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            &item.ref_name,
+        ],
+    )?;
+    if refs.trim().is_empty() {
+        // The writer lost the lock before publishing. Leave the lease untouched.
+        fs::remove_file(path)?;
+    } else if refs.trim() == format!("{} {}", item.ref_name, item.sha) {
+        intent.commit(paths)?;
+    } else {
+        bail!("queue ref mismatch for pending submission {}", item.id);
+    }
+    Ok(())
+}
+
 /// Validate and canonicalize raw `after` entries using the unified [`DepResolver`]:
 /// - Rejects cycles (`DepResolution::Cycle`) and missing/cancelled targets (`DepResolution::Missing`).
-/// - Drops already-satisfied (`Landed`) dependencies.
+/// - Drops already-satisfied (`Landed`) dependencies and direct self/replacement-target tokens.
 /// - Rewrites superseded item IDs (`replaced_by` / `state.replacements`) onto their canonical
 ///   active replacement while preserving live worktree lease names.
 fn validate_and_canonicalize_after(
@@ -413,7 +537,7 @@ fn validate_and_canonicalize_after(
         if dep.is_empty() {
             continue;
         }
-        if self_id.is_some_and(|sid| sid == dep) {
+        if self_id.is_some_and(|sid| sid == dep || resolver.canonical_token(dep) == sid) {
             continue;
         }
         match resolver.resolve_dep(self_id, dep, &landed, None) {
@@ -565,6 +689,7 @@ pub fn retry_item(
         let _ = repo.delete_ref(queue_remote.as_deref(), &claimed_ref);
         let _ = fs::remove_file(paths.failure_path(&item.id));
 
+        item.dispatch_until = None;
         item.state = ItemState::Queued;
         item.finished_at = None;
         item.failure_summary = None;
@@ -668,6 +793,46 @@ pub fn cancel_in_state(
     plan: &[(String, QuarantineReason, String)],
 ) -> Result<Vec<QueueItem>> {
     let ts = now_unix();
+    let out = stage_cancellations(state, plan, ts);
+    for item in &out {
+        let ItemState::Quarantined(reason) = item.state else {
+            unreachable!()
+        };
+        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
+        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
+        let _ = repo.delete_ref(remote, &item.ref_name);
+        let _ = repo.delete_ref(remote, &failed_ref);
+        let _ = repo.delete_ref(remote, &claimed_ref);
+        let _ = fs::remove_file(paths.failure_path(&item.id));
+        append_event(
+            paths,
+            &EventRecord {
+                ts,
+                kind: if reason == QuarantineReason::Abandoned {
+                    "abandoned"
+                } else {
+                    "cancelled"
+                }
+                .into(),
+                item_id: Some(item.id.clone()),
+                slug: Some(item.slug.clone()),
+                task_id: item.task_id.clone(),
+                state: Some(item.state.label().into()),
+                batch_number: None,
+                sha: Some(item.sha.clone()),
+                duration_secs: None,
+                detail: item.failure_summary.clone(),
+            },
+        )?;
+    }
+    Ok(out)
+}
+
+fn stage_cancellations(
+    state: &mut QueueState,
+    plan: &[(String, QuarantineReason, String)],
+    ts: u64,
+) -> Vec<QueueItem> {
     let mut out = Vec::new();
     for (id, reason, summary) in plan {
         let Some(item) = state.items.iter_mut().find(|i| &i.id == id) else {
@@ -678,39 +843,25 @@ pub fn cancel_in_state(
             ItemState::Quarantined(r) if r.is_cancellation() => continue,
             _ => {}
         }
-        let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
-        let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
-        let _ = repo.delete_ref(remote, &item.ref_name);
-        let _ = repo.delete_ref(remote, &failed_ref);
-        let _ = repo.delete_ref(remote, &claimed_ref);
-        let _ = fs::remove_file(paths.failure_path(&item.id));
+        item.dispatch_until = None;
+        if item.group.is_some() || item.origin_session.is_some() || item.lease_id.is_some() {
+            state
+                .failure_receipts
+                .push(crate::core::state::FailureReceipt {
+                    id: Some(item.id.clone()),
+                    lease_id: item.lease_id.clone(),
+                    group: item.group.clone(),
+                    origin_session: item.origin_session.clone(),
+                    generation: item.lease_generation,
+                });
+        }
         item.state = ItemState::Quarantined(*reason);
         item.finished_at = Some(ts);
         item.failure_summary = Some(summary.clone());
         item.owner_expires_at = None;
         out.push(item.clone());
-        append_event(
-            paths,
-            &EventRecord {
-                ts,
-                kind: if *reason == QuarantineReason::Abandoned {
-                    "abandoned"
-                } else {
-                    "cancelled"
-                }
-                .into(),
-                item_id: Some(id.clone()),
-                slug: Some(item.slug.clone()),
-                task_id: item.task_id.clone(),
-                state: Some(item.state.label().into()),
-                batch_number: None,
-                sha: Some(item.sha.clone()),
-                duration_secs: None,
-                detail: Some(summary.clone()),
-            },
-        )?;
     }
-    Ok(out)
+    out
 }
 
 /// Bump an item's priority (used by TUI `[P]` control).
@@ -818,8 +969,8 @@ pub fn record_landed(
     }
 }
 
-/// Quarantine an item, write its `<=2 KB` `failure.json`, move its ref, and run `on_fail`.
-pub fn quarantine_item(
+/// Quarantine an item, write its `<=2 KB` `failure.json`, move its ref, and reserve hook dispatch.
+pub(super) fn quarantine_item(
     repo: &GitRepo,
     paths: &MqPaths,
     cfg: &MqConfig,
@@ -827,7 +978,7 @@ pub fn quarantine_item(
     state: &mut QueueState,
     item_id: &str,
     detail: &BatchFailDetail,
-) -> Result<()> {
+) -> Result<FailureDispatch> {
     let ts = now_unix();
     let blocked: Vec<String> = {
         let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
@@ -836,9 +987,11 @@ pub fn quarantine_item(
             .filter(|d| state.items.iter().any(|i| &i.id == d && matches!(i.state, ItemState::Queued)))
             .collect()
     };
-    let Some(item) = state.items.iter_mut().find(|i| i.id == item_id) else {
-        return Ok(());
-    };
+    let item = state
+        .items
+        .iter_mut()
+        .find(|i| i.id == item_id)
+        .context("missing quarantine item")?;
     let owner = item.owner.clone().or_else(|| item.submitted_by.clone());
     let owner_expires_at = ts.saturating_add(cfg.queue.owner_ttl_secs.max(1));
 
@@ -899,10 +1052,7 @@ pub fn quarantine_item(
         failed_ref: failed_ref.clone(),
         submitted_by: item.submitted_by.clone(),
         session: item.session.clone(),
-        origin_session: lease_info
-            .as_ref()
-            .and_then(|l| l.origin_session.clone())
-            .or_else(|| item.session.clone()),
+        origin_session: item.origin_session.clone(),
         worktree_path: lease_info.as_ref().map(|l| l.path.clone()),
         branch: lease_info
             .as_ref()
@@ -955,6 +1105,31 @@ pub fn quarantine_item(
     )?;
 
     if !cfg.hooks.on_fail.trim().is_empty() {
+        item.dispatch_until = Some(now_unix().saturating_add(30));
+    }
+    Ok(FailureDispatch {
+        item: item.clone(),
+        watched: crate::engine::fixer::active_watcher_pid(&paths.root, item_id).is_some(),
+    })
+}
+
+pub(super) struct FailureDispatch {
+    item: QueueItem,
+    watched: bool,
+}
+
+/// Hooks can synchronously claim, replace or cancel. Never call them from an RMW.
+pub(super) fn dispatch_failure(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    dispatch: &FailureDispatch,
+    base: &str,
+) -> Result<()> {
+    let item = &dispatch.item;
+    wt::on_item_settled(repo, paths, cfg, item, false, Some(&item.id), base)?;
+    if !cfg.hooks.on_fail.trim().is_empty() {
+        let fail_path = paths.failure_path(&item.id);
         let fail_path_str = fail_path.display().to_string();
         let mut envs: Vec<(&str, &str)> = vec![
             ("MQ_FAILURE_JSON", &fail_path_str),
@@ -966,7 +1141,21 @@ pub fn quarantine_item(
         if let Some(ref session) = item.session {
             envs.push(("MQ_SESSION", session));
         }
-        let _ = run_hook_envs(&cfg.hooks.on_fail, repo.root(), &envs);
+        // A single-ID waiter can drop its guard as soon as quarantine becomes visible.
+        if dispatch.watched {
+            envs.push(("MQ_WATCHED_ITEM", &item.id));
+        }
+        let _ = super::proc::shell_command(&cfg.hooks.on_fail)
+            .current_dir(repo.root())
+            .envs(envs)
+            .stdout(Stdio::from(std::io::stderr()))
+            .status();
+        update_state(paths, repo, "", "", cfg.queue.batch_size, |state| {
+            if let Some(current) = state.items.iter_mut().find(|i| i.id == item.id) {
+                current.dispatch_until = None;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -985,5 +1174,80 @@ fn sanitize_slug(raw: &str) -> String {
         "item".into()
     } else {
         trimmed.chars().take(40).collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::scheduler::LeaseDepContext;
+
+    fn mk(id: &str, state: ItemState) -> QueueItem {
+        QueueItem {
+            id: id.into(),
+            slug: id.into(),
+            sha: format!("sha-{id}"),
+            branch: id.into(),
+            ref_name: format!("refs/mq/queue/{id}"),
+            priority: Priority::Normal,
+            after: Vec::new(),
+            submitted_at: 1,
+            state,
+            landed_sha: None,
+            finished_at: None,
+            verify_secs: None,
+            failure_summary: None,
+            repro_cmd: None,
+            submitted_by: None,
+            session: None,
+            base_sha: None,
+            lease_id: None,
+            task_id: None,
+            title: None,
+            impact: None,
+            owner: None,
+            owner_expires_at: None,
+            owner_transfers: 0,
+            group: None,
+            origin_session: None,
+            lease_generation: None,
+            dispatch_until: None,
+            replaced_by: None,
+            traceparent: None,
+        }
+    }
+
+    #[test]
+    fn validate_and_canonicalize_after_resolves_replacements_drops_landed_and_dedups() {
+        let mut p1 = mk("p-v1", ItemState::Quarantined(QuarantineReason::Cancelled));
+        p1.failure_summary = Some("replaced by p-v2".into());
+        let mut p2 = mk("p-v2", ItemState::Quarantined(QuarantineReason::Cancelled));
+        p2.replaced_by = Some("p-v3".into());
+        let mut p3 = mk("p-v3", ItemState::Queued);
+        let ctx = LeaseDepContext::default();
+
+        let raw = vec!["p-v1".into(), "p-v2".into(), "child".into()];
+        let items = vec![p1.clone(), p2.clone(), p3.clone()];
+        assert_eq!(
+            validate_and_canonicalize_after(&items, &ctx, &raw, Some("child")).unwrap(),
+            vec!["p-v3"]
+        );
+        let state = QueueState {
+            items: items.clone(),
+            ..Default::default()
+        };
+        assert!(has_unlanded_deps_in_state(&state, &ctx, &raw[..2]));
+
+        p3.state = ItemState::Landed;
+        let landed_items = vec![p1, p2, p3];
+        assert!(
+            validate_and_canonicalize_after(&landed_items, &ctx, &raw, Some("child"))
+                .unwrap()
+                .is_empty()
+        );
+        let landed_state = QueueState {
+            items: landed_items,
+            ..Default::default()
+        };
+        assert!(!has_unlanded_deps_in_state(&landed_state, &ctx, &raw[..2]));
     }
 }

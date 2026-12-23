@@ -87,8 +87,8 @@ pub struct WorktreeUiRow {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub card: Option<String>,
+    #[serde(flatten, with = "crate::core::state::group_keys")]
+    pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,7 +130,7 @@ impl WorktreeUiRow {
             kind: "leased".into(),
             status: None,
             dirty: None,
-            card: node.meta.card.clone(),
+            group: node.meta.group.clone(),
             goal: node.meta.goal.clone(),
             acceptance: node.meta.acceptance.clone(),
             activity_log: node.meta.activity_log.clone(),
@@ -167,7 +167,7 @@ impl WorktreeUiRow {
             state: None,
             status: Some(e.label().into()),
             dirty: Some(e.dirty),
-            card: None,
+            group: None,
             goal: None,
             acceptance: None,
             activity_log: None,
@@ -2651,8 +2651,14 @@ mod rex_pane_tests {
             ]}]}
           ]
         }"#;
-        assert_eq!(find_rex_block_by_label(json, "d3d9-bringup").as_deref(), Some("block:w1"));
-        assert_eq!(find_rex_block_by_label(json, "PERF-CONVERGE").as_deref(), Some("block:w2"));
+        assert_eq!(
+            find_rex_block_by_label(json, "d3d9-bringup").as_deref(),
+            Some("block:w1")
+        );
+        assert_eq!(
+            find_rex_block_by_label(json, "PERF-CONVERGE").as_deref(),
+            Some("block:w2")
+        );
         assert_eq!(find_rex_block_by_label(json, "missing"), None);
     }
 }

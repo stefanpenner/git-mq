@@ -16,4 +16,5 @@ pub mod queue;
 pub mod runner;
 pub mod store;
 pub mod sync;
+pub mod watch;
 pub mod wt;

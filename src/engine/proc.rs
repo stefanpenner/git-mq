@@ -57,22 +57,86 @@ pub fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>>
     Ok(fs::read(path)?)
 }
 
-/// Return true if a PID currently refers to a live OS process.
-#[cfg(unix)]
-pub fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
+/// Only a definite death (including PID reuse) overrides the lease TTL.
+pub fn pid_dead(pid: u32, birth: Option<u64>) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
         return true;
     }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    if let Some((start, zombie)) = process_info(pid) {
+        return zombie || birth.is_some_and(|old| old != start);
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: signal zero probes existence without sending a signal.
+        (unsafe { libc::kill(pid as i32, 0) != 0 })
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    !pid_dead(pid, None)
+}
+
+pub fn pid_start(pid: u32) -> Result<Option<u64>> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        bail!("expected a positive process ID");
+    }
+    Ok(process_info(pid).map(|(start, _)| start))
+}
+
+#[cfg(target_os = "macos")]
+fn process_info(pid: u32) -> Option<(u64, bool)> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: proc_pidinfo fills the entire BSD record on a full-size return.
+    let info = unsafe {
+        if libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        info.assume_init()
+    };
+    Some((
+        info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        info.pbi_status == 5,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn process_info(pid: u32) -> Option<(u64, bool)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields 3 (state) and 22 (starttime) follow a parenthesized, arbitrary comm.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let zombie = fields.next()? == "Z";
+    Some((fields.nth(18)?.parse().ok()?, zombie))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn process_info(pid: u32) -> Option<(u64, bool)> {
+    use std::hash::{Hash, Hasher};
+    let out = Command::new("ps")
+        .env("LC_ALL", "C")
+        .args(["-p", &pid.to_string(), "-o", "stat=", "-o", "lstart="])
+        .output()
+        .ok()?;
+    let line = std::str::from_utf8(&out.stdout).ok()?.trim();
+    let (state, start) = line.split_once(' ')?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    start.trim().hash(&mut hash);
+    Some((hash.finish(), state.starts_with('Z')))
 }
 
 #[cfg(not(unix))]
-pub fn is_pid_alive(_pid: u32) -> bool {
-    false
+fn process_info(_: u32) -> Option<(u64, bool)> {
+    None
 }
 
 /// Terminate a child and its entire Unix process group on timeout or cancellation.
@@ -268,4 +332,14 @@ pub fn run_json_plugin<Req: Serialize, Resp: DeserializeOwned>(
             err_s.trim()
         )
     })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn rejects_reused_pid() {
+    let pid = std::process::id();
+    let start = pid_start(pid).unwrap().unwrap();
+    assert!(!pid_dead(pid, Some(start)));
+    assert!(pid_dead(pid, Some(start.wrapping_add(1))));
+    assert!(pid_start(0).is_err());
 }

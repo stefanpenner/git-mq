@@ -16,24 +16,33 @@ pub fn load_state(
     target_sha: &str,
     default_batch_size: usize,
 ) -> QueueState {
-    if let Ok(raw) = fs::read_to_string(&paths.state_file) {
-        if let Ok(mut s) = serde_json::from_str::<QueueState>(&raw) {
-            s.repo_name = repo.repo_name();
-            if !target_branch.is_empty() {
-                s.target_branch = target_branch.to_string();
-            }
-            if !target_sha.is_empty()
-                && (s.target_sha.is_empty()
-                    || s.target_sha == target_sha
-                    || !repo.is_ancestor(target_sha, &s.target_sha))
-            {
-                s.target_sha = target_sha.to_string();
-            }
-            s.paused = paths.is_paused();
-            return s;
+    strict_state(paths, repo, target_branch, target_sha, default_batch_size).unwrap_or_default()
+}
+
+pub(crate) fn strict_state(
+    paths: &MqPaths,
+    repo: &GitRepo,
+    target_branch: &str,
+    target_sha: &str,
+    default_batch_size: usize,
+) -> Result<QueueState> {
+    if paths.state_file.try_exists()? {
+        let mut s: QueueState = serde_json::from_slice(&fs::read(&paths.state_file)?)?;
+        s.repo_name = repo.repo_name();
+        if !target_branch.is_empty() {
+            s.target_branch = target_branch.to_string();
         }
+        if !target_sha.is_empty()
+            && (s.target_sha.is_empty()
+                || s.target_sha == target_sha
+                || !repo.is_ancestor(target_sha, &s.target_sha))
+        {
+            s.target_sha = target_sha.to_string();
+        }
+        s.paused = paths.is_paused();
+        return Ok(s);
     }
-    QueueState {
+    Ok(QueueState {
         repo_name: repo.repo_name(),
         target_branch: target_branch.to_string(),
         target_sha: target_sha.to_string(),
@@ -48,9 +57,10 @@ pub fn load_state(
         lifetime_quarantined: 0,
         lifetime_conflicts: 0,
         lifetime_gate_failures: 0,
+        failure_receipts: Vec::new(),
         replacements: std::collections::BTreeMap::new(),
         items: Vec::new(),
-    }
+    })
 }
 
 /// Atomically persist `state.json`.
@@ -74,7 +84,7 @@ where
     F: FnOnce(&mut QueueState) -> Result<R>,
 {
     let _state_lock = StateLock::acquire_blocking(paths)?;
-    let mut state = load_state(paths, repo, target_branch, target_sha, default_batch_size);
+    let mut state = strict_state(paths, repo, target_branch, target_sha, default_batch_size)?;
     let result = mutate(&mut state)?;
     state.prune_cancelled_items(|id| crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some());
     state.repo_name = repo.repo_name();
@@ -88,8 +98,10 @@ where
 pub fn set_queue_paused(repo: &GitRepo, paths: &MqPaths, paused: bool) -> Result<QueueState> {
     let _state_lock = StateLock::acquire_blocking(paths)?;
     paths.set_paused(paused)?;
-    let mut state = load_state(paths, repo, "", "", 4);
-    state.prune_cancelled_items(|id| crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some());
+    let mut state = strict_state(paths, repo, "", "", 4)?;
+    state.prune_cancelled_items(|id| {
+        crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some()
+    });
     state.paused = paused;
     state.repo_name = repo.repo_name();
     state.updated_at = now_unix();

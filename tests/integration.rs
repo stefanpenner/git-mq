@@ -271,6 +271,7 @@ fn t5_concurrent_external_push_recovers_via_force_with_lease() {
         &["clone", repo.bare.to_str().unwrap(), ext_clone.to_str().unwrap()],
     );
     git(&ext_clone, &["config", "user.name", "External Human"]);
+    git(&ext_clone, &["config", "commit.gpgsign", "false"]);
     git(&ext_clone, &["config", "user.email", "human@example.com"]);
 
     let race_script = tmp.path().join("race_verify.sh");
@@ -2619,7 +2620,26 @@ on_fail = 'git mq fix --item "$MQ_ITEM_ID"'
         !fixer_marker.exists(),
         "on_fail fixer must defer to active `submit --wait` watcher"
     );
-    assert!(!f.work.join(".git/mq/watchers").join(format!("{fail_id}.pid")).exists());
+    assert!(!f
+        .work
+        .join(".git/mq/watchers")
+        .join(format!("{fail_id}.pid"))
+        .exists());
+
+    // Quarantine is visible before the previous background drain finishes its hook.
+    // Wait for it to stop accepting work before returning so TempDir tears down cleanly.
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+    for _ in 0..200 {
+        if !git_mq::engine::lock::DrainLock::is_held(&paths) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!git_mq::engine::lock::DrainLock::is_held(&paths));
+    assert!(
+        !fixer_marker.exists(),
+        "submit --wait must suppress the fixer"
+    );
 }
 
 #[test]
@@ -3811,7 +3831,15 @@ fn t45_wt_meta_stamps_updates_clears_and_surfaces_in_dag_and_ui_json() {
 
     // Update one field + owner identity, leave others; clear another with "".
     let upd = f.mq_json(&[
-        "wt", "meta", "meta-wt", "--goal", "ship it faster", "--owner", "gemini-neon", "--acceptance", "",
+        "wt",
+        "meta",
+        "meta-wt",
+        "--goal",
+        "ship it faster",
+        "--owner",
+        "gemini-neon",
+        "--acceptance",
+        "",
     ]);
     assert!(upd["meta"].is_null(), "flattened, no nested meta key");
     assert_eq!(upd["goal"], "ship it faster");
@@ -4317,4 +4345,279 @@ with urllib.request.urlopen(req, timeout=5) as r:
     assert_eq!(child_span["name"], "child-check");
     assert_eq!(child_span["traceId"], gate_span["traceId"]);
     assert_eq!(child_span["parentSpanId"], gate_span["spanId"]);
+}
+
+fn observe(f: &TestRepo, args: &[&str], code: i32) -> Value {
+    let mut cmd = vec!["watch", "--json", "--timeout-secs", "0"];
+    cmd.extend_from_slice(args);
+    let (rc, out, err) = f.mq(&cmd);
+    assert_eq!(rc, code, "{cmd:?} {out} {err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+#[test]
+fn group_watch_enrollment_aliases_claim_and_replacement() {
+    let f =
+        TestRepo::new("[queue]\nauto_drain=false\n[[gates]]\nname='test'\nrun='test ! -f bad'\n");
+    assert_eq!(observe(&f, &["--group", "run"], 2)["status"], "unknown");
+    assert_eq!(f.mq(&["watch", "id", "--group", "run"]).0, 2);
+    assert_eq!(f.mq(&["watch"]).0, 2);
+    let lease = f.mq_json(&["wt", "new", "worker", "--card", "run", "--session", "orig"]);
+    assert_eq!(lease["lease"]["group"], "run");
+    let path = Path::new(lease["lease"]["path"].as_str().unwrap());
+    assert_eq!(f.mq_json(&["wt", "dag"])["nodes"][0]["card"], "run");
+    assert_ne!(f.mq(&["wt", "meta", "worker", "--group", "other"]).0, 0);
+    assert_eq!(observe(&f, &["--group", "run"], 2)["status"], "timeout");
+    fs::write(path.join("bad"), "bad").unwrap();
+    git(path, &["add", "bad"]);
+    git(path, &["commit", "-m", "bad"]);
+    let submitted = mq_json_in(path, &["submit", "--task-id", "task", "--session", "owner"]);
+    let id = submitted["id"].as_str().unwrap();
+    assert_ne!(f.mq(&["wt", "meta", "worker", "--pid", "3"]).0, 0);
+    let status = f.mq_json(&["status"]);
+    let item = &status["items"][0];
+    assert_eq!(item["task_id"], "task");
+    assert_eq!(item["card"], "run");
+    assert_eq!(item["group"], "run");
+    assert_eq!(item["origin_session"], "orig");
+    f.mq_json(&["drain", "--once"]);
+    let failure = observe(&f, &["--group", "run"], 1);
+    assert_eq!(failure["failures"][0]["id"], id);
+    f.mq_json(&["claim", id, "--owner", "helper", "--session", "new"]);
+    assert_eq!(observe(&f, &["--session", "orig"], 2)["status"], "timeout");
+    let watcher = bin_cmd()
+        .current_dir(&f.work)
+        .stdout(Stdio::piped())
+        .args([
+            "watch",
+            "--group",
+            "run",
+            "--poll-ms",
+            "25",
+            "--timeout-secs",
+            "12",
+        ])
+        .spawn()
+        .unwrap();
+    git(path, &["rm", "bad"]);
+    fs::write(path.join("ok"), "yes").unwrap();
+    git(path, &["add", "ok"]);
+    git(path, &["commit", "-m", "fixed"]);
+    let fixed = mq_json_in(path, &["submit", "--replaces", id]);
+    assert_eq!(fixed["group"], "run");
+    assert_eq!(fixed["origin_session"], "orig");
+    assert!(!f.work.join(format!(".git/mq/watchers/{id}.pid")).exists());
+    f.mq_json(&["drain", "--once"]);
+    let result = watcher.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert_eq!(observe(&f, &["--session", "orig"], 0)["status"], "drained");
+    assert_eq!(
+        observe(&f, &["--group", "run", "--group", "other"], 0)["pending"],
+        0
+    );
+}
+
+#[test]
+fn group_watch_cross_group_dag_and_pruned_receipts() {
+    let f = TestRepo::new("[queue]\nauto_drain=false\n[[gates]]\nname='test'\nrun='exit 1'\n");
+    f.commit_branch("bad", &[("x", "bad")]);
+    let id = f.submit("bad", "bad", &["--group", "outside"]);
+    f.mq_json(&["wt", "new", "mid", "--after", &id]);
+    f.mq_json(&["wt", "new", "leaf", "--after", "mid", "--group", "inside"]);
+    f.mq_json(&["drain", "--once"]);
+    let res = observe(&f, &["--group", "inside"], 1);
+    assert_eq!(res["failures"][0]["blocked_by"], id);
+    f.mq_json(&["cancel", &id]);
+    assert_eq!(
+        observe(&f, &["--group", "outside"], 1)["failures"][0]["kind"],
+        "cancelled"
+    );
+    assert!(f.mq_json(&["status"])["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn group_watch_dead_worker_and_empty_reap_survive_name_reuse() {
+    let f = TestRepo::new("[queue]\nauto_drain=false\n");
+    f.mq_json(&["wt", "new", "worker"]);
+    let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+    f.mq_json(&[
+        "wt",
+        "meta",
+        "worker",
+        "--group",
+        "run",
+        "--pid",
+        &child.id().to_string(),
+    ]);
+    assert_eq!(observe(&f, &["--group", "run"], 2)["status"], "timeout");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(
+        observe(&f, &["--group", "run"], 1)["failures"][0]["kind"],
+        "abandoned"
+    );
+    f.mq_json(&["drain", "--once"]);
+    assert!(f.mq_json(&["wt", "dag"])["nodes"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    f.mq_json(&["wt", "new", "worker", "--group", "fresh"]);
+    assert_eq!(
+        observe(&f, &["--group", "run"], 1)["failures"][0]["lease_id"],
+        "worker"
+    );
+    assert_eq!(observe(&f, &["--group", "fresh"], 2)["status"], "timeout");
+}
+
+#[test]
+fn group_watch_recovers_published_submit_before_pid_expiry_and_fails_closed() {
+    let f = TestRepo::new("[queue]\nauto_drain=false\n");
+    let lease = f.mq_json(&["wt", "new", "handoff", "--group", "handoff"]);
+    let path = Path::new(lease["lease"]["path"].as_str().unwrap());
+    fs::write(path.join("ok"), "hello").unwrap();
+    git(path, &["add", "ok"]);
+    git(path, &["commit", "-m", "ok"]);
+    mq_json_in(path, &["submit"]);
+    let mq = f.work.join(".git/mq");
+    let state = mq.join("state.json");
+    let file = mq.join("leases/handoff.json");
+    let read = |p: &Path| serde_json::from_slice::<Value>(&fs::read(p).unwrap()).unwrap();
+    let mut before = lease["lease"].clone();
+    before["pid"] = 999999.into();
+    // Reconstruct the crash boundary with only the intent and the Git ref durable.
+    let intent = serde_json::json!({"state":read(&state),"submitted":[read(&file)],"cards":[],"obsolete_refs":[]});
+    fs::write(mq.join("submit-intent.json"), intent.to_string()).unwrap();
+    fs::write(&file, before.to_string()).unwrap();
+    fs::remove_file(&state).unwrap();
+    assert_eq!(observe(&f, &["--group", "handoff"], 2)["status"], "timeout");
+    assert_eq!(read(&file)["state"], "submitted");
+    f.mq_json(&["drain", "--once"]);
+    observe(&f, &["--group", "handoff"], 0);
+    let mut corrupted = read(&state);
+    corrupted["items"][0]["card"] = "wrong".into();
+    fs::write(state, corrupted.to_string()).unwrap();
+    assert_eq!(observe(&f, &["--group", "handoff"], 2)["status"], "error");
+}
+
+#[cfg(unix)]
+#[test]
+fn group_watch_dispatch_reservation_and_fixer_escalation() {
+    let f = TestRepo::new(
+        r#"
+[queue]
+auto_drain = false
+[[gates]]
+name = "broken"
+run = "exit 1"
+[hooks]
+on_fail = 'touch .git/mq/reserved; while test ! -f .git/mq/proceed; do sleep 0.05; done; git mq fix --next > .git/mq/dispatch-result'
+[fixer]
+command = "exit 2"
+max_attempts = 1
+"#,
+    );
+    f.commit_branch("broken", &[("bad", "x")]);
+    let id = f.submit("broken", "bad", &["--card", "run"]);
+    let mut drain = bin_cmd()
+        .current_dir(&f.work)
+        .env("PATH", path_with_test_bin())
+        .args(["drain", "--once"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mq = f.work.join(".git/mq");
+    for _ in 0..200 {
+        if mq.join("reserved").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(mq.join("reserved").exists());
+    let observed = f.mq(&["watch", "--group", "run", "--timeout-secs", "0"]);
+    fs::write(mq.join("proceed"), "").unwrap();
+    assert_eq!(observed.0, 2, "{observed:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&observed.1).unwrap()["status"],
+        "timeout"
+    );
+    assert!(drain.wait().unwrap().success());
+    let result = fs::read_to_string(mq.join("dispatch-result")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(observe(&f, &["--group", "run"], 1)["failures"][0]["id"], id);
+    assert_eq!(
+        f.mq_json(&["fix", "--item", &id])["status"],
+        "max_attempts_reached"
+    );
+    assert!(git(&f.work, &["for-each-ref", "refs/mq/claimed/"]).is_empty());
+}
+
+#[test]
+fn group_watch_cross_worktree_replacement_preserves_original_membership() {
+    let f =
+        TestRepo::new("[queue]\nauto_drain=false\n[[gates]]\nname='verify'\nrun='test ! -f bad'\n");
+    let lease = f.mq_json(&[
+        "wt",
+        "new",
+        "original",
+        "--group",
+        "batch",
+        "--session",
+        "source",
+    ]);
+    let path = Path::new(lease["lease"]["path"].as_str().unwrap());
+    fs::write(path.join("bad"), "bad").unwrap();
+    git(path, &["add", "bad"]);
+    git(path, &["commit", "-m", "bad"]);
+    let before = mq_json_in(path, &["submit"]);
+    let id = before["id"].as_str().unwrap();
+    f.mq_json(&["drain", "--once"]);
+    let helper = f.mq_json(&["wt", "new", "helper", "--session", "helper"]);
+    let repair = Path::new(helper["lease"]["path"].as_str().unwrap());
+    fs::write(repair.join("ok"), "yes").unwrap();
+    git(repair, &["add", "ok"]);
+    git(repair, &["commit", "-m", "repaired"]);
+    let fixed = mq_json_in(repair, &["submit", "--replaces", id]);
+    assert_eq!(fixed["group"], "batch");
+    assert_eq!(fixed["origin_session"], "source");
+    assert_eq!(fixed["lease_id"], "original");
+    assert_ne!(
+        f.mq(&[
+            "submit",
+            "--allow-dirty",
+            "--branch",
+            "wt/helper",
+            "--name",
+            "fork",
+            "--replaces",
+            id
+        ])
+        .0,
+        0
+    );
+    assert_ne!(
+        f.mq(&[
+            "submit",
+            "--allow-dirty",
+            "--branch",
+            "wt/helper",
+            "--name",
+            "helper"
+        ])
+        .0,
+        0
+    );
+    f.mq_json(&["drain", "--once"]);
+    observe(&f, &["--group", "batch"], 0);
+    observe(&f, &["--session", "source"], 0);
 }

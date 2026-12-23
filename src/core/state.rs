@@ -147,6 +147,14 @@ pub struct QueueItem {
     pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_id: Option<String>,
+    #[serde(flatten, with = "group_keys")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_until: Option<u64>,
     /// Optional opaque external task/card ID associated with this submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
@@ -340,6 +348,17 @@ pub struct QueueState {
     pub replacements: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub items: Vec<QueueItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_receipts: Vec<FailureReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailureReceipt {
+    pub id: Option<String>,
+    pub lease_id: Option<String>,
+    pub group: Option<String>,
+    pub origin_session: Option<String>,
+    pub generation: Option<u64>,
 }
 
 impl QueueState {
@@ -679,6 +698,10 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            group: None,
+            origin_session: None,
+            lease_generation: None,
+            dispatch_until: None,
             replaced_by: None,
             traceparent: None,
         }
@@ -701,6 +724,7 @@ mod tests {
             lifetime_quarantined: 0,
             lifetime_conflicts: 0,
             lifetime_gate_failures: 0,
+            failure_receipts: Vec::new(),
             replacements: std::collections::BTreeMap::new(),
             items: vec![
                 mk_item("ok-1", ItemState::Landed, vec![]),
@@ -767,5 +791,50 @@ mod tests {
         assert_eq!(stats.conflict_count, 1);
         assert_eq!(stats.gate_failure_count, 1);
         assert!((stats.failure_rate - (2.0 / 3.0)).abs() < 1e-9);
+    }
+}
+
+/// Flattened compatibility keys share a single value, even in legacy lease metadata.
+pub mod group_keys {
+    use serde::{de::Error, ser::SerializeMap, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(group: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+        let mut map = s.serialize_map(None)?;
+        if let Some(value) = group {
+            map.serialize_entry("group", value)?;
+            map.serialize_entry("card", value)?;
+        }
+        map.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = Option<String>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("group or card metadata")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut seen = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if matches!(key.as_str(), "group" | "card") {
+                        let value = map.next_value::<Option<String>>()?;
+                        if seen.as_ref().is_some_and(|prev| prev != &value) {
+                            return Err(M::Error::custom("conflicting group/card values"));
+                        }
+                        seen = Some(value);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(seen.flatten())
+            }
+        }
+        d.deserialize_map(Keys)
     }
 }

@@ -104,6 +104,10 @@ fn mk_item(spec: &SimSpec) -> QueueItem {
         owner: Some("sim".into()),
         owner_expires_at: Some(1_000_000),
         owner_transfers: 0,
+        group: None,
+        origin_session: None,
+        lease_generation: None,
+        dispatch_until: None,
         replaced_by: None,
         traceparent: None,
     }
@@ -990,4 +994,206 @@ fn sim9_coalesce_mixed_sc_rs_burst_workload_with_failures() {
         no_c.total_compute_secs,
         with_c.total_compute_secs
     );
+}
+
+// =========================================================================
+// Fast-Lane Overtaking simulations (matching formal/tla/FastLaneOvertake.tla)
+// =========================================================================
+
+struct OvertakeSim {
+    items: Vec<QueueItem>,
+    impacts: HashMap<String, ItemImpact>,
+    paths: HashMap<String, Vec<String>>,
+    good: HashSet<String>,
+    master_log: Vec<String>,
+    main_batch: Vec<String>,
+    fast_item: Option<String>,
+}
+
+impl OvertakeSim {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            impacts: HashMap::new(),
+            paths: HashMap::new(),
+            good: HashSet::new(),
+            master_log: Vec::new(),
+            main_batch: Vec::new(),
+            fast_item: None,
+        }
+    }
+
+    fn add(
+        &mut self,
+        id: &str,
+        files: &[&str],
+        targets: &[&str],
+        after: &[&str],
+        is_good: bool,
+        barrier: bool,
+    ) {
+        self.items.push(QueueItem {
+            id: id.into(),
+            slug: id.into(),
+            branch: format!("wt/{id}"),
+            sha: format!("sha-{id}"),
+            ref_name: format!("refs/mq/queue/{id}"),
+            priority: Priority::Normal,
+            after: after.iter().map(|s| (*s).to_string()).collect(),
+            submitted_at: self.items.len() as u64 + 1,
+            finished_at: None,
+            verify_secs: None,
+            landed_sha: None,
+            state: ItemState::Queued,
+            failure_summary: None,
+            repro_cmd: None,
+            base_sha: None,
+            lease_id: None,
+            task_id: None,
+            submitted_by: None,
+            session: None,
+            title: None,
+            impact: None,
+            owner: None,
+            owner_expires_at: None,
+            owner_transfers: 0,
+            group: None,
+            origin_session: None,
+            lease_generation: None,
+            dispatch_until: None,
+            replaced_by: None,
+            traceparent: None,
+        });
+        let imp = if barrier {
+            ItemImpact::barrier("barrier")
+        } else {
+            ItemImpact {
+                mode: ImpactMode::Scoped,
+                barrier_class: Default::default(),
+                reason: None,
+                affected: targets.iter().map(|s| (*s).to_string()).collect(),
+                verify: targets.iter().map(|s| (*s).to_string()).collect(),
+            }
+        };
+        self.impacts.insert(id.into(), imp);
+        self.paths.insert(id.into(), files.iter().map(|s| (*s).to_string()).collect());
+        if is_good {
+            self.good.insert(id.into());
+        }
+    }
+
+    fn start_main(&mut self, id: &str) {
+        self.items.iter_mut().find(|i| i.id == id).unwrap().state = ItemState::Testing;
+        self.main_batch = vec![id.into()];
+    }
+
+    fn try_pick_fast(&mut self) -> Option<String> {
+        let leases = LeaseDepContext::default();
+        let picked = git_mq::core::scheduler::select_fast_lane_overtake(
+            &self.items,
+            &self.main_batch,
+            &leases,
+            &self.impacts,
+            &self.paths,
+        )?;
+        self.items.iter_mut().find(|i| i.id == picked).unwrap().state = ItemState::Testing;
+        self.fast_item = Some(picked.clone());
+        Some(picked)
+    }
+
+    fn finish_fast(&mut self) {
+        let id = self.fast_item.take().expect("fast item in flight");
+        let it = self.items.iter_mut().find(|i| i.id == id).unwrap();
+        if self.good.contains(&id) {
+            it.state = ItemState::Landed;
+            self.master_log.push(id);
+        } else {
+            it.state = ItemState::Quarantined(QuarantineReason::GateFailed);
+        }
+    }
+
+    fn crash_fast(&mut self) {
+        let id = self.fast_item.take().expect("fast item in flight");
+        self.items.iter_mut().find(|i| i.id == id).unwrap().state = ItemState::Queued;
+    }
+
+    fn finish_main(&mut self) {
+        let batch = std::mem::take(&mut self.main_batch);
+        let all_good = batch.iter().all(|id| self.good.contains(id));
+        for id in batch {
+            let it = self.items.iter_mut().find(|i| i.id == id).unwrap();
+            if all_good {
+                it.state = ItemState::Landed;
+                self.master_log.push(id);
+            } else {
+                it.state = ItemState::Quarantined(QuarantineReason::GateFailed);
+            }
+        }
+    }
+}
+
+#[test]
+fn sim10_fast_lane_overtakes_disjoint_slow_batch_and_both_land() {
+    let mut sim = OvertakeSim::new();
+    sim.add("slow-1", &["crates/core/a.rs"], &["//crates/core:all"], &[], true, false);
+    sim.add("fast-1", &["site/index.html"], &["//site:smoke_test"], &[], true, false);
+
+    sim.start_main("slow-1");
+    assert_eq!(sim.try_pick_fast().as_deref(), Some("fast-1"));
+    sim.finish_fast();
+    sim.finish_main();
+
+    assert_eq!(sim.master_log, vec!["fast-1", "slow-1"]);
+}
+
+#[test]
+fn sim11_fast_lane_blocked_by_overlap_or_dep_stays_fifo() {
+    let mut sim = OvertakeSim::new();
+    sim.add("slow-1", &["crates/core/a.rs"], &["//crates/core:all"], &[], true, false);
+    sim.add("ov-file", &["crates/core/a.rs"], &["//site:smoke_test"], &[], true, false);
+    sim.add("ov-tgt", &["crates/other/b.rs"], &["//crates/core:all"], &[], true, false);
+    sim.add("dep-child", &["site/doc.md"], &["//site:smoke_test"], &["slow-1"], true, false);
+    sim.add("barrier-1", &["MODULE.bazel"], &[], &[], true, true);
+
+    sim.start_main("slow-1");
+    assert_eq!(sim.try_pick_fast(), None, "no overlapping, dependent, or barrier item may overtake");
+
+    sim.finish_main();
+    assert_eq!(sim.master_log, vec!["slow-1"]);
+}
+
+#[test]
+fn sim12_fast_lane_quarantine_does_not_poison_slow_batch() {
+    let mut sim = OvertakeSim::new();
+    sim.add("slow-1", &["crates/core/a.rs"], &["//crates/core:all"], &[], true, false);
+    sim.add("bad-fast", &["site/broken.js"], &["//site:smoke_test"], &[], false, false);
+
+    sim.start_main("slow-1");
+    assert_eq!(sim.try_pick_fast().as_deref(), Some("bad-fast"));
+    sim.finish_fast();
+    assert!(matches!(
+        sim.items.iter().find(|i| i.id == "bad-fast").unwrap().state,
+        ItemState::Quarantined(QuarantineReason::GateFailed)
+    ));
+    sim.finish_main();
+    assert_eq!(sim.master_log, vec!["slow-1"]);
+}
+
+#[test]
+fn sim13_fast_lane_crash_restart_recovers_without_loss() {
+    let mut sim = OvertakeSim::new();
+    sim.add("slow-1", &["crates/core/a.rs"], &["//crates/core:all"], &[], true, false);
+    sim.add("fast-1", &["site/index.html"], &["//site:smoke_test"], &[], true, false);
+
+    sim.start_main("slow-1");
+    assert_eq!(sim.try_pick_fast().as_deref(), Some("fast-1"));
+    sim.crash_fast();
+    assert!(matches!(
+        sim.items.iter().find(|i| i.id == "fast-1").unwrap().state,
+        ItemState::Queued
+    ));
+    assert_eq!(sim.try_pick_fast().as_deref(), Some("fast-1"));
+    sim.finish_fast();
+    sim.finish_main();
+    assert_eq!(sim.master_log, vec!["fast-1", "slow-1"]);
 }

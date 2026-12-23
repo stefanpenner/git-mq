@@ -99,26 +99,26 @@ pub(super) fn sanitize_lease_name(raw: &str) -> String {
 
 /// Read all persisted leases without acquiring `StateLock` (caller holds `StateLock` or reads snapshot).
 pub fn load_all_leases_unlocked(paths: &MqPaths) -> Vec<WorktreeLease> {
-    if !paths.leases_dir.exists() {
-        return Vec::new();
-    }
+    strict_leases(paths).unwrap_or_default()
+}
+
+pub(crate) fn strict_leases(paths: &MqPaths) -> Result<Vec<WorktreeLease>> {
     let mut leases = Vec::new();
-    let Ok(rd) = fs::read_dir(&paths.leases_dir) else {
-        return Vec::new();
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(lease) = serde_json::from_str::<WorktreeLease>(&raw) {
+    if paths.leases_dir.try_exists()? {
+        for entry in fs::read_dir(&paths.leases_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                let lease: WorktreeLease = serde_json::from_slice(&fs::read(&path)?)?;
+                validate_lease_name(&lease.name)?;
+                if paths.lease_path(&lease.name) != path {
+                    bail!("lease name mismatch at {}", path.display());
+                }
                 leases.push(lease);
             }
         }
     }
     leases.sort_by(|a, b| a.name.cmp(&b.name));
-    leases
+    Ok(leases)
 }
 
 pub fn read_lease_unlocked(paths: &MqPaths, name: &str) -> Option<WorktreeLease> {
@@ -127,7 +127,7 @@ pub fn read_lease_unlocked(paths: &MqPaths, name: &str) -> Option<WorktreeLease>
     serde_json::from_str(&raw).ok()
 }
 
-pub(super) fn save_lease_unlocked(paths: &MqPaths, lease: &WorktreeLease) -> Result<()> {
+pub(crate) fn save_lease_unlocked(paths: &MqPaths, lease: &WorktreeLease) -> Result<()> {
     fs::create_dir_all(&paths.leases_dir)?;
     let bytes = serde_json::to_vec_pretty(lease)?;
     write_atomic(&paths.lease_path(&lease.name), &bytes)
@@ -321,4 +321,13 @@ pub(super) fn resolve_from_parent(
     } else {
         bail!("unknown parent lease or revision '{parent}'");
     }
+}
+
+pub(super) fn next_generation(existing: &[WorktreeLease], name: &str) -> Result<u64> {
+    existing
+        .iter()
+        .find(|l| l.name == name)
+        .map_or(0, |l| l.generation)
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("lease generation overflow"))
 }

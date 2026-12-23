@@ -121,6 +121,7 @@ impl<C: GitHubClient> Bridge<C> {
                             owner: Some(owner),
                             session: Some(format!("gh-pr-{pr_number}")),
                             task_id: None,
+                            group: None,
                             local_only: false,
                             allow_dirty: true,
                             no_preflight: false,

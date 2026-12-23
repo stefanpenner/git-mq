@@ -136,12 +136,13 @@ pub fn find_card<'a>(cards: &'a [FlywheelCard], names: &[&str]) -> Option<&'a Fl
 pub fn effective_card(cards: &[FlywheelCard], node: &DagNode) -> Option<FlywheelCard> {
     let m = &node.meta;
     let alias = node.alias_path.as_deref().map(path_base).unwrap_or("");
-    let mut card = match m.card.as_deref() {
-        Some(id) => cards
-            .iter()
-            .find(|c| c.id == id)
-            .cloned()
-            .or_else(|| Some(FlywheelCard { id: id.to_string(), ..Default::default() })),
+    let mut card = match m.group.as_deref() {
+        Some(id) => cards.iter().find(|c| c.id == id).cloned().or_else(|| {
+            Some(FlywheelCard {
+                id: id.to_string(),
+                ..Default::default()
+            })
+        }),
         None => find_card(cards, &[&node.name, alias]).cloned(),
     };
     if m.goal.is_some() || m.acceptance.is_some() {

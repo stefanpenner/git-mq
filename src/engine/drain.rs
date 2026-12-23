@@ -28,7 +28,9 @@ use crate::engine::impact::{
 use crate::engine::lock::{DrainLock, FastLaneLock, MqPaths, DEFAULT_MAX_LOCAL_BLOB_SHAS};
 use crate::engine::metrics::now_unix;
 use crate::engine::otel::{now_unix_nanos, BatchTracer};
-use crate::engine::queue::{cancel_in_state, quarantine_item, record_landed};
+use crate::engine::queue::{
+    cancel_in_state, dispatch_failure, quarantine_item, record_landed, FailureDispatch,
+};
 use crate::engine::runner::{run_gates, DagVerdict, GateRunContext};
 use crate::engine::store::{load_state, update_state};
 use crate::engine::wt;
@@ -160,14 +162,14 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         }
 
         // Sweep expired worktree leases at the start of each drain cycle (no-op if wt unused).
-        let _ = wt::sweep_expired_leases(repo, paths, &cfg, &base_sha);
+        wt::sweep_expired_leases(repo, paths, &cfg, &base_sha)?;
         let wt_path = resolve_worktree_path(opts, &cfg, paths);
 
         let (pre_impact_secs, mut pre_paths_map, mut pre_impact_map) =
             pre_analyze_impact(repo, paths, &cfg, &wt_path, &target_branch, &base_sha);
 
         // Phase 1 (short StateLock RMW): reconcile refs, reap expired owners, select batch.
-        let mut phase1_quarantined_items: Vec<QueueItem> = Vec::new();
+        let mut phase1_quarantined_items: Vec<FailureDispatch> = Vec::new();
         let mut phase1_cancelled_items: Vec<QueueItem> = Vec::new();
         let phase1 = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
             state.active_batch = None;
@@ -279,7 +281,7 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         })?;
 
         for q_item in &phase1_quarantined_items {
-            let _ = wt::on_item_settled(repo, paths, &cfg, q_item, false, Some(&q_item.id), &base_sha);
+            dispatch_failure(repo, paths, &cfg, q_item, &base_sha)?;
         }
         for c_item in &phase1_cancelled_items {
             let _ = wt::on_item_cancelled(paths, &cfg, c_item);
@@ -962,34 +964,50 @@ fn settle_batch_outcome(
 ) -> Result<()> {
     let zero_work_spin =
         outcome.verify_calls == 0 && outcome.landed.is_empty() && outcome.quarantined.is_empty();
-    update_state(paths, repo, target_branch, base_sha, cfg.queue.batch_size, |state| {
-        for (it, detail) in &outcome.quarantined {
-            quarantine_item(repo, paths, cfg, queue_remote, state, &it.id, detail)?;
-            total_quarantined.push(it.id.clone());
-        }
-        for it in outcome.remaining.iter().chain(outcome.deferred.iter()) {
-            if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
-                if matches!(rec.state, ItemState::Testing) {
-                    rec.state = ItemState::Queued;
+    let mut dispatches = Vec::new();
+    update_state(
+        paths,
+        repo,
+        target_branch,
+        base_sha,
+        cfg.queue.batch_size,
+        |state| {
+            for (it, detail) in &outcome.quarantined {
+                dispatches.push(quarantine_item(
+                    repo,
+                    paths,
+                    cfg,
+                    queue_remote,
+                    state,
+                    &it.id,
+                    detail,
+                )?);
+                total_quarantined.push(it.id.clone());
+            }
+            for it in outcome.remaining.iter().chain(outcome.deferred.iter()) {
+                if let Some(rec) = state.items.iter_mut().find(|x| x.id == it.id) {
+                    if matches!(rec.state, ItemState::Testing) {
+                        rec.state = ItemState::Queued;
+                    }
                 }
             }
-        }
-        if !outcome.quarantined.is_empty() {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        } else if !outcome.landed.is_empty() {
-            state.consecutive_failures = 0;
-        }
-        if zero_work_spin && state.batch_counter == batch_number {
-            state.batch_counter = state.batch_counter.saturating_sub(1);
-        } else {
-            state.last_bisect_tree = Some(outcome.tree.clone());
-        }
-        state.active_batch = None;
-        Ok(())
-    })?;
+            if !outcome.quarantined.is_empty() {
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            } else if !outcome.landed.is_empty() {
+                state.consecutive_failures = 0;
+            }
+            if zero_work_spin && state.batch_counter == batch_number {
+                state.batch_counter = state.batch_counter.saturating_sub(1);
+            } else {
+                state.last_bisect_tree = Some(outcome.tree.clone());
+            }
+            state.active_batch = None;
+            Ok(())
+        },
+    )?;
 
-    for (it, _) in &outcome.quarantined {
-        let _ = wt::on_item_settled(repo, paths, cfg, it, false, Some(&it.id), base_sha);
+    for dispatch in &dispatches {
+        dispatch_failure(repo, paths, cfg, dispatch, base_sha)?;
     }
 
     // P0.2 invariant: never emit fake `Batch` telemetry records for zero-work deferred spins.
@@ -1391,10 +1409,10 @@ fn quarantine_dep_issues(
     reason: QuarantineReason,
     summary: &str,
     out: &mut Vec<String>,
-    settled_out: &mut Vec<QueueItem>,
+    settled_out: &mut Vec<FailureDispatch>,
 ) -> Result<()> {
     for id in ids {
-        quarantine_item(
+        let dispatch = quarantine_item(
             repo,
             paths,
             cfg,
@@ -1414,9 +1432,7 @@ fn quarantine_dep_issues(
             },
         )?;
         out.push(id.clone());
-        if let Some(it) = state.items.iter().find(|i| &i.id == id) {
-            settled_out.push(it.clone());
-        }
+        settled_out.push(dispatch);
     }
     Ok(())
 }
@@ -1467,6 +1483,10 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
                 owner: None,
                 owner_expires_at: None,
                 owner_transfers: 0,
+                group: None,
+                origin_session: None,
+                lease_generation: None,
+                dispatch_until: None,
                 replaced_by: None,
                 traceparent: None,
             });
@@ -1626,39 +1646,50 @@ fn try_fast_lane_overtake(
     let elapsed = started.elapsed().as_secs_f64();
     let mut landed = Vec::new();
     let mut quarantined = Vec::new();
+    let mut dispatch = None;
     let landed_sha = base_sha.clone();
     let verify_calls = usize::from(!matches!(res, BatchCheck::Deferred));
 
-    update_state(paths, repo, &target_branch, &landed_sha, cfg.queue.batch_size, |state| {
-        match &res {
-            BatchCheck::PassedAndLanded => {
-                landed.push(cand.id.clone());
-            }
-            BatchCheck::Failed(detail) => {
-                quarantine_item(
-                    repo,
-                    paths,
-                    &cfg,
-                    queue_remote.as_deref(),
-                    state,
-                    &cand.id,
-                    detail,
-                )?;
-                quarantined.push(cand.id.clone());
-            }
-            BatchCheck::Deferred | BatchCheck::Aborted => {
-                if let Some(it) = state.items.iter_mut().find(|i| i.id == cand.id) {
-                    if matches!(it.state, ItemState::Testing) {
-                        it.state = ItemState::Queued;
+    update_state(
+        paths,
+        repo,
+        &target_branch,
+        &landed_sha,
+        cfg.queue.batch_size,
+        |state| {
+            match &res {
+                BatchCheck::PassedAndLanded => {
+                    landed.push(cand.id.clone());
+                }
+                BatchCheck::Failed(detail) => {
+                    if let Some(it) = state.items.iter_mut().find(|i| i.id == cand.id) {
+                        it.verify_secs = Some(elapsed);
+                    }
+                    dispatch = Some(quarantine_item(
+                        repo,
+                        paths,
+                        &cfg,
+                        queue_remote.as_deref(),
+                        state,
+                        &cand.id,
+                        detail,
+                    )?);
+                    quarantined.push(cand.id.clone());
+                }
+                BatchCheck::Deferred | BatchCheck::Aborted => {
+                    if let Some(it) = state.items.iter_mut().find(|i| i.id == cand.id) {
+                        if matches!(it.state, ItemState::Testing) {
+                            it.state = ItemState::Queued;
+                        }
                     }
                 }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
 
-    if !quarantined.is_empty() {
-        let _ = wt::on_item_settled(repo, paths, &cfg, &cand, false, Some(&cand.id), &landed_sha);
+    if let Some(dispatch) = dispatch {
+        dispatch_failure(repo, paths, &cfg, &dispatch, &landed_sha)?;
     }
     fast_tracer.finish(quarantined.is_empty(), Vec::new());
 
