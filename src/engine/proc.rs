@@ -76,13 +76,37 @@ pub fn is_pid_alive(_pid: u32) -> bool {
 }
 
 /// Terminate a child and its entire Unix process group on timeout or cancellation.
+/// Sends `SIGINT` first so Bazel clients cleanly cancel in-flight server RPCs and release
+/// the Bazel server lock instead of leaving orphaned queries behind, then escalates to
+/// `SIGTERM` -> `SIGKILL`.
 #[cfg(unix)]
 pub fn kill_process_group(child: &mut Child) {
     let pgid = child.id() as libc::pid_t;
+    let wait_up_to = |child: &mut Child, max: Duration| -> bool {
+        let deadline = Instant::now() + max;
+        loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    unsafe {
+        libc::kill(-pgid, libc::SIGINT);
+    }
+    if wait_up_to(child, Duration::from_millis(1500)) {
+        return;
+    }
     unsafe {
         libc::kill(-pgid, libc::SIGTERM);
     }
-    std::thread::sleep(Duration::from_millis(150));
+    if wait_up_to(child, Duration::from_millis(250)) {
+        return;
+    }
     unsafe {
         libc::kill(-pgid, libc::SIGKILL);
     }

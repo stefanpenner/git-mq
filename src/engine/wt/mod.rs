@@ -12,9 +12,9 @@ pub use gc::{
     wt_adopt_single,
 };
 pub use lease::{
-    archive_ref_name, base_ref_name, build_lease_dep_context, find_lease_by_worktree,
-    live_dependents, load_all_leases_unlocked, matches_card_or_lease, read_lease_unlocked,
-    validate_lease_name, wt_card_id,
+    archive_ref_name, base_ref_name, build_lease_dep_context, build_lease_dep_context_for_state,
+    find_lease_by_worktree, live_dependents, load_all_leases_unlocked, matches_card_or_lease,
+    read_lease_unlocked, validate_lease_name, wt_card_id,
 };
 pub use ops::{
     auto_renew_if_active, format_dag_human, mark_lease_submitted, prepare_leased_submit,
@@ -104,6 +104,8 @@ pub struct WorktreeLease {
     pub from: Vec<String>,
     #[serde(default)]
     pub deps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,7 @@ pub struct WtNewOptions {
     pub name: String,
     pub from: Vec<String>,
     pub after: Vec<String>,
+    pub locks: Vec<String>,
     pub path: Option<PathBuf>,
     pub ttl: Option<u64>,
     pub owner: Option<String>,
@@ -184,6 +187,8 @@ pub struct DagNode {
     pub from: Vec<String>,
     pub deps: Vec<String>,
     pub dependents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

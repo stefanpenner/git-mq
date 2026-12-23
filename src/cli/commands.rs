@@ -8,7 +8,9 @@ use crate::engine::app::{
     build_impact_json, build_status_json, submit_with_side_effects, watch_item, WatchOutcome,
 };
 use crate::engine::claim::{claim_failure, has_active_claim};
-use crate::engine::config::{load_trusted_target_config, render_default_config};
+use crate::engine::config::{
+    load_trusted_target_config, render_default_config, ExecutorKind, ImpactDriver, MqConfig,
+};
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
 use crate::engine::fixer::{run_detached_fixer, run_fix, FixOptions, WatchGuard};
 use crate::engine::git::GitRepo;
@@ -17,6 +19,7 @@ use crate::engine::hook::{
     pre_commit_hook_status, pre_push_hook_path, pre_push_hook_status, run_pre_push_from_stdin,
     uninstall_pre_commit_hook, uninstall_pre_push_hook, PrePushDecision, PrePushHookStatus,
 };
+use crate::engine::impact::resolve_driver_binary;
 use crate::engine::lock::MqPaths;
 use crate::engine::metrics::{self, now_unix, MetricsEvent};
 use crate::engine::queue::{
@@ -122,7 +125,7 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
             )?;
             Ok(0)
         }
-        Command::Doctor => cmd_doctor(&repo, &paths, json),
+        Command::Doctor { strict } => cmd_doctor(&repo, &paths, strict, json),
         Command::Impact {
             ref_a,
             ref_b,
@@ -188,6 +191,7 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
             replaces: args.replaces,
             owner,
             session,
+            task_id: args.task_id,
             local_only,
             allow_dirty: args.allow_dirty,
             no_preflight: args.no_preflight,
@@ -274,6 +278,9 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
     if let Some(ref lid) = item.lease_id {
         payload["lease_id"] = serde_json::json!(lid);
     }
+    if let Some(ref tid) = item.task_id {
+        payload["task_id"] = serde_json::json!(tid);
+    }
     emit(&payload, json, || {
         let mut msg = String::new();
         for w in &overlaps {
@@ -315,7 +322,6 @@ fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Re
             }
             match drain_once(repo, paths, &opts) {
                 Ok(rep) => {
-                    let settled = !rep.landed.is_empty() || !rep.quarantined.is_empty();
                     let _ = emit(&rep, json, || {
                         format!(
                             "batch #{}: landed={} quarantined={} verify_calls={} target={}@{}",
@@ -327,7 +333,7 @@ fn cmd_drain(repo: &GitRepo, paths: &MqPaths, args: DrainArgs, json: bool) -> Re
                             &rep.target_sha[..8.min(rep.target_sha.len())]
                         )
                     });
-                    if rep.paused || rep.pending_approval || !settled {
+                    if !rep.should_continue_until_empty() {
                         break;
                     }
                 }
@@ -416,7 +422,7 @@ fn format_impact_stats_line(r: &metrics::MetricsRollup) -> String {
     } else {
         0.0
     };
-    format!(
+    let mut line = format!(
         "Impact      scoped={:.0}% ({}/{}, avg {:.1} tgts)  query_p50={:.1}s  gate_p50={:.1}s  barrier_err={}  calls/batch={:.2} (fast_q={})  retries={}  coalesce={}/{}",
         scoped_pct,
         r.scoped_batches,
@@ -430,7 +436,16 @@ fn format_impact_stats_line(r: &metrics::MetricsRollup) -> String {
         r.gate_retries,
         r.coalesce_hits,
         r.coalesce_waits,
-    )
+    );
+    let snap_total = r.bazel_delta_snapshot_hits + r.bazel_delta_snapshot_misses;
+    if snap_total > 0 {
+        let hit_pct = r.bazel_delta_snapshot_hits as f64 / snap_total as f64 * 100.0;
+        line.push_str(&format!(
+            "  delta_snap={:.0}% ({} hit / {} miss)",
+            hit_pct, r.bazel_delta_snapshot_hits, r.bazel_delta_snapshot_misses,
+        ));
+    }
+    line
 }
 
 fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Result<i32> {
@@ -813,27 +828,258 @@ fn wait_for_item(
     }
 }
 
-fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
-    let (cfg, src, remote, target_branch) = load_trusted_target_config(repo, false)?;
+fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, strict: bool, json: bool) -> Result<i32> {
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Strictly validate working-tree `.mq.toml` (if present) AND trusted target `.mq.toml`.
+    let local_cfg_path = repo.root().join(".mq.toml");
+    let local_cfg_exists = local_cfg_path.is_file();
+    if local_cfg_exists {
+        match fs::read_to_string(&local_cfg_path) {
+            Ok(raw) => {
+                if let Err(e) = MqConfig::parse_toml(&raw) {
+                    errors.push(format!(
+                        "invalid working-tree {}: {e:#}",
+                        local_cfg_path.display()
+                    ));
+                }
+            }
+            Err(e) => errors.push(format!(
+                "failed reading working-tree {}: {e}",
+                local_cfg_path.display()
+            )),
+        }
+    }
+
+    let (cfg, src_label, remote, target_branch) = match load_trusted_target_config(repo, false) {
+        Ok((c, s, r, tb)) => (c, format!("{s:?}"), r, tb),
+        Err(e) => {
+            if !strict {
+                return Err(e);
+            }
+            errors.push(format!("trusted config error: {e:#}"));
+            let tb = repo
+                .detect_target_branch(None, "auto")
+                .unwrap_or_else(|_| "main".into());
+            (MqConfig::default(), "Invalid".into(), None, tb)
+        }
+    };
+
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     let trusted_cfg_on_target = if !target_sha.is_empty() {
-        repo.show_file(&target_sha, ".mq.toml")?.is_some()
+        match repo.show_file(&target_sha, ".mq.toml")? {
+            Some(raw) => {
+                if let Err(e) = MqConfig::parse_toml(&raw) {
+                    errors.push(format!(
+                        "invalid .mq.toml on target {target_branch}@{target_sha}: {e:#}"
+                    ));
+                }
+                true
+            }
+            None => false,
+        }
     } else {
         false
     };
+
+    if strict && !trusted_cfg_on_target && !local_cfg_exists {
+        errors.push("no .mq.toml found on target branch or working tree".into());
+    }
+
+    // 2. Verify configured impact driver / executor binaries are resolvable and executable.
+    let mut impact_driver_name: Option<String> = None;
+    let mut driver_binary_path: Option<String> = None;
+    let mut driver_binary_ok: Option<bool> = None;
+    let mut bazel_binary_path: Option<String> = None;
+    let mut bazel_binary_ok: Option<bool> = None;
+
+    if let Some(ref imp) = cfg.impact {
+        match imp.driver {
+            Some(ImpactDriver::BazelDelta) => {
+                impact_driver_name = Some("bazel-delta".into());
+                match resolve_driver_binary(
+                    imp.bazel_delta_bin.as_deref(),
+                    &["MQ_BAZEL_DELTA_BIN", "GIT_MQ_BAZEL_DELTA_BIN"],
+                    "bazel-delta",
+                    true,
+                ) {
+                    Ok(p) => {
+                        driver_binary_path = Some(p.display().to_string());
+                        driver_binary_ok = Some(true);
+                    }
+                    Err(msg) => {
+                        driver_binary_ok = Some(false);
+                        errors.push(format!("[impact] driver = \"bazel-delta\": {msg}"));
+                    }
+                }
+                match resolve_driver_binary(imp.bazel_bin.as_deref(), &[], "bazel", true) {
+                    Ok(p) => {
+                        bazel_binary_path = Some(p.display().to_string());
+                        bazel_binary_ok = Some(true);
+                    }
+                    Err(msg) => {
+                        bazel_binary_ok = Some(false);
+                        if imp.bazel_bin.is_some() {
+                            errors.push(format!("[impact] bazel_bin: {msg}"));
+                        } else {
+                            warnings.push(format!("optional bazel fallback binary: {msg}"));
+                        }
+                    }
+                }
+            }
+            Some(ImpactDriver::Bazel) => {
+                impact_driver_name = Some("bazel".into());
+                match resolve_driver_binary(imp.bazel_bin.as_deref(), &[], "bazel", true) {
+                    Ok(p) => {
+                        let s = p.display().to_string();
+                        driver_binary_path = Some(s.clone());
+                        bazel_binary_path = Some(s);
+                        driver_binary_ok = Some(true);
+                        bazel_binary_ok = Some(true);
+                    }
+                    Err(msg) => {
+                        driver_binary_ok = Some(false);
+                        bazel_binary_ok = Some(false);
+                        errors.push(format!("[impact] driver = \"bazel\": {msg}"));
+                    }
+                }
+            }
+            None => {
+                if imp.cmd.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    impact_driver_name = Some("cmd".into());
+                    driver_binary_ok = Some(true);
+                }
+            }
+        }
+    }
+
+    if cfg.executor.kind == ExecutorKind::Cmd {
+        if let Some(cmd_str) = cfg.executor.cmd.as_deref().map(str::trim) {
+            if let Some(first_tok) = cmd_str.split_whitespace().next() {
+                if first_tok.contains('/') && !crate::engine::impact::is_executable_file(std::path::Path::new(first_tok)) {
+                    errors.push(format!(
+                        "[executor] cmd binary '{first_tok}' does not exist or is not executable"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Inspect SKR1 & BDLT cache readiness (100% read-only; never mutates `.git/mq`).
+    let mut cache_corrupt = false;
+    let latest_baselines_dir = paths.cache_dir.join("baselines").join("latest");
+    if latest_baselines_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&latest_baselines_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if fs::symlink_metadata(&p).is_ok() && !p.exists() {
+                    cache_corrupt = true;
+                    errors.push(format!(
+                        "dangling SKR1 baseline symlink: {}",
+                        p.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    let skr1_path_buf = paths.latest_skr1_path();
+    let mut skr1_bytes: Option<u64> = None;
+    let mut skr1_manifest_ok: Option<bool> = None;
+    let skr1_ready = if let Some(ref sp) = skr1_path_buf {
+        match fs::metadata(sp) {
+            Ok(m) if m.len() > 0 => {
+                skr1_bytes = Some(m.len());
+                if let Some(parent) = sp.parent() {
+                    let manifest = parent.join("manifest.json");
+                    if manifest.is_file() {
+                        match fs::read_to_string(&manifest)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        {
+                            Some(_) => skr1_manifest_ok = Some(true),
+                            None => {
+                                skr1_manifest_ok = Some(false);
+                                cache_corrupt = true;
+                                errors.push(format!(
+                                    "corrupt SKR1 manifest JSON at {}",
+                                    manifest.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+                !cache_corrupt
+            }
+            Ok(_) => {
+                cache_corrupt = true;
+                errors.push(format!("empty 0-byte SKR1 index at {}", sp.display()));
+                false
+            }
+            Err(e) => {
+                cache_corrupt = true;
+                errors.push(format!("unreadable SKR1 index at {}: {e}", sp.display()));
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    let mut bdlt_snapshots_count = 0usize;
+    if let Ok(entries) = fs::read_dir(&paths.local_blob_dir) {
+        for ent in entries.flatten() {
+            if ent.path().join("bazel-delta.bdlt").is_file() {
+                bdlt_snapshots_count += 1;
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&paths.snapshots_dir) {
+        for ent in entries.flatten() {
+            if ent.path().extension().and_then(|e| e.to_str()) == Some("bdlt") {
+                bdlt_snapshots_count += 1;
+            }
+        }
+    }
+    let bdlt_target_snapshot = (!target_sha.is_empty()).then(|| {
+        let blob_cand = paths.local_blob_sha_dir(&target_sha).join("bazel-delta.bdlt");
+        if blob_cand.is_file() {
+            Some(blob_cand)
+        } else {
+            let snap_cand = paths.snapshots_dir.join(format!("{target_sha}.bdlt"));
+            snap_cand.is_file().then_some(snap_cand)
+        }
+    }).flatten();
+    let bdlt_ready = bdlt_target_snapshot.is_some();
+
+    let cache_readiness = if cache_corrupt {
+        "corrupt"
+    } else if skr1_ready || bdlt_ready {
+        "warm"
+    } else if bdlt_snapshots_count > 0 {
+        "seeded"
+    } else {
+        "cold"
+    };
+
     let hook_status = pre_push_hook_status(repo);
     let hook_path = pre_push_hook_path(repo);
     let pre_commit_status = pre_commit_hook_status(repo);
     let pre_commit_path = pre_commit_hook_path(repo);
+    let ok = errors.is_empty();
+
     let report = serde_json::json!({
-        "ok": true,
+        "ok": ok,
+        "strict": strict,
         "repo_root": repo.root().display().to_string(),
         "common_dir": repo.common_dir().display().to_string(),
         "remote": remote,
         "target_branch": target_branch,
         "target_sha": target_sha,
-        "config_source": format!("{src:?}"),
+        "config_source": src_label,
         "trusted_config_on_target": trusted_cfg_on_target,
+        "policy_digest": cfg.verify_policy_digest(),
         "gates_count": cfg.gates.len(),
         "paused": paths.is_paused(),
         "worktree_exists": paths.default_worktree.join(".git").exists(),
@@ -842,20 +1088,52 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, json: bool) -> Result<i32> {
         "pre_push_hook_path": hook_path.display().to_string(),
         "pre_commit_hook": pre_commit_status,
         "pre_commit_hook_path": pre_commit_path.display().to_string(),
+        "impact": {
+            "driver": impact_driver_name,
+            "driver_binary": driver_binary_path,
+            "driver_binary_ok": driver_binary_ok,
+            "bazel_binary": bazel_binary_path,
+            "bazel_binary_ok": bazel_binary_ok,
+        },
+        "cache": {
+            "readiness": cache_readiness,
+            "skr1_ready": skr1_ready,
+            "skr1_path": skr1_path_buf.as_ref().map(|p| p.display().to_string()),
+            "skr1_bytes": skr1_bytes,
+            "skr1_manifest_ok": skr1_manifest_ok,
+            "bdlt_ready": bdlt_ready,
+            "bdlt_target_snapshot": bdlt_target_snapshot.as_ref().map(|p| p.display().to_string()),
+            "bdlt_snapshots_count": bdlt_snapshots_count,
+        },
+        "errors": errors,
+        "warnings": warnings,
     });
     emit(&report, json, || {
-        format!(
-            "doctor OK: repo={} target={} gates={} trusted_cfg_on_target={} pre_push_hook={} pre_commit_hook={} direct_push={}",
-            repo.root().display(),
-            target_branch,
-            cfg.gates.len(),
-            trusted_cfg_on_target,
-            hook_status.as_str(),
-            pre_commit_status.as_str(),
-            cfg.queue.direct_push.as_str()
-        )
+        if ok {
+            format!(
+                "doctor OK{}: repo={} target={} gates={} driver={} cache={} (skr1={} bdlt_snaps={}) trusted_cfg_on_target={} pre_push_hook={} pre_commit_hook={} direct_push={}",
+                if strict { " (strict)" } else { "" },
+                repo.root().display(),
+                target_branch,
+                cfg.gates.len(),
+                impact_driver_name.as_deref().unwrap_or("none"),
+                cache_readiness,
+                skr1_ready,
+                bdlt_snapshots_count,
+                trusted_cfg_on_target,
+                hook_status.as_str(),
+                pre_commit_status.as_str(),
+                cfg.queue.direct_push.as_str()
+            )
+        } else {
+            format!(
+                "doctor FAILED ({} error(s)): {}",
+                errors.len(),
+                errors.join("; ")
+            )
+        }
     })?;
-    Ok(0)
+    Ok(if strict && !ok { 1 } else { 0 })
 }
 
 fn cmd_hook(repo: &GitRepo, paths: &MqPaths, action: HookAction, json: bool) -> Result<i32> {
@@ -931,6 +1209,7 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
             name,
             from,
             after,
+            lock,
             path,
             ttl,
             owner,
@@ -948,6 +1227,7 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
                     name,
                     from,
                     after,
+                    locks: lock,
                     path,
                     ttl,
                     owner,

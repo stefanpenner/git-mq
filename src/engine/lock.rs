@@ -11,6 +11,9 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `<git-common-dir>/mq/analysis-cache/candidates/`.
 pub const DEFAULT_MAX_ANALYSIS_CACHE_CANDIDATES: usize = 50;
 
+/// Default number of per-SHA artifact directories retained under `<git-common-dir>/mq/local-blob/`.
+pub const DEFAULT_MAX_LOCAL_BLOB_SHAS: usize = 50;
+
 /// Standard filesystem paths under `<git-common-dir>/mq/`.
 #[derive(Debug, Clone)]
 pub struct MqPaths {
@@ -19,13 +22,19 @@ pub struct MqPaths {
     pub state_lock_file: PathBuf,
     pub events_file: PathBuf,
     pub lock_file: PathBuf,
+    pub fast_lane_lock_file: PathBuf,
     pub paused_file: PathBuf,
     pub default_worktree: PathBuf,
+    pub fast_lane_worktree: PathBuf,
     pub speculative_worktree: PathBuf,
     pub logs_dir: PathBuf,
     pub current_log: PathBuf,
     pub failures_dir: PathBuf,
     pub leases_dir: PathBuf,
+    pub snapshots_dir: PathBuf,
+    pub local_blob_dir: PathBuf,
+    /// Unified `SKY5` + `SKR1` cache root: `<git-common-dir>/mq/cache`.
+    pub cache_dir: PathBuf,
     pub analysis_cache_dir: PathBuf,
 }
 
@@ -35,19 +44,27 @@ impl MqPaths {
         let logs_dir = root.join("logs");
         let failures_dir = root.join("failures");
         let leases_dir = root.join("leases");
+        let snapshots_dir = root.join("snapshots");
+        let local_blob_dir = root.join("local-blob");
+        let cache_dir = root.join("cache");
         let analysis_cache_dir = root.join("analysis-cache");
         Self {
             state_file: root.join("state.json"),
             state_lock_file: root.join("state.lock"),
             events_file: root.join("events.jsonl"),
             lock_file: root.join("drain.lock"),
+            fast_lane_lock_file: root.join("fast-lane.lock"),
             paused_file: root.join("paused"),
             default_worktree: root.join("worktree"),
+            fast_lane_worktree: root.join("fast-lane-worktree"),
             speculative_worktree: root.join("speculative-worktree"),
             current_log: logs_dir.join("current.log"),
             logs_dir,
             failures_dir,
             leases_dir,
+            snapshots_dir,
+            local_blob_dir,
+            cache_dir,
             analysis_cache_dir,
             root,
         }
@@ -57,7 +74,92 @@ impl MqPaths {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(&self.logs_dir)?;
         fs::create_dir_all(&self.failures_dir)?;
+        fs::create_dir_all(&self.snapshots_dir)?;
+        fs::create_dir_all(&self.local_blob_dir)?;
         Ok(())
+    }
+
+    /// Per-SHA artifact directory: `<git-common-dir>/mq/local-blob/<sha>`.
+    pub fn local_blob_sha_dir(&self, sha: &str) -> PathBuf {
+        self.local_blob_dir.join(sha)
+    }
+
+    /// Prune `<git-common-dir>/mq/local-blob/` to keep at most `max_keep` most recently modified
+    /// per-SHA directories. Returns the number of directories removed.
+    pub fn prune_local_blobs(&self, max_keep: usize) -> Result<usize> {
+        if !self.local_blob_dir.is_dir() {
+            return Ok(0);
+        }
+        let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&self.local_blob_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push((mtime, name, path));
+        }
+        if entries.len() <= max_keep {
+            return Ok(0);
+        }
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut removed = 0;
+        for (_, _, path) in entries.into_iter().skip(max_keep) {
+            if fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Discovers the newest `rdeps.skr1` (or `rdeps.skr1.zst`) baseline, preferring
+    /// `<git-common-dir>/mq/cache` (full-matrix SKR1) over `<git-common-dir>/mq/analysis-cache/base/*`
+    /// so a newer Linux-only SKY5 upload never shadows a complete matrix baseline.
+    pub fn latest_skr1_path(&self) -> Option<PathBuf> {
+        let scan_latest_dir = |latest_dir: &Path| -> Option<(std::time::SystemTime, PathBuf)> {
+            let Ok(entries) = fs::read_dir(latest_dir) else {
+                return None;
+            };
+            let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+            for entry in entries.flatten() {
+                for name in ["rdeps.skr1", "rdeps.skr1.zst"] {
+                    let cand = entry.path().join(name);
+                    if cand.is_file() {
+                        let mtime = fs::metadata(&cand)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                            best = Some((mtime, cand));
+                        }
+                    }
+                }
+            }
+            best
+        };
+
+        if let Some((_, p)) = scan_latest_dir(&self.cache_dir.join("baselines").join("latest")) {
+            return Some(p);
+        }
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        let base_dir = self.analysis_cache_dir.join("base");
+        if let Ok(branches) = fs::read_dir(&base_dir) {
+            for b in branches.flatten() {
+                if let Some((mtime, cand)) =
+                    scan_latest_dir(&b.path().join("baselines").join("latest"))
+                {
+                    if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                        best = Some((mtime, cand));
+                    }
+                }
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -249,6 +351,61 @@ impl Drop for StateLock {
     }
 }
 
+/// Exclusive non-blocking OS flock for the disjoint fast-lane verifier
+/// (`formal/tla/FastLaneOvertake.tla`). Never contends with `DrainLock` or the main batch worktree.
+pub struct FastLaneLock {
+    file: File,
+}
+
+impl FastLaneLock {
+    pub fn try_acquire(paths: &MqPaths) -> Result<Option<Self>> {
+        paths.ensure_dirs()?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&paths.fast_lane_lock_file)
+            .with_context(|| format!("open {}", paths.fast_lane_lock_file.display()))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                Ok(Some(Self { file }))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Non-blocking probe: returns true if another process currently holds `fast-lane.lock`.
+    pub fn is_held(paths: &MqPaths) -> bool {
+        if !paths.fast_lane_lock_file.exists() {
+            return false;
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&paths.fast_lane_lock_file)
+        else {
+            return false;
+        };
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+impl Drop for FastLaneLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Atomically write bytes to `dest` via a unique sibling temp file + rename.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
@@ -322,5 +479,38 @@ mod tests {
         assert!(paths.analysis_cache_local_dir("sha_04").is_dir());
         assert!(paths.analysis_cache_local_dir("sha_05").is_dir());
         assert!(base_main.join("keep").is_file(), "pruning candidates must never touch base/");
+    }
+
+    #[test]
+    fn prune_local_blobs_and_latest_skr1_path_resolve_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let paths = MqPaths::from_common_dir(tmp.path());
+        paths.ensure_dirs().unwrap();
+        assert_eq!(paths.latest_skr1_path(), None);
+
+        for i in 1..=5 {
+            let dir = paths.local_blob_sha_dir(&format!("sha_{i:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("bazel-delta.bdlt"), format!("blob {i}")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        fs::write(paths.local_blob_dir.join("README"), "ignore").unwrap();
+        let removed = paths.prune_local_blobs(2).unwrap();
+        assert_eq!(removed, 3);
+        assert!(paths.local_blob_sha_dir("sha_04").is_dir());
+        assert!(paths.local_blob_sha_dir("sha_05").is_dir());
+        assert!(paths.local_blob_dir.join("README").is_file());
+
+        let legacy = paths
+            .root
+            .join("analysis-cache/base/main/baselines/latest/default/rdeps.skr1");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, b"SKR1-old").unwrap();
+        assert_eq!(paths.latest_skr1_path().as_deref(), Some(legacy.as_path()));
+
+        let unified = paths.cache_dir.join("baselines/latest/main-default/rdeps.skr1");
+        fs::create_dir_all(unified.parent().unwrap()).unwrap();
+        fs::write(&unified, b"SKR1-new").unwrap();
+        assert_eq!(paths.latest_skr1_path().as_deref(), Some(unified.as_path()));
     }
 }

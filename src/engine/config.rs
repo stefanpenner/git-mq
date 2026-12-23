@@ -1,11 +1,15 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use globset::Glob;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
 
 use crate::core::bisect::BisectMode;
 use crate::engine::git::GitRepo;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MqConfig {
     #[serde(default)]
     pub queue: QueueConfig,
@@ -25,6 +29,122 @@ pub struct MqConfig {
     pub executor: ExecutorConfig,
 }
 
+impl MqConfig {
+    /// Parse `.mq.toml` strictly (`deny_unknown_fields` + typed enums) and validate semantic
+    /// invariants so typos or conflicting settings fail loudly instead of silently degrading.
+    pub fn parse_toml(raw: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate cross-field semantic invariants on a parsed `MqConfig`.
+    pub fn validate(&self) -> Result<()> {
+        if self.queue.batch_size == 0 {
+            bail!("invalid [queue] config: `batch_size` must be >= 1");
+        }
+        match self.queue.strategy.trim() {
+            "cherry-pick" | "ff-only" | "merge" | "squash" => {}
+            other => bail!(
+                "invalid [queue] `strategy = {:?}` (expected \"cherry-pick\", \"ff-only\", \"merge\", or \"squash\")",
+                other
+            ),
+        }
+        match self.queue.bisect.trim().to_ascii_lowercase().as_str() {
+            "binary" | "linear" | "none" => {}
+            other => bail!(
+                "invalid [queue] `bisect = {:?}` (expected \"binary\", \"linear\", or \"none\")",
+                other
+            ),
+        }
+        match self.queue.push_policy.trim() {
+            "auto" | "approve" => {}
+            other => bail!(
+                "invalid [queue] `push_policy = {:?}` (expected \"auto\" or \"approve\")",
+                other
+            ),
+        }
+        match self.queue.queue_sync.trim().to_ascii_lowercase().as_str() {
+            "local" | "remote" => {}
+            other => bail!(
+                "invalid [queue] `queue_sync = {:?}` (expected \"local\" or \"remote\")",
+                other
+            ),
+        }
+
+        if let Some(ref imp) = self.impact {
+            imp.validate()?;
+        }
+
+        match self.executor.kind {
+            ExecutorKind::Cmd => {
+                if self
+                    .executor
+                    .cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    bail!("invalid [executor] config: `kind = \"cmd\"` requires non-empty `cmd`");
+                }
+            }
+            ExecutorKind::Local => {
+                if self
+                    .executor
+                    .cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    bail!(
+                        "invalid [executor] config: `cmd` is set while `kind = \"local\"` (set `kind = \"cmd\"` or remove `cmd`)"
+                    );
+                }
+            }
+        }
+
+        let mut gate_names: HashSet<&str> = HashSet::new();
+        for g in &self.gates {
+            if g.name.trim().is_empty() {
+                bail!("invalid [[gates]] entry: `name` cannot be empty");
+            }
+            if g.run.trim().is_empty() {
+                bail!("invalid [[gates]] entry '{}': `run` cannot be empty", g.name);
+            }
+            if !gate_names.insert(g.name.as_str()) {
+                bail!("duplicate [[gates]] name '{}'", g.name);
+            }
+            for pat in &g.paths {
+                Glob::new(pat).with_context(|| {
+                    format!("invalid path glob '{pat}' on gate '{}'", g.name)
+                })?;
+            }
+        }
+        crate::engine::runner::topo_waves(&self.gates)?;
+        Ok(())
+    }
+
+    /// Deterministic policy digest over verification-affecting settings (`gates`, `impact`,
+    /// `executor`, and `queue.strategy`), bound into [`crate::core::impact::VerifyPlan`].
+    pub fn verify_policy_digest(&self) -> String {
+        let canonical = serde_json::json!({
+            "strategy": &self.queue.strategy,
+            "impact": &self.impact,
+            "gates": &self.gates,
+            "executor": &self.executor,
+        });
+        let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+        // 64-bit FNV-1a + byte length for fast, deterministic, dependency-free policy fingerprinting.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("{h:016x}:{:x}", bytes.len())
+    }
+}
+
 /// Gate execution backend (`[executor]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +156,7 @@ pub enum ExecutorKind {
 
 /// Gate executor backend configuration (`[executor]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExecutorConfig {
     pub kind: ExecutorKind,
     /// Command executed when `kind = "cmd"` (reads `ExecutorRequestV1` JSON on stdin,
@@ -57,13 +177,37 @@ pub enum ImpactScheduleMode {
     Fifo,
 }
 
+/// Strictly typed built-in dependency-graph driver (`[impact] driver`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ImpactDriver {
+    #[serde(rename = "bazel")]
+    Bazel,
+    #[serde(rename = "bazel-delta", alias = "bazel_delta")]
+    BazelDelta,
+}
+
+impl ImpactDriver {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bazel => "bazel",
+            Self::BazelDelta => "bazel-delta",
+        }
+    }
+}
+
+impl fmt::Display for ImpactDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Optional dependency-graph analyzer configuration (`[impact]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ImpactConfig {
-    /// Built-in graph driver (e.g. `"bazel"`, `"bazel-delta"`).
-    pub driver: Option<String>,
-    /// External analyzer command reading stdin JSON v1 and writing stdout JSON v1.
+    /// Built-in graph driver (`"bazel"` or `"bazel-delta"`). Mutually exclusive with `cmd`.
+    pub driver: Option<ImpactDriver>,
+    /// External analyzer command reading stdin JSON v1 and writing stdout JSON v1. Mutually exclusive with `driver`.
     pub cmd: Option<String>,
     /// Bazel query universe patterns (defaults to `["//..."]`).
     pub universe: Vec<String>,
@@ -116,6 +260,38 @@ impl Default for ImpactConfig {
 }
 
 impl ImpactConfig {
+    pub fn validate(&self) -> Result<()> {
+        let has_cmd = self
+            .cmd
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        match (self.driver, has_cmd) {
+            (Some(drv), true) => bail!(
+                "invalid [impact] config: `driver = \"{}\"` and `cmd` are mutually exclusive; configure either `driver` or `cmd`, not both",
+                drv
+            ),
+            (None, false) => bail!(
+                "invalid [impact] config: must specify either `driver = \"bazel\" | \"bazel-delta\"` or non-empty `cmd`"
+            ),
+            _ => {}
+        }
+        if !self.on_error.trim().eq_ignore_ascii_case("barrier") {
+            bail!(
+                "invalid [impact] `on_error = {:?}` (only \"barrier\" fail-closed fallback is supported)",
+                self.on_error
+            );
+        }
+        for pat in &self.barrier_paths {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() {
+                Glob::new(trimmed)
+                    .with_context(|| format!("invalid [impact] barrier_paths glob '{trimmed}'"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Return configured universe patterns, defaulting to `["//..."]`.
     pub fn effective_universe(&self) -> Vec<String> {
         if self.universe.is_empty() {
@@ -186,7 +362,7 @@ impl DirectPushPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct QueueConfig {
     pub remote: String,
     pub target_branch: String,
@@ -290,6 +466,7 @@ impl QueueConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GateConfig {
     pub name: String,
     pub run: String,
@@ -330,7 +507,7 @@ fn default_timeout_secs() -> u64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorktreeConfig {
     pub mode: String,
     pub path: String,
@@ -378,7 +555,7 @@ impl WorktreeBackend {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WorktreesConfig {
     pub dir: String,
     pub default_ttl_secs: u64,
@@ -403,10 +580,21 @@ impl Default for WorktreesConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
+fn default_pre_push_timeout_secs() -> u64 {
+    120
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HooksConfig {
     pub pre_submit: String,
+    /// Optional hook run after gates pass and before `atomic_push` (outside `state.lock`,
+    /// fail-open with `pre_push_timeout_secs`). Exports `MQ_CANDIDATE_SHA`, `MQ_BASE_SHA`,
+    /// `MQ_WORKTREE_PATH`, and `MQ_TARGET_BRANCH`. Useful for staging `SKR1` baselines before
+    /// `target_branch` advances.
+    pub pre_push: String,
+    #[serde(default = "default_pre_push_timeout_secs")]
+    pub pre_push_timeout_secs: u64,
     pub post_land: String,
     /// Non-blocking `post_land` hook spawned detached (stdin/stdout/stderr null) so it never blocks the drainer.
     pub post_land_async: String,
@@ -415,8 +603,23 @@ pub struct HooksConfig {
     pub on_abandon: String,
 }
 
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            pre_submit: String::new(),
+            pre_push: String::new(),
+            pre_push_timeout_secs: default_pre_push_timeout_secs(),
+            post_land: String::new(),
+            post_land_async: String::new(),
+            on_fail: String::new(),
+            on_prune: String::new(),
+            on_abandon: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FixerConfig {
     pub command: String,
     pub max_concurrent: usize,
@@ -455,12 +658,12 @@ pub fn load_trusted_config(
     let (mut cfg, src) = if let Some(path) = operator_override {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read operator config {}", path.display()))?;
-        let parsed: MqConfig = toml::from_str(&raw)
-            .with_context(|| format!("invalid TOML in {}", path.display()))?;
+        let parsed = MqConfig::parse_toml(&raw)
+            .with_context(|| format!("invalid .mq.toml in {}", path.display()))?;
         (parsed, ConfigSource::OperatorFile(path.display().to_string()))
     } else if let Some(sha) = base_sha {
         if let Some(raw) = repo.show_file(sha, ".mq.toml")? {
-            let parsed: MqConfig = toml::from_str(&raw)
+            let parsed = MqConfig::parse_toml(&raw)
                 .with_context(|| format!("invalid .mq.toml in trusted target commit {sha}"))?;
             (parsed, ConfigSource::TrustedTargetCommit(sha.to_string()))
         } else {
@@ -472,8 +675,8 @@ pub fn load_trusted_config(
         if local_path.exists() {
             let raw = std::fs::read_to_string(&local_path)
                 .with_context(|| format!("failed to read {}", local_path.display()))?;
-            let parsed: MqConfig = toml::from_str(&raw)
-                .with_context(|| format!("invalid TOML in {}", local_path.display()))?;
+            let parsed = MqConfig::parse_toml(&raw)
+                .with_context(|| format!("invalid .mq.toml in {}", local_path.display()))?;
             (parsed, ConfigSource::RepoWorkingTree)
         } else {
             (MqConfig::default(), ConfigSource::Defaults)
@@ -506,9 +709,6 @@ pub fn load_trusted_config(
 /// 1. `refs/remotes/<remote>/<target>` (when a remote is active and the commit contains `.mq.toml`),
 /// 2. `refs/heads/<target>` (when local target exists and contains `.mq.toml`),
 /// 3. working tree `.mq.toml` / defaults (only when neither ref exists or has `.mq.toml`).
-///
-/// Mirrors `drain.rs` and `hook.rs` trust semantics so stale local checkouts or candidate branches
-/// never shadow `.mq.toml` settings (such as `[worktrees] protect`) that already landed on target.
 pub fn load_trusted_target_config(
     repo: &GitRepo,
     local_only: bool,
@@ -625,7 +825,7 @@ workers = 2
 retry_exit_codes = [34, 75]
 max_retries = 3
 "#;
-        let cfg: MqConfig = toml::from_str(raw).expect("valid toml");
+        let cfg = MqConfig::parse_toml(raw).expect("valid toml");
         assert_eq!(cfg.queue.batch_size, 4);
         assert_eq!(cfg.queue.push_policy, "approve");
         assert_eq!(cfg.queue.direct_push, DirectPushPolicy::Block);
@@ -638,44 +838,43 @@ max_retries = 3
 
     #[test]
     fn parses_direct_push_policies_with_backward_compat_default() {
-        let minimal: MqConfig = toml::from_str("[queue]\n").expect("valid");
+        let minimal = MqConfig::parse_toml("[queue]\n").expect("valid");
         assert_eq!(minimal.queue.direct_push, DirectPushPolicy::Block);
 
-        let block: MqConfig =
-            toml::from_str("[queue]\ndirect_push = \"block\"\n").expect("valid");
+        let block = MqConfig::parse_toml("[queue]\ndirect_push = \"block\"\n").expect("valid");
         assert_eq!(block.queue.direct_push, DirectPushPolicy::Block);
 
-        let during: MqConfig =
-            toml::from_str("[queue]\ndirect_push = \"block_during_drain\"\n").expect("valid");
+        let during =
+            MqConfig::parse_toml("[queue]\ndirect_push = \"block_during_drain\"\n").expect("valid");
         assert_eq!(during.queue.direct_push, DirectPushPolicy::BlockDuringDrain);
 
-        let allow: MqConfig =
-            toml::from_str("[queue]\ndirect_push = \"allow\"\n").expect("valid");
+        let allow = MqConfig::parse_toml("[queue]\ndirect_push = \"allow\"\n").expect("valid");
         assert_eq!(allow.queue.direct_push, DirectPushPolicy::Allow);
         assert!(!allow.queue.auto_drain);
 
-        let auto_d: MqConfig =
-            toml::from_str("[queue]\nauto_drain = true\n").expect("valid");
+        let auto_d = MqConfig::parse_toml("[queue]\nauto_drain = true\n").expect("valid");
         assert!(auto_d.queue.auto_drain);
         assert_eq!(auto_d.queue.coalesce_secs, 0);
         assert_eq!(auto_d.queue.max_logs, 200);
 
-        let tuned: MqConfig =
-            toml::from_str("[queue]\ncoalesce_secs = 12\nmax_logs = 50\n").expect("valid");
+        let tuned =
+            MqConfig::parse_toml("[queue]\ncoalesce_secs = 12\nmax_logs = 50\n").expect("valid");
         assert_eq!(tuned.queue.coalesce_secs, 12);
         assert_eq!(tuned.queue.max_logs, 50);
     }
 
     #[test]
-    fn parses_optional_worktrees_and_hooks_with_backward_compat() {
-        let minimal: MqConfig = toml::from_str("[queue]\n").expect("valid");
+    fn parses_optional_worktrees_and_hooks_with_pre_push() {
+        let minimal = MqConfig::parse_toml("[queue]\n").expect("valid");
         assert_eq!(minimal.worktrees.dir, ".worktrees");
         assert_eq!(minimal.worktrees.default_ttl_secs, 1800);
         assert!(minimal.worktrees.protect.is_empty());
+        assert!(minimal.hooks.pre_push.is_empty());
+        assert_eq!(minimal.hooks.pre_push_timeout_secs, 120);
         assert!(minimal.hooks.on_prune.is_empty());
         assert!(minimal.hooks.on_abandon.is_empty());
 
-        let custom: MqConfig = toml::from_str(
+        let custom = MqConfig::parse_toml(
             r#"
 [worktrees]
 dir = ".agent-wt"
@@ -683,6 +882,8 @@ default_ttl_secs = 900
 protect = ["keep-me", ".agent-wt/pinned"]
 
 [hooks]
+pre_push = "bash rbe/stage_skr1.sh"
+pre_push_timeout_secs = 45
 on_prune = "echo pruned"
 on_abandon = "echo abandoned"
 "#,
@@ -691,13 +892,15 @@ on_abandon = "echo abandoned"
         assert_eq!(custom.worktrees.dir, ".agent-wt");
         assert_eq!(custom.worktrees.default_ttl_secs, 900);
         assert_eq!(custom.worktrees.protect, vec!["keep-me", ".agent-wt/pinned"]);
+        assert_eq!(custom.hooks.pre_push, "bash rbe/stage_skr1.sh");
+        assert_eq!(custom.hooks.pre_push_timeout_secs, 45);
         assert_eq!(custom.hooks.on_prune, "echo pruned");
         assert_eq!(custom.hooks.on_abandon, "echo abandoned");
     }
 
     #[test]
     fn parses_impact_schedule_defaults_and_overrides() {
-        let with_defaults: MqConfig = toml::from_str(
+        let with_defaults = MqConfig::parse_toml(
             r#"
 [impact]
 driver = "bazel"
@@ -705,14 +908,15 @@ driver = "bazel"
         )
         .expect("valid default impact toml");
         let imp = with_defaults.impact.expect("impact configured");
+        assert_eq!(imp.driver, Some(ImpactDriver::Bazel));
         assert_eq!(imp.schedule, ImpactScheduleMode::Auto);
         assert_eq!(imp.fast_lane_max_targets, 16);
         assert_eq!(imp.max_defer_secs, 300);
 
-        let with_overrides: MqConfig = toml::from_str(
+        let with_overrides = MqConfig::parse_toml(
             r#"
 [impact]
-driver = "bazel"
+driver = "bazel-delta"
 schedule = "fifo"
 fast_lane_max_targets = 8
 max_defer_secs = 60
@@ -720,18 +924,67 @@ max_defer_secs = 60
         )
         .expect("valid override impact toml");
         let imp = with_overrides.impact.expect("impact configured");
+        assert_eq!(imp.driver, Some(ImpactDriver::BazelDelta));
         assert_eq!(imp.schedule, ImpactScheduleMode::Fifo);
         assert_eq!(imp.fast_lane_max_targets, 8);
         assert_eq!(imp.max_defer_secs, 60);
     }
 
     #[test]
+    fn rejects_unknown_toml_fields_unknown_drivers_and_conflicting_impact_keys() {
+        // 1. Unknown top-level section (e.g. legacy `[verify]`).
+        let err_top = MqConfig::parse_toml("[verify]\ncommand = \"true\"\n").unwrap_err();
+        assert!(
+            format!("{err_top:#}").contains("unknown field `verify`"),
+            "got: {err_top:#}"
+        );
+
+        // 2. Unknown field inside `[queue]`, `[impact]`, `[[gates]]`, or `[hooks]`.
+        for bad in [
+            "[queue]\nbatch_sz = 4\n",
+            "[impact]\ndriver = \"bazel\"\nextra_typo = true\n",
+            "[[gates]]\nname = \"v\"\nrun = \"true\"\ntimout_secs = 10\n",
+            "[hooks]\npost_push = \"echo hi\"\n",
+        ] {
+            let e = MqConfig::parse_toml(bad).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("unknown field"),
+                "expected unknown field error for `{bad}`, got: {e:#}"
+            );
+        }
+
+        // 3. Unknown `[impact] driver = "typo"` rejected at TOML parse time!
+        let err_drv = MqConfig::parse_toml("[impact]\ndriver = \"typo\"\n").unwrap_err();
+        assert!(
+            format!("{err_drv:#}").contains("unknown variant `typo`"),
+            "got: {err_drv:#}"
+        );
+
+        // 4. Conflicting `driver` + `cmd` rejected loudly!
+        let err_both = MqConfig::parse_toml(
+            "[impact]\ndriver = \"bazel-delta\"\ncmd = \"sh ./custom.sh\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err_both:#}").contains("mutually exclusive"),
+            "got: {err_both:#}"
+        );
+
+        // 5. Empty `[impact]` with neither `driver` nor `cmd` rejected loudly!
+        let err_empty = MqConfig::parse_toml("[impact]\nschedule = \"auto\"\n").unwrap_err();
+        assert!(
+            format!("{err_empty:#}").contains("must specify either `driver"),
+            "got: {err_empty:#}"
+        );
+    }
+
+    #[test]
     fn parses_executor_config_defaults_and_cmd_override() {
-        let minimal: MqConfig = toml::from_str("[queue]\n").expect("valid minimal");
+        let minimal = MqConfig::parse_toml("[queue]\n").expect("valid minimal");
         assert_eq!(minimal.executor.kind, ExecutorKind::Local);
         assert!(minimal.executor.cmd.is_none());
 
-        let cmd_cfg: MqConfig = toml::from_str(
+        let cmd_cfg = MqConfig::parse_toml(
             r#"
 [executor]
 kind = "cmd"

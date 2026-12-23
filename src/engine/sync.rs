@@ -54,6 +54,35 @@ pub fn run_hook_envs_clean(
     Ok(())
 }
 
+/// Execute a configured shell hook with multiple environment variables and a hard timeout.
+pub fn run_hook_envs_bounded(
+    cmd: &str,
+    cwd: &Path,
+    envs: &[(&str, &str)],
+    timeout_secs: u64,
+) -> Result<()> {
+    let mut command = shell_command(cmd);
+    command.current_dir(cwd);
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let stem = std::env::temp_dir().join(format!("git-mq-hook-{}", std::process::id()));
+    let out = crate::engine::proc::run_isolated(
+        &mut command,
+        &stem,
+        None,
+        timeout_secs.max(1),
+        false,
+    )?;
+    if out.timed_out {
+        bail!("hook '{cmd}' timed out after {timeout_secs}s");
+    }
+    if out.exit_code != Some(0) {
+        bail!("hook '{cmd}' failed with exit {:?}", out.exit_code);
+    }
+    Ok(())
+}
+
 /// Spawn a configured shell hook detached in the background (non-blocking, stdio redirected to null).
 pub fn spawn_hook_detached(cmd: &str, cwd: &Path, env_key: &str, env_val: &str) -> Result<()> {
     spawn_hook_detached_envs_clean(cmd, cwd, &[(env_key, env_val)], &[])

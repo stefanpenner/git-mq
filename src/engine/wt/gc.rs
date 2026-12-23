@@ -121,6 +121,7 @@ pub fn wt_adopt_single(
         archived: false,
         from: Vec::new(),
         deps: Vec::new(),
+        locks: Vec::new(),
         owner: Some(owner),
         session: session.clone(),
         origin_session: session,
@@ -266,6 +267,7 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             archived: false,
             from: Vec::new(),
             deps: Vec::new(),
+            locks: Vec::new(),
             owner: None,
             session: None,
             origin_session: None,
@@ -359,6 +361,7 @@ pub fn sweep_expired_leases(
                         cur.state = LeaseState::Reaped;
                         cur.owner = None;
                         cur.pid = None;
+                        cur.locks.clear();
                         cur.updated_at = now;
                         save_lease_unlocked(paths, &cur)?;
                     }
@@ -371,8 +374,11 @@ pub fn sweep_expired_leases(
                 paths,
                 &EventRecord {
                     ts: now,
-                    kind: "wt_reaped_expired".into(),
+                    kind: "lease_expired".into(),
                     item_id: Some(lease.name.clone()),
+                    slug: Some(lease.name.clone()),
+                    task_id: None,
+                    state: Some(LeaseState::Reaped.as_str().into()),
                     batch_number: None,
                     sha: None,
                     duration_secs: None,
@@ -427,10 +433,13 @@ pub fn sweep_expired_leases(
                 paths,
                 &EventRecord {
                     ts: now,
-                    kind: "wt_abandoned".into(),
+                    kind: "lease_expired".into(),
                     item_id: Some(updated.name.clone()),
+                    slug: Some(updated.name.clone()),
+                    task_id: None,
+                    state: Some(LeaseState::Claimable.as_str().into()),
                     batch_number: None,
-                    sha: None,
+                    sha: Some(base_sha),
                     duration_secs: None,
                     detail: Some(reason_summary),
                 },
@@ -495,6 +504,7 @@ pub fn on_item_settled(
                     cur.state = LeaseState::Reaped;
                     cur.owner = None;
                     cur.pid = None;
+                    cur.locks.clear();
                     cur.updated_at = now;
                     save_lease_unlocked(paths, &cur)?;
                 }
@@ -512,6 +522,7 @@ pub fn on_item_settled(
                     cur.state = LeaseState::Claimable;
                     cur.owner = None;
                     cur.pid = None;
+                    cur.locks.clear();
                     cur.failure_id = Some(wt_card_id(&cur.name));
                     cur.updated_at = now;
                     save_lease_unlocked(paths, &cur)?;
@@ -833,6 +844,7 @@ mod tests {
             archived: false,
             from: Vec::new(),
             deps: deps.iter().map(|s| (*s).to_string()).collect(),
+            locks: Vec::new(),
             owner: Some("ag".into()),
             session: None,
             origin_session: None,
@@ -868,6 +880,7 @@ mod tests {
                 from: vec![],
                 deps: vec![],
                 dependents: vec![],
+                locks: vec![],
                 owner: Some("dev".into()),
                 session: None,
                 origin_session: None,

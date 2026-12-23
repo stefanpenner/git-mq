@@ -201,6 +201,9 @@ pub fn claim_failure(
                     ts: now,
                     kind: "claimed".into(),
                     item_id: Some(fail.item_id.clone()),
+                    slug: fail.lease_id.clone(),
+                    task_id: None,
+                    state: Some("claimed".into()),
                     batch_number: None,
                     sha: Some(fail.sha.clone()),
                     duration_secs: None,
@@ -298,7 +301,7 @@ pub fn reap_expired_owners_in_state(
     state: &mut QueueState,
     now: u64,
 ) -> Result<Vec<QueueItem>> {
-    let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+    let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
     let roots: Vec<(String, Option<String>)> = state
         .items
         .iter()
@@ -407,6 +410,6 @@ pub fn extend_owner_window(
 
 /// `(blocked item, blocking ancestor)` pairs for status/watch output.
 pub fn blocked_items(paths: &MqPaths, state: &QueueState) -> Vec<(String, String)> {
-    let ctx = wt::build_lease_dep_context(paths, &state.items);
+    let ctx = wt::build_lease_dep_context_for_state(paths, state);
     select_batch_with_leases(&state.items, usize::MAX, &ctx).blocked
 }

@@ -217,6 +217,17 @@ pub fn build_lease_dep_context(paths: &MqPaths, items: &[QueueItem]) -> LeaseDep
     ctx
 }
 
+/// Build the full [`LeaseDepContext`] for a [`crate::core::state::QueueState`], combining live
+/// worktree leases on disk with persisted `--replaces` tombstones (`state.replacements`).
+pub fn build_lease_dep_context_for_state(
+    paths: &MqPaths,
+    state: &crate::core::state::QueueState,
+) -> LeaseDepContext {
+    let mut ctx = build_lease_dep_context(paths, &state.items);
+    ctx.replacements = state.replacements.clone();
+    ctx
+}
+
 /// Check whether adding `name -> new_deps` introduces any cycle in the lease dependency DAG.
 pub(super) fn would_introduce_cycle(leases: &[WorktreeLease], name: &str, new_deps: &[String]) -> bool {
     if new_deps.iter().any(|d| d == name) {

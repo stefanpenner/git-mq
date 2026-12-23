@@ -13,6 +13,10 @@ const COMPACT_BYTES_THRESHOLD: u64 = 1_048_576; // 1 MiB
 const KEEP_RAW_EVENTS: usize = 2_000;
 const KEEP_RAW_AGE_SECS: u64 = 30 * 24 * 3600;
 
+fn default_legacy_verify_calls() -> usize {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MetricsEvent {
@@ -43,12 +47,20 @@ pub enum MetricsEvent {
         coalesce_secs: f64,
         #[serde(default)]
         targets_run: usize,
-        #[serde(default)]
+        #[serde(default = "default_legacy_verify_calls")]
         verify_calls: usize,
         #[serde(default)]
         scope_quarantines: usize,
         #[serde(default)]
         gate_retries: usize,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        custom_metrics: BTreeMap<String, serde_json::Value>,
+    },
+    ImpactFallback {
+        ts: u64,
+        repo: String,
+        driver: String,
+        reason: String,
     },
     Claim {
         ts: u64,
@@ -112,6 +124,12 @@ pub enum MetricsEvent {
         coalesce_hits: u64,
         #[serde(default)]
         scoped_targets_sum: u64,
+        #[serde(default)]
+        bazel_delta_snapshot_hits: u64,
+        #[serde(default)]
+        bazel_delta_snapshot_misses: u64,
+        #[serde(default)]
+        impact_fallbacks: u64,
     },
 }
 
@@ -163,6 +181,12 @@ pub struct MetricsRollup {
     pub coalesce_hits: u64,
     #[serde(default)]
     pub scoped_targets_sum: u64,
+    #[serde(default)]
+    pub bazel_delta_snapshot_hits: u64,
+    #[serde(default)]
+    pub bazel_delta_snapshot_misses: u64,
+    #[serde(default)]
+    pub impact_fallbacks: u64,
     #[serde(default)]
     pub avg_scoped_targets: f64,
     pub peak_1h_landed: u64,
@@ -362,6 +386,9 @@ pub fn compact_with_limits(path: &Path, keep_recent: usize, max_age_secs: u64, n
             coalesce_waits: r.coalesce_waits,
             coalesce_hits: r.coalesce_hits,
             scoped_targets_sum: r.scoped_targets_sum,
+            bazel_delta_snapshot_hits: r.bazel_delta_snapshot_hits,
+            bazel_delta_snapshot_misses: r.bazel_delta_snapshot_misses,
+            impact_fallbacks: r.impact_fallbacks,
         };
         if let Ok(line) = serde_json::to_string(&ev) {
             let _ = writeln!(out, "{line}");
@@ -380,6 +407,7 @@ fn event_ts(ev: &MetricsEvent) -> u64 {
     match ev {
         MetricsEvent::Submit { ts, .. }
         | MetricsEvent::Batch { ts, .. }
+        | MetricsEvent::ImpactFallback { ts, .. }
         | MetricsEvent::Claim { ts, .. }
         | MetricsEvent::Worktree { ts, .. }
         | MetricsEvent::Fix { ts, .. }
@@ -391,6 +419,7 @@ fn event_repo(ev: &MetricsEvent) -> &str {
     match ev {
         MetricsEvent::Submit { repo, .. }
         | MetricsEvent::Batch { repo, .. }
+        | MetricsEvent::ImpactFallback { repo, .. }
         | MetricsEvent::Claim { repo, .. }
         | MetricsEvent::Worktree { repo, .. }
         | MetricsEvent::Fix { repo, .. }
@@ -419,6 +448,7 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             verify_calls,
             scope_quarantines,
             gate_retries,
+            custom_metrics,
             ..
         } => {
             r.batches += 1;
@@ -440,14 +470,8 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
                 "error_or_timeout" => r.barrier_error_or_timeout += 1,
                 _ => {}
             }
-            let calls = if *verify_calls > 0 {
-                *verify_calls as u64
-            } else if *bisects == 0 {
-                1
-            } else {
-                0
-            };
-            r.total_verify_calls += calls;
+            // P0.2 invariant: preserve explicit `verify_calls == 0` verbatim (never convert 0 -> 1).
+            r.total_verify_calls += *verify_calls as u64;
             r.scope_quarantines += *scope_quarantines as u64;
             r.gate_retries += *gate_retries as u64;
             if *coalesce_secs > 0.0 {
@@ -456,6 +480,19 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
                     r.coalesce_hits += 1;
                 }
             }
+            if let Some(hit) = custom_metrics
+                .get("bazel_delta_base_snapshot_hit")
+                .and_then(|v| v.as_bool())
+            {
+                if hit {
+                    r.bazel_delta_snapshot_hits += 1;
+                } else {
+                    r.bazel_delta_snapshot_misses += 1;
+                }
+            }
+        }
+        MetricsEvent::ImpactFallback { .. } => {
+            r.impact_fallbacks += 1;
         }
         MetricsEvent::Claim { .. } => {
             r.claims += 1;
@@ -519,6 +556,9 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             coalesce_waits,
             coalesce_hits,
             scoped_targets_sum,
+            bazel_delta_snapshot_hits,
+            bazel_delta_snapshot_misses,
+            impact_fallbacks,
             ..
         } => {
             r.submits += submits;
@@ -550,6 +590,9 @@ fn apply_event_counts(r: &mut MetricsRollup, ev: &MetricsEvent) {
             r.coalesce_waits += coalesce_waits;
             r.coalesce_hits += coalesce_hits;
             r.scoped_targets_sum += scoped_targets_sum;
+            r.bazel_delta_snapshot_hits += bazel_delta_snapshot_hits;
+            r.bazel_delta_snapshot_misses += bazel_delta_snapshot_misses;
+            r.impact_fallbacks += impact_fallbacks;
         }
     }
 }
@@ -595,6 +638,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 1,
+                custom_metrics: Default::default(),
             },
             MetricsEvent::Batch {
                 ts: 120,
@@ -615,6 +659,7 @@ mod tests {
                 verify_calls: 2,
                 scope_quarantines: 1,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             },
             MetricsEvent::Claim { ts: 130, repo: "beta".into() },
             MetricsEvent::Fix { ts: 135, repo: "beta".into(), status: "completed".into() },
@@ -684,6 +729,7 @@ mod tests {
             verify_calls: 2,
             scope_quarantines: 1,
             gate_retries: 2,
+            custom_metrics: Default::default(),
         };
         append_line(&path, &serde_json::to_string(&ev).unwrap());
         let ev2 = MetricsEvent::Batch {
@@ -705,6 +751,7 @@ mod tests {
             verify_calls: 1,
             scope_quarantines: 0,
             gate_retries: 0,
+            custom_metrics: Default::default(),
         };
         append_line(&path, &serde_json::to_string(&ev2).unwrap());
 
@@ -747,6 +794,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             },
             MetricsEvent::Claim { ts: 30, repo: "alpha".into() },
             MetricsEvent::Batch {
@@ -768,6 +816,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             },
         ];
         for ev in &events {
@@ -807,6 +856,7 @@ mod tests {
                 verify_calls: 1,
                 scope_quarantines: 0,
                 gate_retries: 0,
+                custom_metrics: Default::default(),
             })
             .unwrap(),
         );
@@ -818,5 +868,52 @@ mod tests {
         assert_eq!(second.claims, 1);
         assert_eq!(second.verify_latency.count, 1);
         assert_eq!(second.verify_latency.p50_secs, 6.0);
+    }
+
+    #[test]
+    fn explicit_zero_verify_calls_is_preserved_without_converting_to_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics.jsonl");
+        let zero_ev = MetricsEvent::Batch {
+            ts: 500,
+            repo: "alpha".into(),
+            batch_number: 1,
+            batch_size: 1,
+            landed: 0,
+            quarantined: 0,
+            conflicts: 0,
+            bisects: 0,
+            verify_secs: 0.01,
+            verify_mode: "scoped".into(),
+            barrier_class: "none".into(),
+            impact_secs: 0.0,
+            gate_secs: 0.0,
+            coalesce_secs: 0.0,
+            targets_run: 0,
+            verify_calls: 0,
+            scope_quarantines: 0,
+            gate_retries: 0,
+            custom_metrics: Default::default(),
+        };
+        append_line(&path, &serde_json::to_string(&zero_ev).unwrap());
+        let r1 = summarize_log(&path);
+        assert_eq!(
+            r1.total_verify_calls, 0,
+            "explicit verify_calls=0 must NEVER be inflated to 1"
+        );
+
+        // Also verify compaction into Rollup preserves verify_calls=0.
+        append_line(
+            &path,
+            &serde_json::to_string(&MetricsEvent::Claim {
+                ts: 1000,
+                repo: "alpha".into(),
+            })
+            .unwrap(),
+        );
+        compact_with_limits(&path, 1, 100, 1000);
+        let r2 = summarize_log(&path);
+        assert_eq!(r2.total_verify_calls, 0);
+        assert_eq!(r2.claims, 1);
     }
 }

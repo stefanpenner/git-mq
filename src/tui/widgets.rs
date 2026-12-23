@@ -1299,6 +1299,7 @@ mod tests {
             repro_cmd: None,
             base_sha: None,
             lease_id: Some("api".into()),
+            task_id: None,
             submitted_by: Some("agent-1".into()),
             session: None,
             title: Some("feat(api): add rate limiting".into()),
@@ -1306,6 +1307,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            replaced_by: None,
             traceparent: None,
         });
         queue.items.push(QueueItem {
@@ -1325,6 +1327,7 @@ mod tests {
             repro_cmd: None,
             base_sha: None,
             lease_id: None,
+            task_id: None,
             submitted_by: None,
             session: None,
             title: Some("fix(auth): broken token check".into()),
@@ -1332,6 +1335,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            replaced_by: None,
             traceparent: None,
         });
         AppState {
@@ -1348,6 +1352,7 @@ mod tests {
                         from: vec![],
                         deps: vec![],
                         dependents: vec!["api".into()],
+                        locks: vec![],
                         owner: None,
                         session: None,
                         origin_session: None,
@@ -1370,6 +1375,7 @@ mod tests {
                         from: vec!["auth".into()],
                         deps: vec!["auth".into()],
                         dependents: vec![],
+                        locks: vec![],
                         owner: None,
                         session: None,
                         origin_session: None,
@@ -1476,6 +1482,7 @@ mod tests {
             repro_cmd: None,
             base_sha: None,
             lease_id: None,
+            task_id: None,
             submitted_by: None,
             session: None,
             title: Some("chore: superseded".into()),
@@ -1483,6 +1490,7 @@ mod tests {
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            replaced_by: None,
             traceparent: None,
         });
         let rows = app.selectable_rows();
@@ -1510,6 +1518,7 @@ mod tests {
             from: vec![],
             deps: vec![],
             dependents: vec![],
+            locks: vec![],
             owner: Some("builder-qb".into()),
             session: None,
             origin_session: None,
@@ -1578,6 +1587,7 @@ mod tests {
             from: vec![],
             deps: vec![],
             dependents: vec![],
+            locks: vec![],
             owner: Some("custodian".into()),
             session: None,
             origin_session: None,

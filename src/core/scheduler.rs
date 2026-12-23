@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::core::impact::{are_independent, ImpactMode, ItemImpact};
 use crate::core::state::{ItemState, Priority, QueueItem};
-use crate::core::impact::{ImpactMode, ItemImpact};
 
 /// Result of inspecting the queue for the next runnable batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,11 +11,11 @@ pub struct SchedulePlan {
     /// or appears earlier in `batch`.
     pub batch: Vec<String>,
     /// Number of non-held `Queued` items currently runnable (not blocked on unsubmitted
-    /// pending leases, quarantined failures, cancellations, or cycles).
+    /// pending leases, quarantined failures, missing targets, cancellations, or cycles).
     pub ready_count: usize,
-    /// Queued items held behind an ancestor quarantined with an active (owned) failure:
-    /// `(item, blocking ancestor)`. They stay `Queued` and are never batched
-    /// (`formal/tla/StackOwnership.tla`: descendants hold, no DepFailed).
+    /// Queued items parked behind an ancestor quarantined with an active (owned) failure or an
+    /// unresolved missing target: `(item, blocking ancestor)`. They stay `Queued` and are never
+    /// batched (`formal/tla/StackOwnership.tla`: descendants hold, no DepFailed, zero spin).
     pub blocked: Vec<(String, String)>,
     /// Queued items whose ancestor was cancelled/reaped with no replacement:
     /// `(item, cancelled ancestor)`. Drain cancels them (cascade safety net).
@@ -117,7 +117,8 @@ pub fn coalesce_should_wake_early(
         .any(|id| by_id.get(id.as_str()).is_some_and(|p| *p > Priority::Normal))
 }
 
-/// Resolution context mapping workspace/lease names in `after` to live queue items or lease states.
+/// Resolution context mapping workspace/lease names and replacement tombstones in `after` to live
+/// queue items or lease states.
 #[derive(Debug, Clone, Default)]
 pub struct LeaseDepContext {
     /// Active or Claimable leases that have not yet submitted an item: dependents stay Queued.
@@ -126,13 +127,30 @@ pub struct LeaseDepContext {
     pub landed_leases: HashSet<String>,
     /// Mapping from lease name -> latest submitted `QueueItem.id`.
     pub lease_to_item: HashMap<String, String>,
+    /// Persisted replacement tombstones (`state.replacements`: superseded item ID -> replacement ID).
+    pub replacements: BTreeMap<String, String>,
 }
 
 impl LeaseDepContext {
-    /// Resolve a dependency entry (`after` token) to a `QueueItem.id` if it names a submitted lease,
-    /// returning the original string when it is already an item ID.
+    /// Resolve a dependency entry (`after` token) through lease names and tombstones,
+    /// returning the original string when no mapping applies.
     pub fn resolve_id<'a>(&'a self, dep: &'a str) -> &'a str {
-        self.lease_to_item.get(dep).map(String::as_str).unwrap_or(dep)
+        let mut cur = self.lease_to_item.get(dep).map(String::as_str).unwrap_or(dep);
+        let mut seen: HashSet<&str> = HashSet::new();
+        while seen.insert(cur) {
+            if let Some(next) = self.replacements.get(cur) {
+                if next.as_str() != cur {
+                    cur = self
+                        .lease_to_item
+                        .get(next.as_str())
+                        .map(String::as_str)
+                        .unwrap_or(next.as_str());
+                    continue;
+                }
+            }
+            break;
+        }
+        cur
     }
 
     pub fn is_landed(&self, dep: &str) -> bool {
@@ -144,6 +162,544 @@ impl LeaseDepContext {
             && !self.lease_to_item.contains_key(dep)
             && self.pending_leases.contains(dep)
     }
+}
+
+/// Why a `Pending` dependency is currently blocking admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepBlocker {
+    /// Waiting on an unsubmitted active/claimable worktree lease.
+    PendingLease,
+    /// Waiting on an upstream `Queued` or `Testing` item (or an item quarantined earlier in this bisect).
+    UpstreamInFlight,
+    /// Held behind an upstream ancestor with an owned active failure (`StackOwnership.tla`).
+    QuarantinedFailure(String),
+}
+
+/// Why a `Missing` dependency cannot be satisfied right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissingDepReason {
+    /// Upstream ancestor was cancelled/abandoned without a `--replaces` replacement.
+    Cancelled(String),
+    /// Target ID does not exist in `items`, `leases`, or `replacements`.
+    Unknown(String),
+}
+
+/// Unified dependency resolution result shared identically across `submit`, `scheduler`, `drain`,
+/// `bisect`, and `overtakes` — guaranteeing the scheduler can never admit an item that drain rejects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepResolution {
+    Satisfied {
+        canonical_id: String,
+    },
+    Pending {
+        canonical_id: String,
+        blocker: DepBlocker,
+    },
+    Missing {
+        canonical_id: String,
+        reason: MissingDepReason,
+    },
+    Cycle {
+        canonical_id: String,
+    },
+}
+
+impl DepResolution {
+    pub fn is_satisfied(&self) -> bool {
+        matches!(self, Self::Satisfied { .. })
+    }
+
+    pub fn canonical_id(&self) -> &str {
+        match self {
+            Self::Satisfied { canonical_id }
+            | Self::Pending { canonical_id, .. }
+            | Self::Missing { canonical_id, .. }
+            | Self::Cycle { canonical_id } => canonical_id.as_str(),
+        }
+    }
+}
+
+/// Single-source-of-truth dependency resolver honoring live leases, reaped `item.lease_id`
+/// mappings, live `QueueItem::replacement_id` (`replaced_by` + legacy `"replaced by <id>"`),
+/// and pruned `QueueState::replacements` tombstones.
+#[derive(Debug, Clone)]
+pub struct DepResolver<'a> {
+    by_id: HashMap<&'a str, &'a QueueItem>,
+    pending_leases: HashSet<String>,
+    landed_leases: HashSet<String>,
+    lease_to_item: HashMap<String, String>,
+    replacements: HashMap<String, String>,
+}
+
+enum TargetHop {
+    LandedLease(String),
+    PendingLease(String),
+    Canonical(String),
+    Cycle(String),
+}
+
+impl<'a> DepResolver<'a> {
+    pub fn new(items: &'a [QueueItem], leases: &LeaseDepContext) -> Self {
+        let by_id: HashMap<&'a str, &'a QueueItem> =
+            items.iter().map(|i| (i.id.as_str(), i)).collect();
+        let mut lease_to_item = leases.lease_to_item.clone();
+        let pending_leases = leases.pending_leases.clone();
+        let landed_leases = leases.landed_leases.clone();
+
+        // Supplement `lease_to_item` from `item.lease_id` so already-reaped leases still resolve
+        // to their most recent `QueueItem.id`.
+        let mut best_by_lease: HashMap<&str, (bool, u64, &str)> = HashMap::new();
+        for item in items {
+            if let Some(ref lid) = item.lease_id {
+                if !lease_to_item.contains_key(lid)
+                    && !pending_leases.contains(lid)
+                    && !landed_leases.contains(lid)
+                {
+                    let non_cancelled =
+                        !matches!(item.state, ItemState::Quarantined(r) if r.is_cancellation());
+                    let cand = (non_cancelled, item.submitted_at, item.id.as_str());
+                    let entry = best_by_lease.entry(lid.as_str()).or_insert(cand);
+                    if (cand.0, cand.1) >= (entry.0, entry.1) {
+                        *entry = cand;
+                    }
+                }
+            }
+        }
+        for (lid, (_, _, item_id)) in best_by_lease {
+            lease_to_item.insert(lid.to_string(), item_id.to_string());
+        }
+
+        // Merge persisted tombstones (`leases.replacements`) with live `item.replacement_id()`.
+        let mut replacements: HashMap<String, String> = leases
+            .replacements
+            .iter()
+            .filter(|(k, v)| !k.is_empty() && !v.is_empty() && k != v)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for item in items {
+            if let Some(next) = item.replacement_id() {
+                replacements.insert(item.id.clone(), next.to_string());
+            }
+        }
+
+        Self {
+            by_id,
+            pending_leases,
+            landed_leases,
+            lease_to_item,
+            replacements,
+        }
+    }
+
+    pub fn by_id(&self) -> &HashMap<&'a str, &'a QueueItem> {
+        &self.by_id
+    }
+
+    pub fn is_landed_lease(&self, token: &str) -> bool {
+        self.landed_leases.contains(token)
+    }
+
+    pub fn is_pending_lease(&self, token: &str) -> bool {
+        !self.landed_leases.contains(token)
+            && !self.lease_to_item.contains_key(token)
+            && self.pending_leases.contains(token)
+    }
+
+    /// Follow lease-name -> item-id and `--replaces` chains to the terminal canonical ID,
+    /// detecting replacement cycles cleanly.
+    fn hop_target(&self, raw_dep: &str) -> TargetHop {
+        let mut cur = raw_dep;
+        let mut seen: HashSet<&str> = HashSet::new();
+        loop {
+            if !seen.insert(cur) {
+                // Replacement cycle: report the initial canonical entry of the cycle.
+                let start = self
+                    .lease_to_item
+                    .get(raw_dep)
+                    .map(String::as_str)
+                    .unwrap_or(raw_dep);
+                return TargetHop::Cycle(start.to_string());
+            }
+            if self.is_landed_lease(cur) {
+                return TargetHop::LandedLease(cur.to_string());
+            }
+            if self.is_pending_lease(cur) {
+                return TargetHop::PendingLease(cur.to_string());
+            }
+            if let Some(mapped) = self.lease_to_item.get(cur) {
+                if mapped.as_str() != cur {
+                    cur = mapped.as_str();
+                    continue;
+                }
+            }
+            if let Some(next) = self.replacements.get(cur) {
+                if next.as_str() != cur {
+                    cur = next.as_str();
+                    continue;
+                }
+            }
+            return TargetHop::Canonical(cur.to_string());
+        }
+    }
+
+    /// Return the canonical target token for `dep` (following lease mappings and replacement
+    /// chains, stopping cleanly if a replacement cycle is encountered).
+    pub fn canonical_token(&self, dep: &str) -> String {
+        match self.hop_target(dep) {
+            TargetHop::LandedLease(s)
+            | TargetHop::PendingLease(s)
+            | TargetHop::Canonical(s)
+            | TargetHop::Cycle(s) => s,
+        }
+    }
+
+    /// Check whether `start_id` participates in or reaches a cycle in the `--after` dependency DAG.
+    pub fn has_after_cycle(&self, start_id: &str) -> bool {
+        fn dfs<'b>(
+            resolver: &'b DepResolver<'b>,
+            curr: &str,
+            visiting: &mut HashSet<String>,
+            visited: &mut HashSet<String>,
+        ) -> bool {
+            if !visiting.insert(curr.to_string()) {
+                return true;
+            }
+            if let Some(item) = resolver.by_id.get(curr) {
+                for dep in &item.after {
+                    match resolver.hop_target(dep) {
+                        TargetHop::LandedLease(_) | TargetHop::PendingLease(_) => continue,
+                        TargetHop::Cycle(_) => {
+                            // Note: a replacement cycle on a cancelled parent (`c1 <-> c2`) is an
+                            // unreplaced cancelled parent, NOT an `--after` cycle unless `curr` is
+                            // itself part of the `--after` cycle.
+                            continue;
+                        }
+                        TargetHop::Canonical(next) => {
+                            if !visited.contains(&next) && dfs(resolver, &next, visiting, visited) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            visiting.remove(curr);
+            visited.insert(curr.to_string());
+            false
+        }
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        dfs(self, start_id, &mut visiting, &mut visited)
+    }
+
+    /// Resolve a single dependency `dep` (optionally on behalf of `self_id`) against the currently
+    /// `admitted` (already landed or earlier-in-batch) set and optional `quarantined_in_bisect`.
+    pub fn resolve_dep(
+        &self,
+        self_id: Option<&str>,
+        dep: &str,
+        admitted: &HashSet<&str>,
+        quarantined_in_bisect: Option<&HashSet<String>>,
+    ) -> DepResolution {
+        match self.hop_target(dep) {
+            TargetHop::LandedLease(id) => DepResolution::Satisfied { canonical_id: id },
+            TargetHop::PendingLease(id) => DepResolution::Pending {
+                canonical_id: id,
+                blocker: DepBlocker::PendingLease,
+            },
+            TargetHop::Cycle(cyc_id) => {
+                // If the replacement cycle consists of cancelled items (`c1 <-> c2` where `c1` was
+                // cancelled), treat it as an unreplaced cancelled ancestor for dependents, while
+                // direct `submit` validation can also detect self/cycle issues.
+                if let Some(it) = self.by_id.get(cyc_id.as_str()) {
+                    if matches!(it.state, ItemState::Quarantined(r) if r.is_cancellation()) {
+                        return DepResolution::Missing {
+                            canonical_id: cyc_id.clone(),
+                            reason: MissingDepReason::Cancelled(cyc_id),
+                        };
+                    }
+                }
+                DepResolution::Cycle {
+                    canonical_id: cyc_id,
+                }
+            }
+            TargetHop::Canonical(target) => {
+                if self_id.is_some_and(|sid| sid == target) {
+                    return DepResolution::Cycle {
+                        canonical_id: target,
+                    };
+                }
+                if quarantined_in_bisect.is_some_and(|q| q.contains(&target)) {
+                    return DepResolution::Pending {
+                        canonical_id: target.clone(),
+                        blocker: DepBlocker::QuarantinedFailure(target),
+                    };
+                }
+                if admitted.contains(target.as_str()) {
+                    return DepResolution::Satisfied {
+                        canonical_id: target,
+                    };
+                }
+                let Some(target_item) = self.by_id.get(target.as_str()) else {
+                    return DepResolution::Missing {
+                        canonical_id: target.clone(),
+                        reason: MissingDepReason::Unknown(target),
+                    };
+                };
+                match target_item.state {
+                    ItemState::Landed => DepResolution::Satisfied {
+                        canonical_id: target,
+                    },
+                    ItemState::Quarantined(r) if r.is_cancellation() => DepResolution::Missing {
+                        canonical_id: target.clone(),
+                        reason: MissingDepReason::Cancelled(target),
+                    },
+                    ItemState::Quarantined(_) => DepResolution::Pending {
+                        canonical_id: target.clone(),
+                        blocker: DepBlocker::QuarantinedFailure(target),
+                    },
+                    ItemState::Queued | ItemState::Testing => {
+                        if let Some(sid) = self_id {
+                            if self.reaches_item(&target, sid) {
+                                return DepResolution::Cycle {
+                                    canonical_id: target,
+                                };
+                            }
+                        } else if self.has_after_cycle(&target) {
+                            return DepResolution::Cycle {
+                                canonical_id: target,
+                            };
+                        }
+                        if let Some(anc_issue) =
+                            self.transitive_blocker(&target, quarantined_in_bisect)
+                        {
+                            return anc_issue;
+                        }
+                        DepResolution::Pending {
+                            canonical_id: target,
+                            blocker: DepBlocker::UpstreamInFlight,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reaches_item(&self, start: &str, goal: &str) -> bool {
+        let mut stack = vec![start.to_string()];
+        let mut seen = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == goal {
+                return true;
+            }
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            let Some(item) = self.by_id.get(cur.as_str()) else {
+                continue;
+            };
+            for dep in &item.after {
+                if let TargetHop::Canonical(next) = self.hop_target(dep) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Inspect transitive `--after` ancestors of `start` for terminal cancellations (highest
+    /// precedence, since the chain can never land), active quarantined failures, or missing IDs.
+    fn transitive_blocker(
+        &self,
+        start: &str,
+        quarantined_in_bisect: Option<&HashSet<String>>,
+    ) -> Option<DepResolution> {
+        let mut stack: Vec<String> = vec![start.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut first_hold: Option<DepResolution> = None;
+
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            let Some(item) = self.by_id.get(cur.as_str()) else {
+                continue;
+            };
+            for dep in &item.after {
+                match self.hop_target(dep) {
+                    TargetHop::LandedLease(_) | TargetHop::PendingLease(_) => continue,
+                    TargetHop::Cycle(cyc_id) => {
+                        if let Some(cit) = self.by_id.get(cyc_id.as_str()) {
+                            if matches!(cit.state, ItemState::Quarantined(r) if r.is_cancellation())
+                            {
+                                return Some(DepResolution::Missing {
+                                    canonical_id: cyc_id.clone(),
+                                    reason: MissingDepReason::Cancelled(cyc_id),
+                                });
+                            }
+                        }
+                        first_hold.get_or_insert(DepResolution::Cycle {
+                            canonical_id: cyc_id,
+                        });
+                    }
+                    TargetHop::Canonical(resolved) => {
+                        if quarantined_in_bisect.is_some_and(|q| q.contains(&resolved)) {
+                            first_hold.get_or_insert(DepResolution::Pending {
+                                canonical_id: resolved.clone(),
+                                blocker: DepBlocker::QuarantinedFailure(resolved),
+                            });
+                            continue;
+                        }
+                        match self.by_id.get(resolved.as_str()) {
+                            None => {
+                                first_hold.get_or_insert(DepResolution::Missing {
+                                    canonical_id: resolved.clone(),
+                                    reason: MissingDepReason::Unknown(resolved),
+                                });
+                            }
+                            Some(anc) => match anc.state {
+                                ItemState::Landed => {}
+                                ItemState::Quarantined(r) if r.is_cancellation() => {
+                                    return Some(DepResolution::Missing {
+                                        canonical_id: resolved.clone(),
+                                        reason: MissingDepReason::Cancelled(resolved),
+                                    });
+                                }
+                                ItemState::Quarantined(_) => {
+                                    first_hold.get_or_insert(DepResolution::Pending {
+                                        canonical_id: resolved.clone(),
+                                        blocker: DepBlocker::QuarantinedFailure(resolved),
+                                    });
+                                }
+                                ItemState::Queued | ItemState::Testing => {
+                                    stack.push(resolved);
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        first_hold
+    }
+
+    /// Evaluate all `after` dependencies of `item` in deterministic precedence order:
+    /// `Missing(Cancelled)` > `Cycle` > `Pending(QuarantinedFailure)` / `Missing(Unknown)` >
+    /// `Pending(PendingLease / UpstreamInFlight)` > `Satisfied`.
+    pub fn evaluate_item(
+        &self,
+        item: &QueueItem,
+        admitted: &HashSet<&str>,
+        quarantined_in_bisect: Option<&HashSet<String>>,
+    ) -> DepResolution {
+        if self.has_after_cycle(&item.id) {
+            // Check if a cancelled ancestor is also present (cancelled wins over failure/hold,
+            // while pure cycles report Cycle).
+            for dep in &item.after {
+                let res = self.resolve_dep(
+                    Some(item.id.as_str()),
+                    dep,
+                    admitted,
+                    quarantined_in_bisect,
+                );
+                if matches!(
+                    res,
+                    DepResolution::Missing {
+                        reason: MissingDepReason::Cancelled(_),
+                        ..
+                    }
+                ) {
+                    return res;
+                }
+            }
+            return DepResolution::Cycle {
+                canonical_id: item.id.clone(),
+            };
+        }
+
+        let mut cycle_opt: Option<DepResolution> = None;
+        let mut hold_opt: Option<DepResolution> = None;
+        let mut pending_opt: Option<DepResolution> = None;
+
+        for dep in &item.after {
+            let res =
+                self.resolve_dep(Some(item.id.as_str()), dep, admitted, quarantined_in_bisect);
+            match res {
+                DepResolution::Satisfied { .. } => {}
+                DepResolution::Missing {
+                    reason: MissingDepReason::Cancelled(_),
+                    ..
+                } => return res,
+                DepResolution::Cycle { .. } => {
+                    cycle_opt.get_or_insert(res);
+                }
+                DepResolution::Pending {
+                    blocker: DepBlocker::QuarantinedFailure(_),
+                    ..
+                }
+                | DepResolution::Missing {
+                    reason: MissingDepReason::Unknown(_),
+                    ..
+                } => {
+                    hold_opt.get_or_insert(res);
+                }
+                DepResolution::Pending { .. } => {
+                    pending_opt.get_or_insert(res);
+                }
+            }
+        }
+
+        cycle_opt
+            .or(hold_opt)
+            .or(pending_opt)
+            .unwrap_or_else(|| DepResolution::Satisfied {
+                canonical_id: item.id.clone(),
+            })
+    }
+
+    pub fn landed_set(&self, quarantined_in_bisect: Option<&HashSet<String>>) -> HashSet<&'a str> {
+        self.by_id
+            .values()
+            .filter(|i| {
+                matches!(i.state, ItemState::Landed)
+                    && !quarantined_in_bisect.is_some_and(|q| q.contains(&i.id))
+            })
+            .map(|i| i.id.as_str())
+            .collect()
+    }
+}
+
+/// Resolve a dependency token (`after` entry) through `LeaseDepContext` and `QueueItem::replacement_id`
+/// chains (`v1 -> v2 -> ... -> current`), stopping safely on cycles or missing targets.
+pub fn resolve_dep_id(
+    dep: &str,
+    items: &[QueueItem],
+    leases: &LeaseDepContext,
+) -> String {
+    DepResolver::new(items, leases).canonical_token(dep)
+}
+
+/// Canonical check used by `drain` before verifying a sub-batch: returns `true` iff every `after`
+/// dependency of every item in `sub` resolves to [`DepResolution::Satisfied`] (landed, resolved
+/// through a landed lease or replacement/tombstone chain, or earlier in `sub`) and none was
+/// quarantined in this bisect. Uses the exact same [`DepResolver`] as `select_batch_with_impact`.
+pub fn batch_deps_respected(
+    sub: &[QueueItem],
+    all_items: &[QueueItem],
+    leases: &LeaseDepContext,
+    quarantined_in_bisect: &HashSet<String>,
+) -> bool {
+    let resolver = DepResolver::new(all_items, leases);
+    let mut admitted = resolver.landed_set(Some(quarantined_in_bisect));
+    for item in sub {
+        if !resolver
+            .evaluate_item(item, &admitted, Some(quarantined_in_bisect))
+            .is_satisfied()
+        {
+            return false;
+        }
+        admitted.insert(item.id.as_str());
+    }
+    true
 }
 
 /// Select the next deterministic priority + topological batch from `items`.
@@ -198,8 +754,7 @@ pub fn select_batch_with_impact(
 }
 
 struct PreparedSchedule<'a> {
-    by_id: HashMap<&'a str, &'a QueueItem>,
-    effective_ctx: LeaseDepContext,
+    resolver: DepResolver<'a>,
     landed: HashSet<&'a str>,
     queued: Vec<&'a QueueItem>,
     held: HashSet<&'a str>,
@@ -210,48 +765,12 @@ struct PreparedSchedule<'a> {
 }
 
 fn prepare_schedule<'a>(items: &'a [QueueItem], leases: &LeaseDepContext) -> PreparedSchedule<'a> {
-    let by_id: HashMap<&str, &QueueItem> = items.iter().map(|i| (i.id.as_str(), i)).collect();
-
-    // Build effective lease->item map, supplementing caller context with any item.lease_id entries.
-    let mut effective_ctx = leases.clone();
-    let mut best_by_lease: HashMap<&str, (u64, &str)> = HashMap::new();
-    for item in items {
-        if let Some(ref lid) = item.lease_id {
-            if !effective_ctx.lease_to_item.contains_key(lid)
-                && !effective_ctx.pending_leases.contains(lid)
-                && !effective_ctx.landed_leases.contains(lid)
-            {
-                let entry = best_by_lease
-                    .entry(lid.as_str())
-                    .or_insert((item.submitted_at, item.id.as_str()));
-                if item.submitted_at >= entry.0 {
-                    *entry = (item.submitted_at, item.id.as_str());
-                }
-            }
-        }
-    }
-    for (lid, (_, item_id)) in best_by_lease {
-        effective_ctx
-            .lease_to_item
-            .insert(lid.to_string(), item_id.to_string());
-    }
-
-    let mut landed: HashSet<&str> = HashSet::new();
-    let mut quarantined: HashMap<&str, bool> = HashMap::new(); // id -> is_cancellation
-    let mut queued: Vec<&QueueItem> = Vec::new();
-
-    for item in items {
-        match item.state {
-            ItemState::Landed => {
-                landed.insert(item.id.as_str());
-            }
-            ItemState::Quarantined(r) => {
-                quarantined.insert(item.id.as_str(), r.is_cancellation());
-            }
-            ItemState::Queued => queued.push(item),
-            ItemState::Testing => {}
-        }
-    }
+    let resolver = DepResolver::new(items, leases);
+    let landed = resolver.landed_set(None);
+    let mut queued: Vec<&QueueItem> = items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Queued))
+        .collect();
 
     // Sort deterministically: highest priority first, then earliest submitted_at, then id.
     queued.sort_by(|a, b| {
@@ -261,33 +780,47 @@ fn prepare_schedule<'a>(items: &'a [QueueItem], leases: &LeaseDepContext) -> Pre
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    // 1. Classify queued items held behind quarantined ancestors, and dependency cycles.
+    // 1. Classify queued items held behind quarantined/missing/cancelled ancestors or cycles
+    //    using the unified `DepResolver`.
     let mut blocked = Vec::new();
     let mut dep_cancelled = Vec::new();
     let mut dep_cycles = Vec::new();
     let mut held: HashSet<&str> = HashSet::new();
 
     for item in &queued {
-        match quarantined_ancestor(item.id.as_str(), &by_id, &quarantined, &effective_ctx) {
-            Some((anc, true)) => {
-                dep_cancelled.push((item.id.clone(), anc.to_string()));
+        match resolver.evaluate_item(item, &landed, None) {
+            DepResolution::Missing {
+                reason: MissingDepReason::Cancelled(anc),
+                ..
+            } => {
+                dep_cancelled.push((item.id.clone(), anc));
                 held.insert(item.id.as_str());
-                continue;
             }
-            Some((anc, false)) => {
-                blocked.push((item.id.clone(), anc.to_string()));
+            DepResolution::Cycle { .. } => {
+                dep_cycles.push(item.id.clone());
                 held.insert(item.id.as_str());
-                continue;
             }
-            None => {}
-        }
-        if has_cycle(item.id.as_str(), &by_id, &effective_ctx, &mut HashSet::new()) {
-            dep_cycles.push(item.id.clone());
-            held.insert(item.id.as_str());
+            DepResolution::Pending {
+                blocker: DepBlocker::QuarantinedFailure(anc),
+                ..
+            } => {
+                blocked.push((item.id.clone(), anc));
+                held.insert(item.id.as_str());
+            }
+            DepResolution::Missing {
+                reason: MissingDepReason::Unknown(missing_id),
+                ..
+            } => {
+                // Park dangling/missing dependency IDs in `blocked` instead of spinning
+                // `admit -> drain Deferred -> verify_calls=0 -> requeue`.
+                blocked.push((item.id.clone(), missing_id));
+                held.insert(item.id.as_str());
+            }
+            DepResolution::Satisfied { .. } | DepResolution::Pending { .. } => {}
         }
     }
 
-    // Compute how many non-held queued items are runnable without waiting on pending leases.
+    // 2. Compute how many non-held queued items are runnable via `DepResolution::Satisfied`.
     let mut runnable: HashSet<&str> = landed.clone();
     loop {
         let mut added = false;
@@ -296,7 +829,7 @@ fn prepare_schedule<'a>(items: &'a [QueueItem], leases: &LeaseDepContext) -> Pre
             if held.contains(id) || runnable.contains(id) {
                 continue;
             }
-            if deps_ready(item, &by_id, &effective_ctx, &runnable) {
+            if resolver.evaluate_item(item, &runnable, None).is_satisfied() {
                 runnable.insert(id);
                 added = true;
             }
@@ -308,8 +841,7 @@ fn prepare_schedule<'a>(items: &'a [QueueItem], leases: &LeaseDepContext) -> Pre
     let ready_count = runnable.len().saturating_sub(landed.len());
 
     PreparedSchedule {
-        by_id,
-        effective_ctx,
+        resolver,
         landed,
         queued,
         held,
@@ -322,25 +854,10 @@ fn prepare_schedule<'a>(items: &'a [QueueItem], leases: &LeaseDepContext) -> Pre
 
 fn deps_ready(
     item: &QueueItem,
-    by_id: &HashMap<&str, &QueueItem>,
-    ctx: &LeaseDepContext,
+    resolver: &DepResolver<'_>,
     admitted: &HashSet<&str>,
 ) -> bool {
-    item.after.iter().all(|dep| {
-        if ctx.is_landed(dep) {
-            return true;
-        }
-        if ctx.is_pending(dep) {
-            // Unsubmitted active/claimable lease: hold in Queued without failing.
-            return false;
-        }
-        let resolved = ctx.resolve_id(dep);
-        if admitted.contains(resolved) {
-            true
-        } else {
-            !by_id.contains_key(resolved)
-        }
-    })
+    resolver.evaluate_item(item, admitted, None).is_satisfied()
 }
 
 fn admit_fifo_batch(prep: &PreparedSchedule<'_>, limit: usize) -> Vec<String> {
@@ -355,7 +872,7 @@ fn admit_fifo_batch(prep: &PreparedSchedule<'_>, limit: usize) -> Vec<String> {
             if prep.held.contains(id) || admitted.contains(id) {
                 continue;
             }
-            if deps_ready(item, &prep.by_id, &prep.effective_ctx, &admitted) {
+            if deps_ready(item, &prep.resolver, &admitted) {
                 batch.push(item.id.clone());
                 admitted.insert(id);
                 progress = true;
@@ -420,7 +937,7 @@ fn admit_impact_batch(
         .filter(|it| {
             !prep.held.contains(it.id.as_str())
                 && !admitted.contains(it.id.as_str())
-                && deps_ready(it, &prep.by_id, &prep.effective_ctx, &admitted)
+                && deps_ready(it, &prep.resolver, &admitted)
         })
         .collect();
 
@@ -477,15 +994,13 @@ fn admit_impact_batch(
             if prep.held.contains(id) || admitted.contains(id) {
                 continue;
             }
-            if !deps_ready(item, &prep.by_id, &prep.effective_ctx, &admitted) {
+            if !deps_ready(item, &prep.resolver, &admitted) {
                 continue;
             }
             let imp = impacts.get(&item.id);
             let scoped = is_scoped_item(imp);
 
             if batch_is_barrier {
-                // Barrier batch: co-batch other Barrier/unknown or overdue items; keep
-                // non-overdue Scoped commits out so they don't pay barrier bisect cost.
                 if scoped && !is_overdue(item, policy, now_secs) && item.priority <= seed.priority {
                     continue;
                 }
@@ -502,7 +1017,6 @@ fn admit_impact_batch(
                 continue;
             }
 
-            // Scoped batch: never pull a Barrier/unknown item into a Scoped batch.
             let Some(c_imp) = imp.filter(|i| i.mode == ImpactMode::Scoped) else {
                 continue;
             };
@@ -515,7 +1029,6 @@ fn admit_impact_batch(
             }
             let marginal_cost = c_imp.verify.len().saturating_sub(overlap);
 
-            // Protect the fast lane from non-priority-override candidates pushing union > threshold.
             if fast_lane_seed
                 && item.priority <= seed.priority
                 && batch_verify.len().saturating_add(marginal_cost) > policy.fast_lane_max_targets
@@ -547,7 +1060,7 @@ fn admit_impact_batch(
         }
     }
 
-    topological_order_within_batch(&chosen, &prep.effective_ctx, impacts)
+    topological_order_within_batch(&chosen, &prep.resolver, impacts)
 }
 
 fn edge_reaches(adj: &[Vec<usize>], start: usize, goal: usize) -> bool {
@@ -568,12 +1081,12 @@ fn edge_reaches(adj: &[Vec<usize>], start: usize, goal: usize) -> bool {
     false
 }
 
-/// Canonical Kahn topological pass over `chosen` honoring hard `after` edges and soft
-/// upstream-before-downstream strict-superset `affected` edges while preserving selection rank as
-/// the tie-breaker.
+/// Canonical Kahn topological pass over `chosen` honoring hard `after` edges (resolved through
+/// [`DepResolver`]) and soft upstream-before-downstream strict-superset `affected` edges while
+/// preserving selection rank as the tie-breaker.
 fn topological_order_within_batch(
     chosen: &[&QueueItem],
-    ctx: &LeaseDepContext,
+    resolver: &DepResolver<'_>,
     impacts: &HashMap<String, ItemImpact>,
 ) -> Vec<String> {
     let n = chosen.len();
@@ -585,11 +1098,11 @@ fn topological_order_within_batch(
     let mut in_deg = vec![0usize; n];
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
 
-    // Hard dependency edges (`after`).
+    // Hard dependency edges (`after`) resolved through the unified `DepResolver`.
     for (u_idx, item) in chosen.iter().enumerate() {
         for dep in &item.after {
-            let resolved = ctx.resolve_id(dep);
-            if let Some(&dep_idx) = idx_by_id.get(resolved) {
+            let resolved = resolver.canonical_token(dep);
+            if let Some(&dep_idx) = idx_by_id.get(resolved.as_str()) {
                 if dep_idx != u_idx && !adj[dep_idx].contains(&u_idx) {
                     adj[dep_idx].push(u_idx);
                     in_deg[u_idx] += 1;
@@ -646,56 +1159,82 @@ fn topological_order_within_batch(
     out
 }
 
-/// Nearest quarantined ancestor of `id` reachable through `after` edges, with whether it is a
-/// cancellation (`Cancelled`/`Abandoned`). A cancelled ancestor anywhere wins over an active
-/// failure, since the item can then never land.
-fn quarantined_ancestor<'a>(
-    id: &'a str,
-    by_id: &HashMap<&'a str, &'a QueueItem>,
-    quarantined: &HashMap<&'a str, bool>,
-    leases: &'a LeaseDepContext,
-) -> Option<(&'a str, bool)> {
-    let mut stack: Vec<&'a str> = vec![id];
-    let mut seen: HashSet<&'a str> = HashSet::new();
-    let mut found: Option<(&'a str, bool)> = None;
-    while let Some(cur) = stack.pop() {
-        if !seen.insert(cur) {
-            continue;
-        }
-        let Some(item) = by_id.get(cur) else { continue };
-        for dep in &item.after {
-            if leases.is_landed(dep) || leases.is_pending(dep) {
-                continue;
-            }
-            let resolved = leases.resolve_id(dep);
-            if let Some(&cancelled) = quarantined.get(resolved) {
-                if cancelled {
-                    return Some((resolved, true));
-                }
-                found.get_or_insert((resolved, false));
-                continue;
-            }
-            stack.push(resolved);
-        }
+/// Select a single `Queued` fast-lane candidate that can safely overtake an in-flight slow batch
+/// (`in_flight_ids`), matching `formal/tla/FastLaneOvertake.tla::FastLanePick`:
+/// 1. Candidate is `Queued` and not in `in_flight_ids`.
+/// 2. Every `--after` / lease / replacement dependency resolves to [`DepResolution::Satisfied`]
+///    against already-`Landed` items (`DepsLanded`, using the unified [`DepResolver`]).
+/// 3. Candidate is `ImpactMode::Scoped` and strictly independent (`are_independent`: zero file
+///    overlap AND zero Bazel affected-target overlap, neither side a barrier) of every item in
+///    `in_flight_ids`.
+pub fn select_fast_lane_overtake(
+    items: &[QueueItem],
+    in_flight_ids: &[String],
+    leases: &LeaseDepContext,
+    impacts: &HashMap<String, ItemImpact>,
+    paths_by_item: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    if in_flight_ids.is_empty() {
+        return None;
     }
-    found
+    let resolver = DepResolver::new(items, leases);
+    let landed = resolver.landed_set(None);
+    let in_flight: HashSet<&str> = in_flight_ids.iter().map(String::as_str).collect();
+
+    let mut candidates: Vec<&QueueItem> = items
+        .iter()
+        .filter(|i| matches!(i.state, ItemState::Queued) && !in_flight.contains(i.id.as_str()))
+        .filter(|i| resolver.evaluate_item(i, &landed, None).is_satisfied())
+        .filter(|i| {
+            let Some(c_imp) = impacts.get(&i.id) else {
+                return false;
+            };
+            if c_imp.mode != ImpactMode::Scoped {
+                return false;
+            }
+            let c_paths = paths_by_item.get(&i.id).map(Vec::as_slice).unwrap_or(&[]);
+            in_flight_ids.iter().all(|mid| {
+                let Some(m_imp) = impacts.get(mid) else {
+                    return false;
+                };
+                let m_paths = paths_by_item.get(mid).map(Vec::as_slice).unwrap_or(&[]);
+                are_independent(c_paths, c_imp, m_paths, m_imp)
+            })
+        })
+        .collect();
+
+    // Highest priority first, then smallest verify target count, then FIFO submission order.
+    candidates.sort_by_key(|i| {
+        let vc = impacts.get(&i.id).map(|imp| imp.verify.len()).unwrap_or(usize::MAX);
+        (std::cmp::Reverse(i.priority), vc, i.submitted_at, i.id.as_str())
+    });
+    candidates.first().map(|i| i.id.clone())
 }
 
 /// Every not-yet-landed transitive dependent of `root` (excluding `root`), in BFS order.
 /// Used for cascade cancel (`CancelFrom` in `formal/tla/StackOwnership.tla`).
-pub fn unlanded_descendants(items: &[QueueItem], root: &str, leases: &LeaseDepContext) -> Vec<String> {
+pub fn unlanded_descendants(
+    items: &[QueueItem],
+    root: &str,
+    leases: &LeaseDepContext,
+) -> Vec<String> {
+    let resolver = DepResolver::new(items, leases);
     let mut out: Vec<String> = Vec::new();
     let mut frontier: Vec<String> = vec![root.to_string()];
     let mut seen: HashSet<String> = HashSet::from([root.to_string()]);
     while let Some(cur) = frontier.pop() {
-        let cur_lease = items.iter().find(|x| x.id == cur).and_then(|x| x.lease_id.clone());
+        let cur_lease = items
+            .iter()
+            .find(|x| x.id == cur)
+            .and_then(|x| x.lease_id.clone());
         for it in items {
             if seen.contains(&it.id) || matches!(it.state, ItemState::Landed) {
                 continue;
             }
             let depends = it.after.iter().any(|d| {
-                leases.resolve_id(d) == cur
-                    || (!leases.lease_to_item.contains_key(d) && cur_lease.as_deref() == Some(d.as_str()))
+                resolver.canonical_token(d) == cur
+                    || (!leases.lease_to_item.contains_key(d)
+                        && cur_lease.as_deref() == Some(d.as_str()))
             });
             if depends {
                 seen.insert(it.id.clone());
@@ -705,41 +1244,6 @@ pub fn unlanded_descendants(items: &[QueueItem], root: &str, leases: &LeaseDepCo
         }
     }
     out
-}
-
-fn has_cycle<'a>(
-    start: &'a str,
-    by_id: &HashMap<&'a str, &'a QueueItem>,
-    leases: &'a LeaseDepContext,
-    visiting: &mut HashSet<&'a str>,
-) -> bool {
-    fn dfs<'a>(
-        curr: &'a str,
-        by_id: &HashMap<&'a str, &'a QueueItem>,
-        leases: &'a LeaseDepContext,
-        visiting: &mut HashSet<&'a str>,
-        visited: &mut HashSet<&'a str>,
-    ) -> bool {
-        if !visiting.insert(curr) {
-            return true;
-        }
-        if let Some(item) = by_id.get(curr) {
-            for dep in &item.after {
-                if leases.is_landed(dep) || leases.is_pending(dep) {
-                    continue;
-                }
-                let resolved = leases.resolve_id(dep);
-                if !visited.contains(resolved) && dfs(resolved, by_id, leases, visiting, visited) {
-                    return true;
-                }
-            }
-        }
-        visiting.remove(curr);
-        visited.insert(curr);
-        false
-    }
-    let mut visited = HashSet::new();
-    dfs(start, by_id, leases, visiting, &mut visited)
 }
 
 #[cfg(test)]
@@ -767,11 +1271,13 @@ mod tests {
             session: None,
             base_sha: None,
             lease_id: None,
+            task_id: None,
             title: None,
             impact: None,
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            replaced_by: None,
             traceparent: None,
         }
     }
@@ -784,7 +1290,6 @@ mod tests {
             mk("c", Priority::High, 3, &[], ItemState::Queued),
         ];
         let plan = select_batch(&items, 4);
-        // c (High, ready) -> a (Normal, ready) -> b (High, unblocked by a)
         assert_eq!(plan.batch, vec!["c", "a", "b"]);
         assert!(plan.blocked.is_empty());
         assert!(plan.dep_cycles.is_empty());
@@ -807,7 +1312,6 @@ mod tests {
         ];
         let plan = select_batch(&items, 4);
         assert_eq!(plan.batch, vec!["good"]);
-        // Child of an owned failure HOLDS (stays Queued, not batched, not quarantined).
         assert_eq!(plan.blocked, vec![("child".to_string(), "bad".to_string())]);
         assert!(plan.dep_cancelled.is_empty());
         assert_eq!(plan.dep_cycles, vec!["cyc1", "cyc2"]);
@@ -815,7 +1319,6 @@ mod tests {
 
     #[test]
     fn named_lease_deps_hold_pending_and_batch_on_submit() {
-        // 1. Lease "a" is active/unsubmitted -> child "c" (after=["a"]) waits in Queued (not failed).
         let mut c = mk("c-1111", Priority::High, 1, &["a", "b"], ItemState::Queued);
         c.lease_id = Some("c".into());
         let mut b = mk("b-2222", Priority::Normal, 2, &[], ItemState::Queued);
@@ -828,10 +1331,12 @@ mod tests {
 
         let plan1 = select_batch_with_leases(&[c.clone(), b.clone()], 4, &ctx);
         assert_eq!(plan1.batch, vec!["b-2222"]);
-        assert!(plan1.blocked.is_empty(), "pending lease must not block-as-failed child");
+        assert!(
+            plan1.blocked.is_empty(),
+            "pending lease must not block-as-failed child"
+        );
         assert!(plan1.dep_cycles.is_empty());
 
-        // 2. Once lease "a" submits, {a, b, c} schedule together in topological order!
         let mut a = mk("a-3333", Priority::Normal, 3, &[], ItemState::Queued);
         a.lease_id = Some("a".into());
         ctx.pending_leases.remove("a");
@@ -841,7 +1346,6 @@ mod tests {
         assert_eq!(plan2.batch, vec!["b-2222", "a-3333", "c-1111"]);
         assert!(plan2.blocked.is_empty());
 
-        // 3. If "a" is quarantined, "c" holds behind it (blocked), never dep_failed.
         let mut a_bad = mk(
             "a-3333",
             Priority::Normal,
@@ -852,17 +1356,38 @@ mod tests {
         a_bad.lease_id = Some("a".into());
         let plan3 = select_batch_with_leases(&[c, b, a_bad], 4, &ctx);
         assert_eq!(plan3.batch, vec!["b-2222"]);
-        assert_eq!(plan3.blocked, vec![("c-1111".to_string(), "a-3333".to_string())]);
+        assert_eq!(
+            plan3.blocked,
+            vec![("c-1111".to_string(), "a-3333".to_string())]
+        );
     }
 
     #[test]
     fn cancelled_ancestor_cascades_and_wins_over_failure() {
         let items = vec![
-            mk("gone", Priority::Normal, 1, &[], ItemState::Quarantined(QuarantineReason::Cancelled)),
-            mk("bad", Priority::Normal, 2, &[], ItemState::Quarantined(QuarantineReason::GateFailed)),
+            mk(
+                "gone",
+                Priority::Normal,
+                1,
+                &[],
+                ItemState::Quarantined(QuarantineReason::Cancelled),
+            ),
+            mk(
+                "bad",
+                Priority::Normal,
+                2,
+                &[],
+                ItemState::Quarantined(QuarantineReason::GateFailed),
+            ),
             mk("mid", Priority::Normal, 3, &["gone"], ItemState::Queued),
             mk("leaf", Priority::Normal, 4, &["mid", "bad"], ItemState::Queued),
-            mk("reaped", Priority::Normal, 5, &[], ItemState::Quarantined(QuarantineReason::Abandoned)),
+            mk(
+                "reaped",
+                Priority::Normal,
+                5,
+                &[],
+                ItemState::Quarantined(QuarantineReason::Abandoned),
+            ),
             mk("orphan", Priority::Normal, 6, &["reaped"], ItemState::Queued),
         ];
         let plan = select_batch(&items, 4);
@@ -882,10 +1407,16 @@ mod tests {
 
     #[test]
     fn unlanded_descendants_follow_ids_and_lease_names() {
-        let mut a = mk("a-1", Priority::Normal, 1, &[], ItemState::Quarantined(QuarantineReason::GateFailed));
+        let mut a = mk(
+            "a-1",
+            Priority::Normal,
+            1,
+            &[],
+            ItemState::Quarantined(QuarantineReason::GateFailed),
+        );
         a.lease_id = Some("a".into());
-        let b = mk("b-1", Priority::Normal, 2, &["a"], ItemState::Queued); // by lease name
-        let c = mk("c-1", Priority::Normal, 3, &["b-1"], ItemState::Queued); // by item id
+        let b = mk("b-1", Priority::Normal, 2, &["a"], ItemState::Queued);
+        let c = mk("c-1", Priority::Normal, 3, &["b-1"], ItemState::Queued);
         let done = mk("d-1", Priority::Normal, 4, &["a-1"], ItemState::Landed);
         let other = mk("e-1", Priority::Normal, 5, &[], ItemState::Queued);
         let items = vec![a, b, c, done, other];
@@ -893,10 +1424,12 @@ mod tests {
         ds.sort();
         assert_eq!(ds, vec!["b-1", "c-1"]);
 
-        // Lease "a" re-submitted as a newer item: dependents follow the lease to the new item.
         let mut ctx = LeaseDepContext::default();
         ctx.lease_to_item.insert("a".into(), "a-2".into());
-        assert_eq!(unlanded_descendants(&items, "a-1", &ctx), Vec::<String>::new());
+        assert_eq!(
+            unlanded_descendants(&items, "a-1", &ctx),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -948,7 +1481,14 @@ mod tests {
             ),
         ]);
         let policy = ImpactSchedulePolicy::default();
-        let p1 = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let p1 = select_batch_with_impact(
+            &items,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(p1.batch, vec!["site1", "site2"]);
         assert_eq!(p1.ready_count, 4);
 
@@ -962,7 +1502,14 @@ mod tests {
                 it
             })
             .collect();
-        let p2 = select_batch_with_impact(&rem1, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let p2 = select_batch_with_impact(
+            &rem1,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(p2.batch, vec!["core"]);
 
         let rem2: Vec<QueueItem> = rem1
@@ -974,7 +1521,14 @@ mod tests {
                 it
             })
             .collect();
-        let p3 = select_batch_with_impact(&rem2, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let p3 = select_batch_with_impact(
+            &rem2,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(p3.batch, vec!["barrier"]);
     }
 
@@ -1005,9 +1559,14 @@ mod tests {
             fast_lane_max_targets: 4,
             max_defer_secs: 300,
         };
-        let plan = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
-        // `a1` picks `a2` (0 marginal targets) before `docs` (2 marginal targets), and excludes `big`
-        // so the union stays <= 4 targets.
+        let plan = select_batch_with_impact(
+            &items,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(plan.batch, vec!["a1", "a2", "docs"]);
     }
 
@@ -1024,16 +1583,25 @@ mod tests {
             ("f1".into(), mk_scoped(&["//site:smoke"])),
         ]);
         let policy = ImpactSchedulePolicy::default();
-        // Fast runs first without barriers.
-        let p1 = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let p1 = select_batch_with_impact(
+            &items,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(p1.batch, vec!["f1"]);
 
-        // Once fast lands, the two barriers co-batch cleanly together.
-        let rem: Vec<QueueItem> = items
-            .into_iter()
-            .filter(|i| i.id != "f1")
-            .collect();
-        let p2 = select_batch_with_impact(&rem, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let rem: Vec<QueueItem> = items.into_iter().filter(|i| i.id != "f1").collect();
+        let p2 = select_batch_with_impact(
+            &rem,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(p2.batch, vec!["b1", "b2"]);
     }
 
@@ -1051,12 +1619,24 @@ mod tests {
             fast_lane_max_targets: 16,
             max_defer_secs: 300,
         };
-        // At t=309 (age 299 < 300): fast runs first.
-        let before = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 309);
+        let before = select_batch_with_impact(
+            &items,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            309,
+        );
         assert_eq!(before.batch, vec!["fresh_fast"]);
 
-        // At t=310 (age 300 >= 300): overdue barrier jumps ahead and does NOT pull fresh_fast.
-        let overdue = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 310);
+        let overdue = select_batch_with_impact(
+            &items,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            310,
+        );
         assert_eq!(overdue.batch, vec!["old_barrier"]);
     }
 
@@ -1065,8 +1645,20 @@ mod tests {
         let items = vec![
             mk("low_fast", Priority::Low, 1, &[], ItemState::Queued),
             mk("hi_barrier", Priority::High, 2, &[], ItemState::Queued),
-            mk("normal_parent", Priority::Normal, 3, &[], ItemState::Queued),
-            mk("normal_child", Priority::Normal, 4, &["normal_parent"], ItemState::Queued),
+            mk(
+                "normal_parent",
+                Priority::Normal,
+                3,
+                &[],
+                ItemState::Queued,
+            ),
+            mk(
+                "normal_child",
+                Priority::Normal,
+                4,
+                &["normal_parent"],
+                ItemState::Queued,
+            ),
         ];
         let impacts = HashMap::from([
             ("low_fast".into(), mk_scoped(&["//site:smoke"])),
@@ -1075,14 +1667,28 @@ mod tests {
             ("normal_child".into(), mk_scoped(&["//a:t"])),
         ]);
         let policy = ImpactSchedulePolicy::default();
-        // Priority High beats Low/Normal even if hi_barrier is a Barrier.
-        let p1 = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let p1 = select_batch_with_impact(
+            &items,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(p1.batch, vec!["hi_barrier"]);
 
-        // Remaining Normal items: parent must precede child despite child having fewer targets,
-        // and Low-priority `low_fast` trails behind them in the remaining fast-lane slot.
-        let rem: Vec<QueueItem> = items.into_iter().filter(|i| i.id != "hi_barrier").collect();
-        let p2 = select_batch_with_impact(&rem, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let rem: Vec<QueueItem> = items
+            .into_iter()
+            .filter(|i| i.id != "hi_barrier")
+            .collect();
+        let p2 = select_batch_with_impact(
+            &rem,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(p2.batch, vec!["normal_parent", "normal_child", "low_fast"]);
     }
 
@@ -1097,7 +1703,14 @@ mod tests {
             ("upstream".into(), mk_scoped(&["//common:t", "//win32:t"])),
         ]);
         let policy = ImpactSchedulePolicy::default();
-        let plan = select_batch_with_impact(&items, 4, &LeaseDepContext::default(), &impacts, &policy, 10);
+        let plan = select_batch_with_impact(
+            &items,
+            4,
+            &LeaseDepContext::default(),
+            &impacts,
+            &policy,
+            10,
+        );
         assert_eq!(plan.batch, vec!["upstream", "downstream"]);
     }
 
@@ -1154,5 +1767,128 @@ mod tests {
             mk("h1", Priority::Urgent, 102, &[], ItemState::Queued),
         ];
         assert!(coalesce_should_wake_early(false, 4, &with_high, &leases));
+    }
+
+    #[test]
+    fn replacement_chain_and_tombstones_agree_across_scheduler_drain_and_overtakes() {
+        // Multi-hop: parent-v1 (pruned tombstone in replacements) -> parent-v2 (legacy failure_summary)
+        // -> parent-v3 (replaced_by) -> parent-v4.
+        let mut ctx = LeaseDepContext::default();
+        ctx.replacements.insert("parent-v1".into(), "parent-v2".into());
+
+        let mut p2 = mk(
+            "parent-v2",
+            Priority::Normal,
+            2,
+            &[],
+            ItemState::Quarantined(QuarantineReason::Cancelled),
+        );
+        p2.failure_summary = Some("replaced by parent-v3".into());
+        let mut p3 = mk(
+            "parent-v3",
+            Priority::Normal,
+            3,
+            &[],
+            ItemState::Quarantined(QuarantineReason::Cancelled),
+        );
+        p3.replaced_by = Some("parent-v4".into());
+        let mut p4 = mk("parent-v4", Priority::Normal, 4, &[], ItemState::Queued);
+        p4.lease_id = Some("parent-lease".into());
+        let child = mk(
+            "child",
+            Priority::High,
+            5,
+            &["parent-v1", "parent-lease"],
+            ItemState::Queued,
+        );
+
+        let items = vec![p2.clone(), p3.clone(), p4.clone(), child.clone()];
+        let plan = select_batch_with_leases(&items, 4, &ctx);
+        assert!(plan.dep_cancelled.is_empty());
+        assert!(plan.blocked.is_empty());
+        assert_eq!(plan.batch, vec!["parent-v4", "child"]);
+        assert!(!batch_deps_respected(
+            std::slice::from_ref(&child),
+            &items,
+            &ctx,
+            &HashSet::new()
+        ));
+        assert!(batch_deps_respected(&[p4.clone(), child.clone()], &items, &ctx, &HashSet::new()));
+
+        // Once parent-v4 lands, child is immediately runnable AND eligible for fast-lane overtake!
+        p4.state = ItemState::Landed;
+        let slow = mk("slow-other", Priority::Normal, 1, &[], ItemState::Testing);
+        let items_landed = vec![slow.clone(), p2, p3, p4, child.clone()];
+        let plan_landed = select_batch_with_leases(&items_landed, 4, &ctx);
+        assert_eq!(plan_landed.batch, vec!["child"]);
+        assert!(batch_deps_respected(
+            std::slice::from_ref(&child),
+            &items_landed,
+            &ctx,
+            &HashSet::new()
+        ));
+
+        let impacts = HashMap::from([
+            ("slow-other".into(), mk_scoped(&["//core:slow"])),
+            ("child".into(), mk_scoped(&["//site:smoke"])),
+        ]);
+        let paths = HashMap::from([
+            ("slow-other".into(), vec!["core/a.rs".into()]),
+            ("child".into(), vec!["site/index.html".into()]),
+        ]);
+        assert_eq!(
+            select_fast_lane_overtake(
+                &items_landed,
+                &["slow-other".into()],
+                &ctx,
+                &impacts,
+                &paths
+            ),
+            Some("child".into())
+        );
+
+        // Missing/unknown dangling ID parks cleanly in `blocked` (never admitted to batch,
+        // agreeing with `batch_deps_respected == false` -> zero verify_calls=0 spin!).
+        let dangling = mk(
+            "dangling-child",
+            Priority::Normal,
+            6,
+            &["never-existed-id"],
+            ItemState::Queued,
+        );
+        let plan_missing = select_batch(&[dangling.clone()], 4);
+        assert!(plan_missing.batch.is_empty(), "must park missing dep, never admit");
+        assert_eq!(
+            plan_missing.blocked,
+            vec![("dangling-child".into(), "never-existed-id".into())]
+        );
+        assert!(!batch_deps_respected(
+            &[dangling],
+            &[],
+            &LeaseDepContext::default(),
+            &HashSet::new()
+        ));
+
+        // Cycle safety: c1 <-> c2 replacement cycle terminates cleanly.
+        let mut c1 = mk(
+            "c1",
+            Priority::Normal,
+            1,
+            &[],
+            ItemState::Quarantined(QuarantineReason::Cancelled),
+        );
+        c1.replaced_by = Some("c2".into());
+        let mut c2 = mk(
+            "c2",
+            Priority::Normal,
+            2,
+            &[],
+            ItemState::Quarantined(QuarantineReason::Cancelled),
+        );
+        c2.replaced_by = Some("c1".into());
+        let dependent = mk("dep", Priority::Normal, 3, &["c1"], ItemState::Queued);
+        let plan_cycle = select_batch(&[c1, c2, dependent], 4);
+        assert_eq!(plan_cycle.dep_cancelled, vec![("dep".into(), "c1".into())]);
+        assert!(plan_cycle.batch.is_empty());
     }
 }

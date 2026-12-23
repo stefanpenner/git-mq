@@ -152,6 +152,199 @@ pub fn overlap_detail(
     }
 }
 
+/// Non-empty, deduplicated, sorted target set (`len() >= 1`).
+///
+/// Makes an empty `Scoped` verification plan unconstructable ("parse, don't validate").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct NonEmptyTargets(Vec<String>);
+
+impl NonEmptyTargets {
+    /// Parse and deduplicate non-empty trimmed target labels; returns `None` if empty.
+    pub fn try_new<I, S>(iter: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = BTreeSet::new();
+        for raw in iter {
+            let trimmed = raw.as_ref().trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
+            }
+        }
+        if set.is_empty() {
+            None
+        } else {
+            Some(Self(set.into_iter().collect()))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn into_vec(self) -> Vec<String> {
+        self.0
+    }
+}
+
+impl TryFrom<Vec<String>> for NonEmptyTargets {
+    type Error = &'static str;
+
+    fn try_from(value: Vec<String>) -> Result<Self, Self::Error> {
+        Self::try_new(value).ok_or("NonEmptyTargets requires at least one non-empty target")
+    }
+}
+
+impl From<NonEmptyTargets> for Vec<String> {
+    fn from(value: NonEmptyTargets) -> Self {
+        value.0
+    }
+}
+
+/// Explicit reason why a `VerifyPlan` resolved or escalated to `Full` verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum FullVerifyReason {
+    NoImpactConfig,
+    EmptyBatch,
+    MissingItemImpact,
+    Barrier(BarrierClass),
+    /// Scoped impact produced zero verify targets; escalated to `Full` so gates are never skipped.
+    EmptyScopedTargets,
+}
+
+/// Mode & target payload of an immutable [`VerifyPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerifyPlanMode {
+    Full {
+        reason: FullVerifyReason,
+        universe: Option<NonEmptyTargets>,
+    },
+    Scoped {
+        targets: NonEmptyTargets,
+        universe: Option<NonEmptyTargets>,
+    },
+}
+
+/// Immutable verification plan bound to `(base_sha, head_sha, policy_digest)`.
+///
+/// Any rebase onto a new `base_sha` or `head_sha` (such as a `StaleLease` retry) or any change
+/// in trusted `.mq.toml` gate/impact policy (`policy_digest`) invalidates this plan and requires
+/// fresh gate execution before pushing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyPlan {
+    base_sha: String,
+    head_sha: String,
+    policy_digest: String,
+    mode: VerifyPlanMode,
+}
+
+impl VerifyPlan {
+    pub fn new(
+        base_sha: impl Into<String>,
+        head_sha: impl Into<String>,
+        policy_digest: impl Into<String>,
+        mode: VerifyPlanMode,
+    ) -> Self {
+        Self {
+            base_sha: base_sha.into(),
+            head_sha: head_sha.into(),
+            policy_digest: policy_digest.into(),
+            mode,
+        }
+    }
+
+    pub fn base_sha(&self) -> &str {
+        &self.base_sha
+    }
+
+    pub fn head_sha(&self) -> &str {
+        &self.head_sha
+    }
+
+    pub fn policy_digest(&self) -> &str {
+        &self.policy_digest
+    }
+
+    pub fn mode(&self) -> &VerifyPlanMode {
+        &self.mode
+    }
+
+    pub fn verify_mode_str(&self) -> &'static str {
+        match &self.mode {
+            VerifyPlanMode::Full { .. } => "full",
+            VerifyPlanMode::Scoped { .. } => "scoped",
+        }
+    }
+
+    pub fn scoped_targets(&self) -> Option<&NonEmptyTargets> {
+        match &self.mode {
+            VerifyPlanMode::Scoped { targets, .. } => Some(targets),
+            VerifyPlanMode::Full { .. } => None,
+        }
+    }
+
+    pub fn universe_targets(&self) -> Option<&[String]> {
+        match &self.mode {
+            VerifyPlanMode::Full { universe, .. } | VerifyPlanMode::Scoped { universe, .. } => {
+                universe.as_ref().map(NonEmptyTargets::as_slice)
+            }
+        }
+    }
+
+    pub fn scoped_target_count(&self) -> usize {
+        self.scoped_targets().map_or(0, NonEmptyTargets::len)
+    }
+
+    /// True iff this plan is still valid for `(base_sha, head_sha, policy_digest)`.
+    pub fn is_valid_for(&self, base_sha: &str, head_sha: &str, policy_digest: &str) -> bool {
+        self.base_sha == base_sha
+            && self.head_sha == head_sha
+            && self.policy_digest == policy_digest
+    }
+
+    /// Enforce that `(base_sha, head_sha, policy_digest)` exactly match this verified plan.
+    pub fn ensure_valid_for(
+        &self,
+        base_sha: &str,
+        head_sha: &str,
+        policy_digest: &str,
+    ) -> anyhow::Result<()> {
+        if self.base_sha != base_sha {
+            anyhow::bail!(
+                "VerifyPlan invalidated: verified base_sha '{}' != push base_sha '{}'",
+                self.base_sha,
+                base_sha
+            );
+        }
+        if self.head_sha != head_sha {
+            anyhow::bail!(
+                "VerifyPlan invalidated: verified head_sha '{}' != push head_sha '{}'",
+                self.head_sha,
+                head_sha
+            );
+        }
+        if self.policy_digest != policy_digest {
+            anyhow::bail!(
+                "VerifyPlan invalidated: verified policy_digest '{}' != push policy_digest '{}'",
+                self.policy_digest,
+                policy_digest
+            );
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

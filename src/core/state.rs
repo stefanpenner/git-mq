@@ -147,6 +147,9 @@ pub struct QueueItem {
     pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_id: Option<String>,
+    /// Optional opaque external task/card ID associated with this submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +163,9 @@ pub struct QueueItem {
     /// Live hand-offs so far (bounded: `MaxTransfers` in `formal/tla/ClaimLease.tla`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub owner_transfers: u32,
+    /// Replacement item ID when this item was superseded via `git mq submit --replaces`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
     /// Optional W3C `TRACEPARENT` captured at submit time to link the caller's trace into the batch trace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
@@ -177,6 +183,22 @@ impl QueueItem {
     /// True while a quarantined item's owner window is open (`alive` in StackOwnership.tla).
     pub fn owner_alive(&self, now: u64) -> bool {
         self.owner_expires_at.is_some_and(|t| now < t)
+    }
+
+    /// Immediate replacement item ID when superseded via `--replaces`.
+    /// Checks structured `replaced_by` first and falls back to legacy
+    /// `"replaced by <id>"` in `failure_summary` for pre-existing `state.json` records.
+    pub fn replacement_id(&self) -> Option<&str> {
+        if let Some(ref next) = self.replaced_by {
+            if !next.is_empty() && next != &self.id {
+                return Some(next.as_str());
+            }
+        }
+        self.failure_summary
+            .as_deref()
+            .and_then(|s| s.strip_prefix("replaced by "))
+            .map(|s| s.split_whitespace().next().unwrap_or(""))
+            .filter(|next| !next.is_empty() && *next != self.id)
     }
 }
 
@@ -221,6 +243,12 @@ pub struct EventRecord {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_number: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +334,10 @@ pub struct QueueState {
     pub lifetime_conflicts: u64,
     #[serde(default)]
     pub lifetime_gate_failures: u64,
+    /// Superseded item ID -> replacement item ID (`--replaces`), preserved across
+    /// `prune_cancelled_items` so late `--after <old_id>` submissions canonicalize cleanly.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub replacements: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub items: Vec<QueueItem>,
 }
@@ -455,6 +487,41 @@ impl QueueState {
 
     /// Remove intentionally cancelled/replaced items once no live watcher or active dependent references them.
     pub fn prune_cancelled_items(&mut self, mut is_watcher_alive: impl FnMut(&str) -> bool) -> usize {
+        for item in &self.items {
+            if matches!(item.state, ItemState::Quarantined(QuarantineReason::Cancelled)) {
+                if let Some(next) = item.replacement_id() {
+                    self.replacements.insert(item.id.clone(), next.to_string());
+                }
+            }
+        }
+        // Rewrite active `Queued`/`Testing` dependents away from superseded IDs so replaced
+        // tombstones can prune promptly without leaving stale `after` references behind.
+        if !self.replacements.is_empty() {
+            for item in &mut self.items {
+                if matches!(item.state, ItemState::Queued | ItemState::Testing)
+                    && item.after.iter().any(|d| self.replacements.contains_key(d))
+                {
+                    let mut rewritten = Vec::with_capacity(item.after.len());
+                    for dep in &item.after {
+                        let mut cur = dep.as_str();
+                        let mut seen = HashSet::new();
+                        while seen.insert(cur) {
+                            if let Some(nxt) = self.replacements.get(cur) {
+                                if nxt.as_str() != cur && nxt.as_str() != item.id.as_str() {
+                                    cur = nxt.as_str();
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        if cur != item.id && !rewritten.iter().any(|e: &String| e == cur) {
+                            rewritten.push(cur.to_string());
+                        }
+                    }
+                    item.after = rewritten;
+                }
+            }
+        }
         let live_deps: HashSet<String> = self
             .items
             .iter()
@@ -467,8 +534,21 @@ impl QueueState {
             if !is_cancelled {
                 return true;
             }
-            live_deps.contains(&i.id) || is_watcher_alive(&i.id)
+            let keep = live_deps.contains(&i.id) || is_watcher_alive(&i.id);
+            if !keep {
+                if let Some(next) = i.replacement_id() {
+                    self.replacements.insert(i.id.clone(), next.to_string());
+                }
+            }
+            keep
         });
+        while self.replacements.len() > 512 {
+            if let Some(first) = self.replacements.keys().next().cloned() {
+                self.replacements.remove(&first);
+            } else {
+                break;
+            }
+        }
         before.saturating_sub(self.items.len())
     }
 }
@@ -593,11 +673,13 @@ mod tests {
             session: None,
             base_sha: None,
             lease_id: None,
+            task_id: None,
             title: None,
             impact: None,
             owner: None,
             owner_expires_at: None,
             owner_transfers: 0,
+            replaced_by: None,
             traceparent: None,
         }
     }
@@ -619,6 +701,7 @@ mod tests {
             lifetime_quarantined: 0,
             lifetime_conflicts: 0,
             lifetime_gate_failures: 0,
+            replacements: std::collections::BTreeMap::new(),
             items: vec![
                 mk_item("ok-1", ItemState::Landed, vec![]),
                 mk_item("c-1", ItemState::Quarantined(QuarantineReason::Cancelled), vec![]),

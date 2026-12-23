@@ -8,11 +8,16 @@ use std::process::Command;
 
 use crate::core::impact::{BarrierClass, ImpactMode, ItemImpact};
 use crate::engine::config::ImpactConfig;
-use crate::engine::impact::{barrier_all, ImpactAnalyzer};
+use crate::engine::impact::{
+    barrier_all, record_impact_fallback, run_bazel_delta_typed, ImpactAnalyzer, ImpactChange,
+    ImpactFallbackReason,
+};
+use crate::engine::lock::MqPaths;
 use crate::engine::proc::run_isolated;
 use crate::engine::runner::HarvestedSummary;
 
-/// Bazel `query` (`rdeps` + `mq-barrier` + `MODULE.bazel`) impact analyzer.
+/// Bazel `query` (`rdeps` + `mq-barrier` + `MODULE.bazel`) impact analyzer with zero-Bazel
+/// `SKR1` reverse-index fast path.
 #[derive(Debug, Clone)]
 pub struct BazelImpactAnalyzer {
     cfg: ImpactConfig,
@@ -32,21 +37,115 @@ impl ImpactAnalyzer for BazelImpactAnalyzer {
     fn analyze_batch(
         &self,
         worktree: &Path,
-        _base_sha: &str,
+        base_sha: &str,
         changes: &[(String, Vec<String>)],
+    ) -> HashMap<String, ItemImpact> {
+        let rich: Vec<ImpactChange> = changes
+            .iter()
+            .map(|(id, paths)| ImpactChange {
+                id: id.clone(),
+                paths: paths.clone(),
+                file_changes: Vec::new(),
+            })
+            .collect();
+        self.analyze_batch_changes(worktree, base_sha, &rich)
+    }
+
+    fn analyze_batch_changes(
+        &self,
+        worktree: &Path,
+        base_sha: &str,
+        changes: &[ImpactChange],
     ) -> HashMap<String, ItemImpact> {
         if changes.is_empty() {
             return HashMap::new();
         }
-        match analyze_bazel_batch(&self.cfg, worktree, changes) {
+        let pairs: Vec<(String, Vec<String>)> = changes
+            .iter()
+            .map(|c| (c.id.clone(), c.paths.clone()))
+            .collect();
+
+        // Fast path: if a SKY5/SKR1 reverse index exists under `<git-common-dir>/mq/cache`
+        // (or `analysis-cache/base/*`) and `bazel-delta` is available, resolve the entire batch
+        // with ZERO Bazel invocations and ZERO SKY5 eviction!
+        match try_analyze_via_skr1(&self.cfg, worktree, base_sha, changes) {
+            Ok(map) => return map,
+            Err(ImpactFallbackReason::Skr1IndexNotFound) => {}
+            Err(reason) if reason.is_timeout() => {
+                // Never pile a second `bazel query` onto the same server after a timeout.
+                record_impact_fallback(worktree, "bazel-skr1", &reason);
+                return barrier_all(
+                    &pairs,
+                    BarrierClass::ErrorOrTimeout,
+                    format!("skr1 impact fallback ({}): {reason}", reason.kind_slug()),
+                );
+            }
+            Err(reason) => {
+                record_impact_fallback(worktree, "bazel-skr1", &reason);
+            }
+        }
+
+        match analyze_bazel_batch(&self.cfg, worktree, &pairs) {
             Ok(map) => map,
             Err(err) => barrier_all(
-                changes,
+                &pairs,
                 BarrierClass::ErrorOrTimeout,
                 format!("bazel impact query failed: {err}"),
             ),
         }
     }
+}
+
+pub(crate) fn git_common_dir_for_worktree(worktree: &Path) -> Option<std::path::PathBuf> {
+    let common_out = Command::new("git")
+        .current_dir(worktree)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !common_out.status.success() {
+        return None;
+    }
+    let raw_common = String::from_utf8_lossy(&common_out.stdout).trim().to_string();
+    if raw_common.is_empty() {
+        return None;
+    }
+    let p = std::path::PathBuf::from(&raw_common);
+    Some(if p.is_absolute() {
+        p
+    } else {
+        worktree.join(p)
+    })
+}
+
+pub(crate) fn discover_skr1_for_worktree(worktree: &Path) -> Option<std::path::PathBuf> {
+    let common_dir = git_common_dir_for_worktree(worktree)?;
+    MqPaths::from_common_dir(&common_dir).latest_skr1_path()
+}
+
+/// Attempt zero-Bazel `SKR1` reverse-index impact resolution via `bazel-delta mq-impact`,
+/// returning a typed [`ImpactFallbackReason`] (including captured `stderr_snippet`) instead of
+/// silent `Option::None`.
+pub fn try_analyze_via_skr1(
+    cfg: &ImpactConfig,
+    worktree: &Path,
+    base_sha: &str,
+    changes: &[ImpactChange],
+) -> std::result::Result<HashMap<String, ItemImpact>, ImpactFallbackReason> {
+    let explicit_skr1 = std::env::var("MQ_SKR1_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    if explicit_skr1.is_none() && discover_skr1_for_worktree(worktree).is_none() {
+        return Err(ImpactFallbackReason::Skr1IndexNotFound);
+    }
+    run_bazel_delta_typed(
+        cfg,
+        worktree,
+        base_sha,
+        changes,
+        explicit_skr1.as_deref(),
+        true,
+    )
 }
 
 /// Parse Bazel Build Event Protocol JSON lines for passed/failed test & build targets.
@@ -128,6 +227,7 @@ pub(crate) fn harvest_bep_summary(summary_path: &Path) -> HarvestedSummary {
         summary,
         failed_targets: failed_vec,
         passed_targets: passed_vec,
+        metrics: Default::default(),
     }
 }
 
@@ -331,7 +431,8 @@ fn analyze_single_bazel_change(
         });
     }
 
-    let mut seeds: BTreeSet<String> = BTreeSet::new();
+    let mut exact_seeds: BTreeSet<String> = BTreeSet::new();
+    let mut pkg_rule_seeds: BTreeSet<String> = BTreeSet::new();
     for raw_path in paths {
         let rel = raw_path.trim().trim_start_matches("./");
         if rel.is_empty() {
@@ -351,8 +452,11 @@ fn analyze_single_bazel_change(
         }
 
         match resolve_file_seed(bazel, worktree, timeout, rel) {
-            Ok(Some(pkg_or_target)) => {
-                seeds.insert(pkg_or_target);
+            Ok(Some(FileSeed::Exact(target))) => {
+                exact_seeds.insert(target);
+            }
+            Ok(Some(FileSeed::PackageRules(pkg))) => {
+                pkg_rule_seeds.insert(pkg);
             }
             Ok(None) => {
                 return Ok(ItemImpact::barrier_with(
@@ -369,7 +473,7 @@ fn analyze_single_bazel_change(
         }
     }
 
-    if seeds.is_empty() {
+    if exact_seeds.is_empty() && pkg_rule_seeds.is_empty() {
         return Ok(ItemImpact {
             mode: ImpactMode::Scoped,
             barrier_class: BarrierClass::None,
@@ -379,8 +483,18 @@ fn analyze_single_bazel_change(
         });
     }
 
-    let seed_expr = seeds.iter().cloned().collect::<Vec<_>>().join(" ");
-    let query = format!("rdeps({universe_expr}, set({seed_expr}))");
+    let mut seed_parts: Vec<String> = Vec::new();
+    if !exact_seeds.is_empty() {
+        let joined = exact_seeds.iter().cloned().collect::<Vec<_>>().join(" ");
+        seed_parts.push(format!("set({joined})"));
+    }
+    for pkg in &pkg_rule_seeds {
+        // Seed ONLY rule targets in the package (never exported SourceFiles like Cargo.toml)
+        // so adding a new source file does not falsely reach `mq-barrier` inputs.
+        seed_parts.push(format!("kind('.* rule', {pkg}:*)"));
+    }
+    let seed_expr = seed_parts.join(" + ");
+    let query = format!("rdeps({universe_expr}, {seed_expr})");
     let rows = run_bazel_label_kind_query(bazel, worktree, timeout, &query)?;
 
     let mut affected = BTreeSet::new();
@@ -448,21 +562,26 @@ fn is_buildable_kind(kind: &str) -> bool {
     ) && !kind.ends_with("_flag")
 }
 
+enum FileSeed {
+    Exact(String),
+    PackageRules(String),
+}
+
 fn resolve_file_seed(
     bazel: &str,
     worktree: &Path,
     timeout: u64,
     rel: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<FileSeed>> {
     if worktree.join(rel).exists() {
         if let Ok(exact) = query_labels_allow_missing(bazel, worktree, timeout, rel)? {
             if let Some(first) = exact.into_iter().next() {
-                return Ok(Some(first));
+                return Ok(Some(FileSeed::Exact(first)));
             }
         }
     }
     if let Some(pkg) = nearest_nonroot_pkg(worktree, rel) {
-        return Ok(Some(format!("{pkg}:*")));
+        return Ok(Some(FileSeed::PackageRules(pkg)));
     }
     Ok(None)
 }
@@ -675,7 +794,7 @@ esac
         fs::set_permissions(&shim, perms).unwrap();
 
         let cfg = ImpactConfig {
-            driver: Some("bazel".into()),
+            driver: Some(crate::engine::config::ImpactDriver::Bazel),
             bazel_bin: Some(shim.display().to_string()),
             universe: vec!["//...".into(), "//rbe:verify_matrix".into()],
             ..Default::default()
@@ -726,6 +845,165 @@ esac
         assert_eq!(
             res["c_doc_empty"].verify,
             vec!["//crates/starlift-audit:repo_legal_audit_test"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skr1_fast_path_and_typed_error_timeout_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        let st = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(wt)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // 1. Cold repo without SKR1 returns typed `Skr1IndexNotFound`.
+        let sample_changes = vec![ImpactChange {
+            id: "item-1".into(),
+            paths: vec!["pkg/lib.rs".into()],
+            file_changes: Vec::new(),
+        }];
+        assert_eq!(
+            try_analyze_via_skr1(&ImpactConfig::default(), wt, "abc123", &sample_changes),
+            Err(ImpactFallbackReason::Skr1IndexNotFound)
+        );
+
+        // 2. Warm SKR1 fast path skips `bazel` completely.
+        let skr1_file = wt.join(".git/mq/cache/baselines/latest/main-default/rdeps.skr1");
+        fs::create_dir_all(skr1_file.parent().unwrap()).unwrap();
+        fs::write(&skr1_file, b"SKR1-stub").unwrap();
+        fs::create_dir_all(wt.join(".git/mq/logs")).unwrap();
+
+        let ok_shim = wt.join("ok-bazel-delta.sh");
+        fs::write(
+            &ok_shim,
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+printf '{"schema_version":1,"results":{"item-1":{"mode":"scoped","affected":["//pkg:lib","//pkg:test"],"verify":["//pkg:test"]}}}\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&ok_shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ok_cfg = ImpactConfig {
+            driver: Some(crate::engine::config::ImpactDriver::Bazel),
+            bazel_bin: Some(wt.join("does-not-exist-bazel").display().to_string()),
+            bazel_delta_bin: Some(ok_shim.display().to_string()),
+            ..Default::default()
+        };
+        let res = BazelImpactAnalyzer::new(ok_cfg).analyze_batch_changes(wt, "abc123", &sample_changes);
+        assert_eq!(res["item-1"].mode, ImpactMode::Scoped);
+        assert_eq!(res["item-1"].verify, vec!["//pkg:test"]);
+
+        // 3. Non-zero exit surfaces typed `NonZeroExit` + stderr snippet AND logs fallback event!
+        let err_shim = wt.join("err-bazel-delta.sh");
+        fs::write(
+            &err_shim,
+            r#"#!/bin/sh
+cat >/dev/null
+echo "corrupt SKR1 header magic at offset 0" >&2
+exit 7
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&err_shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let err_cfg = ImpactConfig {
+            driver: Some(crate::engine::config::ImpactDriver::Bazel),
+            bazel_bin: Some(wt.join("does-not-exist-bazel").display().to_string()),
+            bazel_delta_bin: Some(err_shim.display().to_string()),
+            ..Default::default()
+        };
+        let typed_err = try_analyze_via_skr1(&err_cfg, wt, "abc123", &sample_changes).unwrap_err();
+        match &typed_err {
+            ImpactFallbackReason::NonZeroExit {
+                exit_code,
+                stderr_snippet,
+                ..
+            } => {
+                assert_eq!(*exit_code, Some(7));
+                assert!(
+                    stderr_snippet.contains("corrupt SKR1 header magic"),
+                    "stderr_snippet={stderr_snippet}"
+                );
+            }
+            other => panic!("expected NonZeroExit, got {other:?}"),
+        }
+        let _ = BazelImpactAnalyzer::new(err_cfg).analyze_batch_changes(wt, "abc123", &sample_changes);
+        let current_log = fs::read_to_string(wt.join(".git/mq/logs/current.log")).unwrap();
+        assert!(
+            current_log.contains("non_zero_exit")
+                && current_log.contains("corrupt SKR1 header magic"),
+            "current_log={current_log}"
+        );
+        let events_raw = fs::read_to_string(wt.join(".git/mq/events.jsonl")).unwrap();
+        assert!(
+            events_raw.contains("impact_fallback")
+                && events_raw.contains("corrupt SKR1 header magic"),
+            "events_raw={events_raw}"
+        );
+
+        // 4. Timeout sends SIGINT first, surfaces typed `TimedOut` + stderr snippet, and skips second Bazel query pileup!
+        let sigint_marker = wt.join("got-sigint.txt");
+        let slow_shim = wt.join("slow-bazel-delta.sh");
+        fs::write(
+            &slow_shim,
+            format!(
+                r#"#!/bin/sh
+trap 'echo sigint > "{}"; exit 130' INT
+cat >/dev/null
+echo "stalled waiting on remote skycache lock" >&2
+sleep 30
+"#,
+                sigint_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&slow_shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let bazel_called_marker = wt.join("bazel-called.txt");
+        let spy_bazel = wt.join("spy-bazel.sh");
+        fs::write(
+            &spy_bazel,
+            format!(
+                "#!/bin/sh\necho called > \"{}\"\nexit 0\n",
+                bazel_called_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&spy_bazel, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let slow_cfg = ImpactConfig {
+            driver: Some(crate::engine::config::ImpactDriver::Bazel),
+            bazel_bin: Some(spy_bazel.display().to_string()),
+            bazel_delta_bin: Some(slow_shim.display().to_string()),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let timeout_map =
+            BazelImpactAnalyzer::new(slow_cfg).analyze_batch_changes(wt, "abc123", &sample_changes);
+        assert!(
+            sigint_marker.is_file(),
+            "expected SIGINT to be delivered first to child process group"
+        );
+        assert!(
+            !bazel_called_marker.exists(),
+            "must NOT pile a second bazel query after SKR1/bazel-delta timeout"
+        );
+        assert_eq!(timeout_map["item-1"].mode, ImpactMode::Barrier);
+        assert_eq!(
+            timeout_map["item-1"].barrier_class,
+            BarrierClass::ErrorOrTimeout
+        );
+        let reason_str = timeout_map["item-1"].reason.as_deref().unwrap_or("");
+        assert!(
+            reason_str.contains("timed_out")
+                && reason_str.contains("stalled waiting on remote skycache lock"),
+            "reason_str={reason_str}"
         );
     }
 }

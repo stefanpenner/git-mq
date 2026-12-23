@@ -98,11 +98,13 @@ fn mk_item(spec: &SimSpec) -> QueueItem {
         session: None,
         base_sha: None,
         lease_id: None,
+        task_id: None,
         title: None,
         impact: None,
         owner: Some("sim".into()),
         owner_expires_at: Some(1_000_000),
         owner_transfers: 0,
+        replaced_by: None,
         traceparent: None,
     }
 }

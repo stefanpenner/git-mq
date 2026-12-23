@@ -3,12 +3,15 @@ use std::fs::{self, OpenOptions};
 use std::process::{Command, Stdio};
 
 use crate::core::failure::{FailureReport, CARD_KIND_QUARANTINED};
-use crate::core::scheduler::unlanded_descendants;
+use crate::core::scheduler::{
+    unlanded_descendants, DepBlocker, DepResolution, DepResolver, LeaseDepContext,
+    MissingDepReason,
+};
 use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
 use crate::engine::config::{load_trusted_config, load_trusted_target_config, MqConfig};
 use crate::engine::drain::{effective_queue_remote, effective_remote, BatchFailDetail};
 use crate::engine::git::{GitRepo, PreflightResult};
-use crate::engine::lock::{write_atomic, DrainLock, MqPaths};
+use crate::engine::lock::{write_atomic, DrainLock, FastLaneLock, MqPaths};
 use crate::engine::metrics::now_unix;
 use crate::engine::store::{append_event, load_state, update_state};
 use crate::engine::sync::{latest_target_sha, run_hook, run_hook_envs};
@@ -24,6 +27,7 @@ pub struct SubmitOptions {
     pub replaces: Option<String>,
     pub owner: Option<String>,
     pub session: Option<String>,
+    pub task_id: Option<String>,
     pub local_only: bool,
     pub allow_dirty: bool,
     pub no_preflight: bool,
@@ -147,11 +151,20 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     let queue_remote = effective_queue_remote(repo, &cfg, opts.local_only);
     let target_sha = latest_target_sha(repo, target_remote.as_deref(), &target_branch);
 
+    let raw_after = effective_after;
+    let preflight_state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
+    let preflight_lease_ctx = wt::build_lease_dep_context_for_state(paths, &preflight_state);
+    // Fail fast on unknown, cancelled, or cyclic `--after` targets before pre_submit / ref creation.
+    let _ = validate_and_canonicalize_after(
+        &preflight_state.items,
+        &preflight_lease_ctx,
+        &raw_after,
+        None,
+    )?;
+    let has_unlanded = has_unlanded_deps_in_state(&preflight_state, &preflight_lease_ctx, &raw_after);
+
     // Pure-Git ~50 ms conflict preflight when there are no unlanded --after dependencies.
-    if !opts.no_preflight
-        && !target_sha.is_empty()
-        && !has_unlanded_deps(repo, paths, &target_branch, cfg.queue.batch_size, &effective_after)
-    {
+    if !opts.no_preflight && !target_sha.is_empty() && !has_unlanded {
         if let PreflightResult::Conflict { files } = repo.preflight_merge_clean(
             &target_sha,
             &sha,
@@ -203,14 +216,14 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         .clone()
         .or_else(|| leased_meta.as_ref().and_then(|m| m.session.clone()));
 
-    let item = QueueItem {
+    let mut item = QueueItem {
         id: id.clone(),
         slug: slug.clone(),
         sha: sha.clone(),
         branch: branch_name,
         ref_name,
         priority: opts.priority,
-        after: effective_after,
+        after: raw_after.clone(),
         submitted_at: ts,
         state: ItemState::Queued,
         landed_sha: None,
@@ -222,11 +235,13 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         session: effective_session,
         base_sha: leased_meta.as_ref().map(|m| m.base_sha.clone()),
         lease_id: leased_meta.as_ref().map(|m| m.lease_name.clone()),
+        task_id: opts.task_id.clone().filter(|v| !v.trim().is_empty()),
         title: repo.commit_title_and_body(&sha).0,
         impact: None,
         owner: None,
         owner_expires_at: None,
         owner_transfers: 0,
+        replaced_by: None,
         traceparent: crate::engine::otel::current_env_traceparent(),
     };
 
@@ -259,7 +274,7 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
                         && !o.owner_alive(now)
                 });
                 if expired && *old_id != id {
-                    let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+                    let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
                     let mut plan = vec![(
                         old_id.clone(),
                         QuarantineReason::Abandoned,
@@ -303,17 +318,28 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
                     }
 
                     if *old_id != id {
+                        state.replacements.insert(old_id.clone(), id.clone());
                         if let Some(old_item) = state.items.iter_mut().find(|i| i.id == *old_id) {
                             if !matches!(old_item.state, ItemState::Quarantined(r) if r.is_cancellation()) {
                                 old_item.state = ItemState::Quarantined(QuarantineReason::Cancelled);
                                 old_item.finished_at = Some(ts);
                                 old_item.failure_summary = Some(format!("replaced by {id}"));
+                                old_item.replaced_by = Some(id.clone());
                                 old_item.owner_expires_at = None;
+                            } else if old_item.replaced_by.is_none() {
+                                old_item.replaced_by = Some(id.clone());
                             }
                         }
                     }
                 }
             }
+            let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
+            item.after = validate_and_canonicalize_after(
+                &state.items,
+                &lease_ctx,
+                &raw_after,
+                Some(&id),
+            )?;
             if let Some(existing) = state.items.iter_mut().find(|i| i.id == id) {
                 *existing = item.clone();
             } else {
@@ -343,6 +369,9 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
                 ts,
                 kind: "submitted".into(),
                 item_id: Some(id.clone()),
+                slug: Some(item.slug.clone()),
+                task_id: item.task_id.clone(),
+                state: Some(item.state.label().into()),
                 batch_number: None,
                 sha: Some(sha),
                 duration_secs: None,
@@ -361,35 +390,108 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
     Ok(item)
 }
 
-/// True when any dependency in `deps` is not yet `Landed` (as a queue item or worktree lease).
-fn has_unlanded_deps(
-    repo: &GitRepo,
-    paths: &MqPaths,
-    target_branch: &str,
-    batch_size: usize,
+/// Validate and canonicalize raw `after` entries using the unified [`DepResolver`]:
+/// - Rejects cycles (`DepResolution::Cycle`) and missing/cancelled targets (`DepResolution::Missing`).
+/// - Drops already-satisfied (`Landed`) dependencies.
+/// - Rewrites superseded item IDs (`replaced_by` / `state.replacements`) onto their canonical
+///   active replacement while preserving live worktree lease names.
+fn validate_and_canonicalize_after(
+    items: &[QueueItem],
+    lease_ctx: &LeaseDepContext,
+    raw_after: &[String],
+    self_id: Option<&str>,
+) -> Result<Vec<String>> {
+    if raw_after.is_empty() {
+        return Ok(Vec::new());
+    }
+    let resolver = DepResolver::new(items, lease_ctx);
+    let landed = resolver.landed_set(None);
+    let mut out = Vec::with_capacity(raw_after.len());
+
+    for raw in raw_after {
+        let dep = raw.trim();
+        if dep.is_empty() {
+            continue;
+        }
+        if self_id.is_some_and(|sid| sid == dep) {
+            continue;
+        }
+        match resolver.resolve_dep(self_id, dep, &landed, None) {
+            DepResolution::Satisfied { .. } => {
+                // Already landed on target branch; no runtime ordering edge needed.
+            }
+            DepResolution::Pending {
+                canonical_id,
+                blocker,
+            } => {
+                let token = if matches!(blocker, DepBlocker::PendingLease)
+                    || lease_ctx.pending_leases.contains(dep)
+                    || lease_ctx.lease_to_item.contains_key(dep)
+                {
+                    dep
+                } else {
+                    canonical_id.as_str()
+                };
+                if self_id.is_none_or(|sid| sid != token)
+                    && !out.iter().any(|existing: &String| existing == token)
+                {
+                    out.push(token.to_string());
+                }
+            }
+            DepResolution::Missing {
+                reason: MissingDepReason::Cancelled(anc),
+                ..
+            } => {
+                bail!(
+                    "cannot submit with `--after {dep}`: dependency '{anc}' was cancelled or abandoned without replacement"
+                );
+            }
+            DepResolution::Missing {
+                reason: MissingDepReason::Unknown(missing),
+                ..
+            } => {
+                bail!(
+                    "unknown `--after {dep}` dependency ('{missing}' is not a known queue item, replacement, or worktree lease)"
+                );
+            }
+            DepResolution::Cycle { canonical_id } => {
+                bail!(
+                    "dependency cycle detected in `--after {dep}` (cycles through '{canonical_id}')"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// True when any dependency in `deps` is not yet `Satisfied` under the unified [`DepResolver`].
+fn has_unlanded_deps_in_state(
+    state: &QueueState,
+    lease_ctx: &LeaseDepContext,
     deps: &[String],
 ) -> bool {
     if deps.is_empty() {
         return false;
     }
-    let state = load_state(paths, repo, target_branch, "", batch_size);
-    let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
-    deps.iter().any(|dep| {
-        if lease_ctx.is_landed(dep) {
-            return false;
-        }
-        let resolved = lease_ctx.resolve_id(dep);
-        !state
-            .items
-            .iter()
-            .any(|it| it.id == resolved && matches!(it.state, ItemState::Landed))
-    })
+    let resolver = DepResolver::new(&state.items, lease_ctx);
+    let landed = resolver.landed_set(None);
+    deps.iter()
+        .any(|dep| !resolver.resolve_dep(None, dep, &landed, None).is_satisfied())
 }
 
 /// Non-blocking background auto-drain: spawns a detached `drain --once --until-empty` process if unlocked.
 pub fn maybe_spawn_auto_drain(repo: &GitRepo, paths: &MqPaths, local_only: bool) -> Result<bool> {
-    if paths.is_paused() || DrainLock::is_held(paths) {
+    if paths.is_paused() {
         return Ok(false);
+    }
+    if DrainLock::is_held(paths) {
+        let impact_enabled = load_trusted_config(repo, None, None, None)
+            .ok()
+            .and_then(|(c, _)| c.impact)
+            .is_some();
+        if !impact_enabled || FastLaneLock::is_held(paths) {
+            return Ok(false);
+        }
     }
     paths.ensure_dirs()?;
     let exe = std::env::current_exe().context("cannot locate current git-mq executable")?;
@@ -477,6 +579,9 @@ pub fn retry_item(
             ts: now_unix(),
             kind: "retried".into(),
             item_id: Some(cloned.id.clone()),
+            slug: Some(cloned.slug.clone()),
+            task_id: cloned.task_id.clone(),
+            state: Some(cloned.state.label().into()),
             batch_number: None,
             sha: Some(cloned.sha.clone()),
             duration_secs: None,
@@ -513,7 +618,7 @@ pub fn cancel_item(
         if matches!(root.state, ItemState::Landed) {
             bail!("item '{item_id}' already landed");
         }
-        let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+        let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
         let descendants = unlanded_descendants(&state.items, item_id, &lease_ctx);
         if let Some(t) = descendants.iter().find(|d| {
             state
@@ -595,6 +700,9 @@ pub fn cancel_in_state(
                 }
                 .into(),
                 item_id: Some(id.clone()),
+                slug: Some(item.slug.clone()),
+                task_id: item.task_id.clone(),
+                state: Some(item.state.label().into()),
                 batch_number: None,
                 sha: Some(item.sha.clone()),
                 duration_secs: None,
@@ -648,6 +756,9 @@ pub fn record_landed(
                 ts: fin,
                 kind: "landed".into(),
                 item_id: Some(it.id.clone()),
+                slug: Some(it.slug.clone()),
+                task_id: it.task_id.clone(),
+                state: Some(ItemState::Landed.label().into()),
                 batch_number: Some(batch_number),
                 sha: Some(candidate_sha.to_string()),
                 duration_secs: Some(verify_secs),
@@ -681,6 +792,11 @@ pub fn record_landed(
                 "MQ_BASE_SHA",
                 "MQ_HEAD_SHA",
                 "MQ_ANALYSIS_CACHE_LOCAL_DIR",
+                "MQ_SNAPSHOT_DIR",
+                "MQ_LOCAL_BLOB_DIR",
+                "MQ_BASE_LOCAL_BLOB_DIR",
+                "MQ_HEAD_LOCAL_BLOB_DIR",
+                "MQ_SKR1_PATH",
             ];
             if !cfg.hooks.post_land.trim().is_empty() {
                 let _ = crate::engine::sync::run_hook_envs_clean(
@@ -714,7 +830,7 @@ pub fn quarantine_item(
 ) -> Result<()> {
     let ts = now_unix();
     let blocked: Vec<String> = {
-        let lease_ctx = wt::build_lease_dep_context(paths, &state.items);
+        let lease_ctx = wt::build_lease_dep_context_for_state(paths, state);
         unlanded_descendants(&state.items, item_id, &lease_ctx)
             .into_iter()
             .filter(|d| state.items.iter().any(|i| &i.id == d && matches!(i.state, ItemState::Queued)))
@@ -828,6 +944,9 @@ pub fn quarantine_item(
             ts,
             kind: "quarantined".into(),
             item_id: Some(item.id.clone()),
+            slug: Some(item.slug.clone()),
+            task_id: item.task_id.clone(),
+            state: Some(item.state.label().into()),
             batch_number: Some(state.batch_counter),
             sha: Some(item.sha.clone()),
             duration_secs: None,

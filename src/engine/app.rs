@@ -203,6 +203,21 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
     } else {
         state.next_action()
     };
+    let mut active_locks: Vec<serde_json::Value> = Vec::new();
+    for lease in wt::load_all_leases_unlocked(paths) {
+        if lease.state == wt::LeaseState::Reaped || lease.landed || lease.locks.is_empty() {
+            continue;
+        }
+        for scope in &lease.locks {
+            active_locks.push(serde_json::json!({
+                "scope": scope,
+                "lease": lease.name,
+                "owner": lease.owner,
+                "state": lease.state.as_str(),
+                "path": lease.display_path(),
+            }));
+        }
+    }
     Ok(serde_json::json!({
         "repo": state.repo_name,
         "target_branch": state.target_branch,
@@ -218,6 +233,7 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
             "quarantined": quarantined
         },
         "blocked": blocked,
+        "locks": active_locks,
         "active_batch": state.active_batch,
         "stats": stats,
         "next_action": next_action,

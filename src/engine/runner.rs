@@ -1,12 +1,13 @@
 use anyhow::{bail, Context, Result};
 use globset::{Glob, GlobSetBuilder};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::core::impact::VerifyPlan;
 use crate::engine::config::{GateConfig, GateScope, SummaryFormat};
 use crate::engine::executor::{
     ExecAttestation, ExecutorRequestV1, GateExecutor, TrustTier,
@@ -28,6 +29,7 @@ pub struct GateOutcome {
     pub failed_targets: Vec<String>,
     pub passed_targets: Vec<String>,
     pub attestation: Option<ExecAttestation>,
+    pub metrics: BTreeMap<String, serde_json::Value>,
 }
 
 /// Shared execution context passed to `run_gates_with_context` / `run_gates_with_executor`.
@@ -35,6 +37,9 @@ pub struct GateOutcome {
 pub struct GateRunContext<'a> {
     pub batch_number: u64,
     pub changed_paths: &'a [String],
+    /// Optional immutable [`VerifyPlan`] bound to `(base_sha, head_sha, policy_digest)`.
+    /// When present, overrides stringly `verify_mode` / `scoped_targets` / `full_targets`.
+    pub verify_plan: Option<&'a VerifyPlan>,
     /// `"full"` or `"scoped"`.
     pub verify_mode: &'a str,
     /// Deduped union of `verify` targets when `verify_mode == "scoped"`.
@@ -45,6 +50,8 @@ pub struct GateRunContext<'a> {
     pub full_targets: Option<&'a [String]>,
     pub base_sha: Option<&'a str>,
     pub candidate_sha: Option<&'a str>,
+    pub snapshot_dir: Option<&'a Path>,
+    pub local_blob_dir: Option<&'a Path>,
     pub analysis_cache_base_dir: Option<&'a Path>,
     pub analysis_cache_local_dir: Option<&'a Path>,
     pub trust_tier: TrustTier,
@@ -238,18 +245,49 @@ fn run_single_gate(
             failed_targets: Vec::new(),
             passed_targets: Vec::new(),
             attestation: None,
+            metrics: Default::default(),
         });
     }
 
-    let verify_mode = if ctx.verify_mode.is_empty() {
-        "full"
+    let (raw_mode, raw_scoped, raw_full) = if let Some(plan) = ctx.verify_plan {
+        (
+            plan.verify_mode_str(),
+            plan.scoped_targets().map(|t| t.as_slice()),
+            plan.universe_targets(),
+        )
     } else {
-        ctx.verify_mode
+        (
+            if ctx.verify_mode.is_empty() {
+                "full"
+            } else {
+                ctx.verify_mode
+            },
+            ctx.scoped_targets,
+            ctx.full_targets,
+        )
     };
+
+    // P0.3 invariant: an empty scoped target set can NEVER skip a gate! If a caller constructs
+    // a legacy `GateRunContext` with `verify_mode == "scoped"` and empty `scoped_targets`,
+    // immediately escalate to `"full"` verification.
+    let base_scoped: &[String] = raw_scoped.unwrap_or(&[]);
+    let mut verify_mode = raw_mode;
+    if verify_mode == "scoped" && base_scoped.is_empty() {
+        let note = format!(
+            "[git-mq] empty scoped target set for gate '{}'; escalating to full verification\n",
+            gate.name
+        );
+        append_log(&log_path, &note);
+        append_log(current_log, &note);
+        verify_mode = "full";
+    }
+
     let mut targets_file: Option<PathBuf> = None;
+    let has_tag_filter =
+        (!gate.include_tags.is_empty() || !gate.exclude_tags.is_empty()) && ctx.target_tags.is_some();
     let filtered_scoped: Vec<String> = if verify_mode == "scoped" {
         filter_targets_by_tags(
-            ctx.scoped_targets.unwrap_or(&[]),
+            base_scoped,
             ctx.target_tags,
             &gate.include_tags,
             &gate.exclude_tags,
@@ -260,38 +298,49 @@ fn run_single_gate(
     let verify_targets: &[String] = if verify_mode == "scoped" {
         &filtered_scoped
     } else {
-        ctx.full_targets.unwrap_or(&[])
+        raw_full.unwrap_or(&[])
     };
     if gate.scope == GateScope::Impact {
         if verify_mode == "scoped" {
             let list = &filtered_scoped;
             if list.is_empty() {
-                let msg = format!(
-                    "[git-mq] skipped gate '{}' (no affected verify targets)\n",
-                    gate.name
-                );
-                let _ = fs::write(&log_path, &msg);
-                append_log(current_log, &msg);
-                return Ok(GateOutcome {
-                    name: gate.name.clone(),
-                    passed: true,
-                    skipped: true,
-                    timed_out: false,
-                    exit_code: Some(0),
-                    attempts: 0,
-                    elapsed_secs: 0.0,
-                    log_path,
-                    summary: "skipped (no affected verify targets)".to_string(),
-                    tail: String::new(),
-                    failed_targets: Vec::new(),
-                    passed_targets: Vec::new(),
-                    attestation: None,
-                });
+                if has_tag_filter {
+                    let msg = format!(
+                        "[git-mq] skipped gate '{}' (no tag-matching verify targets)\n",
+                        gate.name
+                    );
+                    let _ = fs::write(&log_path, &msg);
+                    append_log(current_log, &msg);
+                    return Ok(GateOutcome {
+                        name: gate.name.clone(),
+                        passed: true,
+                        skipped: true,
+                        timed_out: false,
+                        exit_code: Some(0),
+                        attempts: 0,
+                        elapsed_secs: 0.0,
+                        log_path,
+                        summary: "skipped (no tag-matching verify targets)".to_string(),
+                        tail: String::new(),
+                        failed_targets: Vec::new(),
+                        passed_targets: Vec::new(),
+                        attestation: None,
+                        metrics: Default::default(),
+                    });
+                }
+                // Defense-in-depth: never skip an untagged gate on empty targets; run full.
+                verify_mode = "full";
+                if let Some(full_list) = raw_full.filter(|l| !l.is_empty()) {
+                    let path = logs_dir.join(format!("batch-{batch_number}-{safe_name}-targets.txt"));
+                    fs::write(&path, format!("{}\n", full_list.join("\n")))?;
+                    targets_file = Some(path);
+                }
+            } else {
+                let path = logs_dir.join(format!("batch-{batch_number}-{safe_name}-targets.txt"));
+                fs::write(&path, format!("{}\n", list.join("\n")))?;
+                targets_file = Some(path);
             }
-            let path = logs_dir.join(format!("batch-{batch_number}-{safe_name}-targets.txt"));
-            fs::write(&path, format!("{}\n", list.join("\n")))?;
-            targets_file = Some(path);
-        } else if let Some(full_list) = ctx.full_targets.filter(|l| !l.is_empty()) {
+        } else if let Some(full_list) = raw_full.filter(|l| !l.is_empty()) {
             let path = logs_dir.join(format!("batch-{batch_number}-{safe_name}-targets.txt"));
             fs::write(&path, format!("{}\n", full_list.join("\n")))?;
             targets_file = Some(path);
@@ -342,20 +391,34 @@ fn run_single_gate(
         append_log(&log_path, &header);
         append_log(current_log, &header);
 
+        let eff_base_sha = ctx
+            .verify_plan
+            .map(VerifyPlan::base_sha)
+            .or(ctx.base_sha);
+        let eff_cand_sha = ctx
+            .verify_plan
+            .map(VerifyPlan::head_sha)
+            .or(ctx.candidate_sha);
+        let skr1_path = crate::engine::bazel::discover_skr1_for_worktree(worktree)
+            .map(|p| p.display().to_string());
+
         let exec_out = executor.execute_cancellable(
             &ExecutorRequestV1 {
                 schema_version: 1,
                 gate_name: gate.name.clone(),
                 cmd: gate.run.clone(),
                 worktree: worktree.display().to_string(),
-                base_sha: ctx.base_sha.map(ToOwned::to_owned),
-                candidate_sha: ctx.candidate_sha.map(ToOwned::to_owned),
+                base_sha: eff_base_sha.map(ToOwned::to_owned),
+                candidate_sha: eff_cand_sha.map(ToOwned::to_owned),
                 analysis_cache_base_dir: ctx
                     .analysis_cache_base_dir
                     .map(|p| p.display().to_string()),
                 analysis_cache_local_dir: ctx
                     .analysis_cache_local_dir
                     .map(|p| p.display().to_string()),
+                snapshot_dir: ctx.snapshot_dir.map(|p| p.display().to_string()),
+                local_blob_dir: ctx.local_blob_dir.map(|p| p.display().to_string()),
+                skr1_path,
                 timeout_secs: gate.timeout_secs.max(1),
                 summary_env_key: summary_env_key.to_string(),
                 summary_path: summary_path.display().to_string(),
@@ -363,7 +426,11 @@ fn run_single_gate(
                 batch_number,
                 verify_mode: verify_mode.to_string(),
                 targets_file: targets_file.as_ref().map(|p| p.display().to_string()),
-                verify_targets: verify_targets.to_vec(),
+                verify_targets: if verify_mode == "scoped" {
+                    verify_targets.to_vec()
+                } else {
+                    raw_full.unwrap_or(&[]).to_vec()
+                },
                 changed_paths: ctx.changed_paths.to_vec(),
                 trust_tier: ctx.trust_tier,
                 otel_env: otel_env.clone(),
@@ -405,6 +472,7 @@ fn run_single_gate(
                 failed_targets: Vec::new(),
                 passed_targets: harvested.passed_targets,
                 attestation: last_attestation,
+                metrics: harvested.metrics,
             });
         }
 
@@ -478,6 +546,7 @@ fn run_single_gate(
         failed_targets: harvested.failed_targets,
         passed_targets: harvested.passed_targets,
         attestation: last_attestation,
+        metrics: harvested.metrics,
     })
 }
 
@@ -524,12 +593,37 @@ pub(crate) struct HarvestedSummary {
     pub(crate) summary: Option<String>,
     pub(crate) failed_targets: Vec<String>,
     pub(crate) passed_targets: Vec<String>,
+    pub(crate) metrics: BTreeMap<String, serde_json::Value>,
 }
 
 fn harvest_summary(summary_path: &Path, format: SummaryFormat) -> HarvestedSummary {
-    match format {
+    let mut harvested = match format {
         SummaryFormat::Json => harvest_json_summary(summary_path),
         SummaryFormat::BazelBep => crate::engine::bazel::harvest_bep_summary(summary_path),
+    };
+    harvest_sidecar_metrics(summary_path, &mut harvested.metrics);
+    harvested
+}
+
+fn harvest_sidecar_metrics(
+    summary_path: &Path,
+    out: &mut BTreeMap<String, serde_json::Value>,
+) {
+    let s = summary_path.to_string_lossy();
+    let Some(prefix) = s.strip_suffix(".summary.json") else {
+        return;
+    };
+    let delta_path = PathBuf::from(format!("{prefix}-delta.json"));
+    let Ok(raw) = fs::read_to_string(&delta_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return;
+    };
+    if let Some(obj) = val.get("metrics").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            out.insert(k.clone(), v.clone());
+        }
     }
 }
 
@@ -557,10 +651,16 @@ fn harvest_json_summary(summary_path: &Path) -> HarvestedSummary {
                 })
                 .unwrap_or_default()
         };
+        let metrics = val
+            .get("metrics")
+            .and_then(|v| v.as_object())
+            .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
         return HarvestedSummary {
             summary,
             failed_targets: extract_list("failed_targets"),
             passed_targets: extract_list("passed_targets"),
+            metrics,
         };
     }
     HarvestedSummary {
@@ -697,12 +797,15 @@ mod tests {
             &GateRunContext {
                 batch_number: 7,
                 changed_paths: &["site/index.html".into()],
+                verify_plan: None,
                 verify_mode: "scoped",
                 scoped_targets: Some(&targets),
                 target_tags: None,
                 full_targets: None,
                 base_sha: None,
                 candidate_sha: None,
+                snapshot_dir: None,
+                local_blob_dir: None,
                 analysis_cache_base_dir: None,
                 analysis_cache_local_dir: None,
                 trust_tier: TrustTier::Speculative,
@@ -715,5 +818,66 @@ mod tests {
         assert!(dag.passed());
         assert_eq!(dag.results[0].attempts, 2);
         assert_eq!(fs::read_to_string(wt.join("targets_seen.txt")).unwrap(), "//site:smoke_test\n");
+    }
+
+    #[test]
+    fn empty_scoped_targets_cannot_skip_gate_and_escalate_to_full() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        let logs = tmp.path().join("logs");
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+
+        let gate = GateConfig {
+            name: "verify".into(),
+            run: "printf '%s' \"$MQ_VERIFY_MODE\" > mode_seen.txt && exit 1".into(),
+            needs: Vec::new(),
+            paths: Vec::new(),
+            scope: GateScope::Impact,
+            include_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            summary_format: SummaryFormat::Json,
+            workers: 1,
+            timeout_secs: 30,
+            summary_env: None,
+            retry_exit_codes: Vec::new(),
+            retry_patterns: Vec::new(),
+            max_retries: 0,
+        };
+        let empty: Vec<String> = Vec::new();
+        let universe = vec!["//...".to_string()];
+        let dag = run_gates(
+            &[gate],
+            &wt,
+            &logs,
+            &logs.join("current.log"),
+            &GateRunContext {
+                batch_number: 8,
+                changed_paths: &["docs/notes.md".into()],
+                verify_plan: None,
+                verify_mode: "scoped",
+                scoped_targets: Some(&empty),
+                target_tags: None,
+                full_targets: Some(&universe),
+                base_sha: None,
+                candidate_sha: None,
+                snapshot_dir: None,
+                local_blob_dir: None,
+                analysis_cache_base_dir: None,
+                analysis_cache_local_dir: None,
+                trust_tier: TrustTier::Speculative,
+                cancel: None,
+                otel_tracer: None,
+            },
+            &crate::engine::executor::LocalShellExecutor,
+        )
+        .unwrap();
+        assert!(
+            !dag.passed(),
+            "empty scoped plan MUST execute gate in full mode instead of skipping!"
+        );
+        assert!(!dag.results[0].skipped);
+        assert_eq!(dag.results[0].attempts, 1);
+        assert_eq!(fs::read_to_string(wt.join("mode_seen.txt")).unwrap(), "full");
     }
 }
