@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::config::{load_trusted_config, DirectPushPolicy, MqConfig};
 use crate::engine::git::GitRepo;
-use crate::engine::lock::{DrainLock, MqPaths};
+use crate::engine::lock::{DrainLock, FastLaneLock, MqPaths};
 
 pub const MANAGED_MARKER: &str = "# managed-by: git-mq";
 pub const PRE_PUSH_SHIM: &str =
@@ -201,9 +201,13 @@ pub fn evaluate_pre_push(
     }
 
     let drain_held = DrainLock::is_held(paths);
+    let fast_lane_held = FastLaneLock::is_held(paths);
 
-    // Rule 4: authorized drainer push (GIT_MQ_INTERNAL_PUSH=1 + canonical MQ worktree + live DrainLock).
-    if env_is_one("GIT_MQ_INTERNAL_PUSH") && drain_held && is_in_mq_worktree(repo, &cfg, paths) {
+    // Rule 4: authorized drainer/fast-lane/speculative push
+    // (GIT_MQ_INTERNAL_PUSH=1 + matching canonical MQ worktree paired with its live OS flock).
+    if env_is_one("GIT_MQ_INTERNAL_PUSH")
+        && is_authorized_internal_push(repo, &cfg, paths, drain_held, fast_lane_held)
+    {
         return Ok(PrePushDecision::Allow);
     }
 
@@ -215,9 +219,9 @@ pub fn evaluate_pre_push(
     let allow_idle_direct = env_is_one("GIT_MQ_ALLOW_DIRECT_PUSH")
         || cfg.queue.direct_push == DirectPushPolicy::BlockDuringDrain;
     if allow_idle_direct {
-        if drain_held {
+        if drain_held || fast_lane_held {
             return Ok(PrePushDecision::Block(format!(
-                "git-mq: direct push to '{remote}/{target_branch}' blocked while an active drain holds DrainLock.\n\
+                "git-mq: direct push to '{remote}/{target_branch}' blocked while an active drain holds DrainLock or FastLaneLock.\n\
                  Queue your commit with `git mq submit` (or pass `GIT_MQ_FORCE_DIRECT_PUSH=1` to override)."
             )));
         }
@@ -273,12 +277,36 @@ fn load_hook_config_and_target(repo: &GitRepo, remote: &str) -> Result<(MqConfig
     Ok((cfg, target_branch))
 }
 
-fn is_in_mq_worktree(repo: &GitRepo, cfg: &MqConfig, paths: &MqPaths) -> bool {
-    let expected = expected_mq_worktree_path(repo, cfg, paths);
-    match (fs::canonicalize(repo.root()).ok(), fs::canonicalize(&expected).ok()) {
-        (Some(cur), Some(exp)) => cur == exp,
+fn canonical_paths_eq(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a).ok(), fs::canonicalize(b).ok()) {
+        (Some(lhs), Some(rhs)) => lhs == rhs,
         _ => false,
     }
+}
+
+/// Pair each internal MQ worktree strictly with the OS flock that guards it:
+/// - `default_worktree` / `cfg.worktree.path` and `speculative_worktree` require `DrainLock`.
+/// - `fast_lane_worktree` requires `FastLaneLock`.
+fn is_authorized_internal_push(
+    repo: &GitRepo,
+    cfg: &MqConfig,
+    paths: &MqPaths,
+    drain_held: bool,
+    fast_lane_held: bool,
+) -> bool {
+    let cur = repo.root();
+    if drain_held {
+        let primary = expected_mq_worktree_path(repo, cfg, paths);
+        if canonical_paths_eq(cur, &primary)
+            || canonical_paths_eq(cur, &paths.speculative_worktree)
+        {
+            return true;
+        }
+    }
+    if fast_lane_held && canonical_paths_eq(cur, &paths.fast_lane_worktree) {
+        return true;
+    }
+    false
 }
 
 fn expected_mq_worktree_path(repo: &GitRepo, cfg: &MqConfig, paths: &MqPaths) -> PathBuf {
@@ -362,4 +390,51 @@ fn set_executable(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn init_repo_with_worktree(dir: &Path) -> GitRepo {
+        fs::create_dir_all(dir).unwrap();
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        GitRepo::discover(dir).unwrap()
+    }
+
+    #[test]
+    fn internal_push_authorization_pairs_each_mq_worktree_with_its_lock() {
+        let tmp = TempDir::new().unwrap();
+        let common = tmp.path().join("common.git");
+        fs::create_dir_all(&common).unwrap();
+        let paths = MqPaths::from_common_dir(&common);
+        paths.ensure_dirs().unwrap();
+        let cfg = MqConfig::default();
+
+        let primary_repo = init_repo_with_worktree(&paths.default_worktree);
+        let spec_repo = init_repo_with_worktree(&paths.speculative_worktree);
+        let fast_repo = init_repo_with_worktree(&paths.fast_lane_worktree);
+        let other_repo = init_repo_with_worktree(&tmp.path().join("user-wt"));
+
+        // Primary and speculative worktrees require DrainLock.
+        assert!(is_authorized_internal_push(&primary_repo, &cfg, &paths, true, false));
+        assert!(is_authorized_internal_push(&spec_repo, &cfg, &paths, true, false));
+        assert!(!is_authorized_internal_push(&primary_repo, &cfg, &paths, false, true));
+        assert!(!is_authorized_internal_push(&spec_repo, &cfg, &paths, false, true));
+
+        // Fast-lane worktree requires FastLaneLock (not merely DrainLock).
+        assert!(is_authorized_internal_push(&fast_repo, &cfg, &paths, false, true));
+        assert!(is_authorized_internal_push(&fast_repo, &cfg, &paths, true, true));
+        assert!(!is_authorized_internal_push(&fast_repo, &cfg, &paths, true, false));
+        assert!(!is_authorized_internal_push(&fast_repo, &cfg, &paths, false, false));
+
+        // Unrelated user worktrees are never authorized, even when both locks are held.
+        assert!(!is_authorized_internal_push(&other_repo, &cfg, &paths, true, true));
+    }
 }
