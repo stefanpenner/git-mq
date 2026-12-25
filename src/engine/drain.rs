@@ -576,14 +576,31 @@ fn wait_coalesce(
     eff_batch: usize,
 ) -> f64 {
     let cw = std::time::Instant::now();
-    let deadline = cw + std::time::Duration::from_secs(wait_secs);
+    let deadline = cw + Duration::from_secs(wait_secs);
+    let mut watcher = crate::engine::dir_watch::DirWatcher::new_dirs(&[
+        &paths.root,
+        &paths.leases_dir,
+    ])
+    .ok();
+    let poll_fallback = Duration::from_millis(250);
     while std::time::Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        std::thread::sleep(rem.min(std::time::Duration::from_millis(250)));
+        if let Some(ref mut w) = watcher {
+            w.drain_pending();
+        }
         let snap = load_state(paths, repo, target_branch, base_sha, batch_size);
         let snap_leases = wt::build_lease_dep_context_for_state(paths, &snap);
         if coalesce_should_wake_early(snap.paused, eff_batch, &snap.items, &snap_leases) {
             break;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match watcher {
+            Some(ref mut w) => {
+                w.wait_or_poll(rem, poll_fallback);
+            }
+            None => std::thread::sleep(rem.min(poll_fallback)),
         }
     }
     cw.elapsed().as_secs_f64()
@@ -1820,7 +1837,17 @@ fn spawn_speculative_slot_b(
 
     let join = std::thread::spawn(move || -> Option<SpecResult> {
         let mut selected: Vec<QueueItem> = Vec::new();
+        let mut watcher = crate::engine::dir_watch::DirWatcher::new_dirs(&[
+            &paths.root,
+            &paths.leases_dir,
+        ])
+        .ok();
+        let max_wait = Duration::from_millis(500);
+        let poll_fallback = Duration::from_millis(50);
         while !cancel_bg.load(Ordering::Acquire) {
+            if let Some(ref mut w) = watcher {
+                w.drain_pending();
+            }
             let mut state = load_state(&paths, &repo, &target_branch, &candidate_sha, default_batch_size);
             if state.paused {
                 return None;
@@ -1850,7 +1877,15 @@ fn spawn_speculative_slot_b(
                 selected = candidates;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if cancel_bg.load(Ordering::Acquire) {
+                break;
+            }
+            match watcher {
+                Some(ref mut w) => {
+                    w.wait_or_poll(max_wait, poll_fallback);
+                }
+                None => std::thread::sleep(poll_fallback),
+            }
         }
 
         if selected.is_empty() || cancel_bg.load(Ordering::Acquire) {

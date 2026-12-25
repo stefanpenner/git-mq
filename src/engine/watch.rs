@@ -1,6 +1,7 @@
 //! Passive selector observer. Enrollment is closed by the coordinator before watching.
 use super::claim::{reap_expired_owners, ClaimLease};
 use super::config::{load_trusted_config, MqConfig};
+use super::dir_watch::DirWatcher;
 use super::git::GitRepo;
 use super::lock::{DrainLock, MqPaths, StateLock};
 use super::metrics::now_unix;
@@ -239,28 +240,40 @@ pub fn watch<'a>(
 ) -> Result<Report<'a>> {
     let start = Instant::now();
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
+    let mut watcher = DirWatcher::new_dirs(&[&paths.root, &paths.leases_dir]).ok();
+    let poll_fallback = Duration::from_millis(poll_ms.max(25));
+    let tick_interval = Duration::from_secs(3);
     let mut last_tick: Option<Instant> = None;
     loop {
+        if let Some(ref mut w) = watcher {
+            w.drain_pending();
+        }
         let (mut report, queued) = observe(repo, paths, &cfg, selector)?;
         if report.status != "waiting" {
             return Ok(report);
         }
-        let mut delay = Duration::from_millis(poll_ms.max(25));
-        if let Some(limit) = timeout_secs {
-            let remaining = Duration::from_secs(limit).saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                report.status = "timeout";
-                return Ok(report);
-            }
-            delay = delay.min(remaining);
-        }
-        if last_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+        if last_tick.is_none_or(|t| t.elapsed() >= tick_interval) {
             last_tick = Some(Instant::now());
             reap_expired_owners(repo, paths, false)?;
             if queued && cfg.queue.auto_drain && !DrainLock::is_held(paths) {
                 maybe_spawn_auto_drain(repo, paths, false)?;
             }
         }
-        std::thread::sleep(delay);
+        let mut max_wait =
+            last_tick.map_or(tick_interval, |t| tick_interval.saturating_sub(t.elapsed()));
+        if let Some(limit) = timeout_secs {
+            let remaining = Duration::from_secs(limit).saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                report.status = "timeout";
+                return Ok(report);
+            }
+            max_wait = max_wait.min(remaining);
+        }
+        match watcher {
+            Some(ref mut w) => {
+                w.wait_or_poll(max_wait, poll_fallback);
+            }
+            None => std::thread::sleep(max_wait.min(poll_fallback)),
+        }
     }
 }

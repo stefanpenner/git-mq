@@ -111,7 +111,6 @@ impl OtlpSpooler {
     pub fn start(traces_dir: PathBuf, upstream_endpoint: Option<String>) -> Option<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         let addr = listener.local_addr().ok()?;
-        let _ = listener.set_nonblocking(true);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let seq = Arc::new(AtomicU64::new(1));
@@ -122,6 +121,9 @@ impl OtlpSpooler {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
                             let _ = handle_otlp_conn(
                                 stream,
                                 &traces_dir,
@@ -129,9 +131,7 @@ impl OtlpSpooler {
                                 upstream_endpoint.as_deref(),
                             );
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -855,5 +855,54 @@ mod tests {
         assert_eq!(spans[0]["links"][0]["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
         assert_eq!(spans[1]["name"], "gate:verify");
         assert_eq!(spans[1]["parentSpanId"], spans[0]["spanId"]);
+    }
+
+    #[test]
+    fn otlp_spooler_drops_cleanly_immediately_and_after_request() {
+        let tmp = TempDir::new().unwrap();
+        let traces_dir = tmp.path().join("traces");
+
+        // Immediate drop with zero requests must unblock blocking accept() and join in < 200ms.
+        let spooler = OtlpSpooler::start(traces_dir.clone(), None).expect("spooler start");
+        let t0 = std::time::Instant::now();
+        drop(spooler);
+        let elapsed_immediate = t0.elapsed();
+        assert!(
+            elapsed_immediate < Duration::from_millis(200),
+            "immediate OtlpSpooler drop took {:?}",
+            elapsed_immediate
+        );
+
+        // Drop after handling one POST /v1/traces request must also join in < 200ms.
+        let spooler = OtlpSpooler::start(traces_dir.clone(), None).expect("spooler start");
+        let ep = spooler.endpoint_url();
+        let hp = ep.strip_prefix("http://").unwrap();
+        let mut conn = TcpStream::connect(hp).unwrap();
+        let payload = r#"{"resourceSpans":[]}"#;
+        let req = format!(
+            "POST /v1/traces HTTP/1.1\r\nHost: {hp}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        conn.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = conn.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        drop(conn);
+
+        let t1 = std::time::Instant::now();
+        drop(spooler);
+        let elapsed_after_req = t1.elapsed();
+        assert!(
+            elapsed_after_req < Duration::from_millis(200),
+            "OtlpSpooler drop after request took {:?}",
+            elapsed_after_req
+        );
+
+        let spooled: Vec<_> = fs::read_dir(&traces_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        assert_eq!(spooled.len(), 1, "expected 1 spooled OTLP JSON file");
     }
 }

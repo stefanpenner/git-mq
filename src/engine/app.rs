@@ -8,6 +8,7 @@ use crate::core::impact::{overlap_detail, ItemImpact};
 use crate::core::state::{ItemState, QueueItem};
 use crate::engine::claim::{blocked_items, reap_expired_owners};
 use crate::engine::config::{load_trusted_config, load_trusted_target_config};
+use crate::engine::dir_watch::DirWatcher;
 use crate::engine::fixer::WatchGuard;
 use crate::engine::git::GitRepo;
 use crate::engine::impact::analyze_batch;
@@ -102,14 +103,20 @@ where
     let auto_drain = load_trusted_config(repo, None, None, None)
         .map(|(c, _)| c.queue.auto_drain)
         .unwrap_or(false);
+    let mut watcher = DirWatcher::new_dirs(&[&paths.root, &paths.leases_dir]).ok();
+    let poll_fallback = Duration::from_millis(poll_ms.max(25));
+    let tick_interval = Duration::from_secs(3);
     let mut last_tick: Option<Instant> = None;
     let mut announced_block: Option<String> = None;
 
     loop {
-        let tick_due = last_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+        let tick_due = last_tick.is_none_or(|t| t.elapsed() >= tick_interval);
         if tick_due {
             last_tick = Some(Instant::now());
             let _ = reap_expired_owners(repo, paths, false);
+        }
+        if let Some(ref mut w) = watcher {
+            w.drain_pending();
         }
         let state = load_state(paths, repo, "", "", 4);
         if tick_due
@@ -152,7 +159,14 @@ where
                 ItemState::Queued | ItemState::Testing => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(poll_ms.max(25)));
+        let max_wait =
+            last_tick.map_or(tick_interval, |t| tick_interval.saturating_sub(t.elapsed()));
+        match watcher {
+            Some(ref mut w) => {
+                w.wait_or_poll(max_wait, poll_fallback);
+            }
+            None => std::thread::sleep(max_wait.min(poll_fallback)),
+        }
     }
 }
 

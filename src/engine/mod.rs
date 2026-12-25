@@ -2,6 +2,7 @@ pub mod app;
 pub mod bazel;
 pub mod claim;
 pub mod config;
+pub mod dir_watch;
 pub mod drain;
 pub mod executor;
 pub mod fixer;

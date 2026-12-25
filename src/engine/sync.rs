@@ -6,6 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::core::state::{ItemState, QueueState};
 use crate::engine::config::{load_trusted_config, load_trusted_target_config};
+use crate::engine::dir_watch::{DirWatcher, WaitOutcome};
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
 use crate::engine::git::{GitRepo, RebaseOutcome};
 use crate::engine::lock::MqPaths;
@@ -199,195 +200,6 @@ pub fn sync_worktree(repo: &GitRepo, local_only: bool) -> Result<SyncReport> {
 const IDLE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(60);
 const LEASE_EXPIRY_MARGIN_SECS: u64 = 5;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WaitOutcome {
-    Changed,
-    TimedOut,
-}
-
-#[cfg(target_os = "macos")]
-mod watcher {
-    use super::WaitOutcome;
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
-
-    const VNODE_EVENTS: u32 = libc::NOTE_WRITE
-        | libc::NOTE_RENAME
-        | libc::NOTE_DELETE
-        | libc::NOTE_EXTEND
-        | libc::NOTE_ATTRIB;
-
-    /// RAII macOS `kqueue` directory watcher (`EVFILT_VNODE`).
-    /// Always closes both `dir_fd` and `kq_fd` on drop.
-    pub(crate) struct DirWatcher {
-        dir_path: PathBuf,
-        kq_fd: libc::c_int,
-        dir_fd: libc::c_int,
-    }
-
-    impl DirWatcher {
-        pub(crate) fn new(dir: &Path) -> std::io::Result<Self> {
-            std::fs::create_dir_all(dir)?;
-            let kq_fd = unsafe { libc::kqueue() };
-            if kq_fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // Prevent child processes (git, gates) from inheriting the kqueue fd.
-            unsafe {
-                libc::fcntl(kq_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-
-            let mut watcher = Self {
-                dir_path: dir.to_path_buf(),
-                kq_fd,
-                dir_fd: -1,
-            };
-            watcher.register_dir()?;
-            Ok(watcher)
-        }
-
-        fn register_dir(&mut self) -> std::io::Result<()> {
-            if self.dir_fd >= 0 {
-                unsafe {
-                    libc::close(self.dir_fd);
-                }
-                self.dir_fd = -1;
-            }
-            std::fs::create_dir_all(&self.dir_path)?;
-            let c_path = CString::new(self.dir_path.as_os_str().as_bytes()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL")
-            })?;
-            let dir_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
-            if dir_fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            self.dir_fd = dir_fd;
-
-            let change = libc::kevent {
-                ident: dir_fd as libc::uintptr_t,
-                filter: libc::EVFILT_VNODE,
-                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
-                fflags: VNODE_EVENTS,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            let rc = unsafe {
-                libc::kevent(
-                    self.kq_fd,
-                    &change,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            if rc < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        }
-
-        /// Non-blocking drain of any already-queued vnode events (e.g. from our own writes).
-        pub(crate) fn drain_pending(&mut self) {
-            let zero = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
-            loop {
-                let n = unsafe {
-                    libc::kevent(self.kq_fd, std::ptr::null(), 0, &mut ev, 1, &zero)
-                };
-                if n <= 0 {
-                    break;
-                }
-                if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0 {
-                    let _ = self.register_dir();
-                }
-            }
-        }
-
-        pub(crate) fn wait(&mut self, timeout: Duration) -> WaitOutcome {
-            let deadline = Instant::now() + timeout;
-            let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let ts = libc::timespec {
-                    tv_sec: remaining.as_secs() as libc::time_t,
-                    tv_nsec: remaining.subsec_nanos() as libc::c_long,
-                };
-                let n = unsafe {
-                    libc::kevent(self.kq_fd, std::ptr::null(), 0, &mut ev, 1, &ts)
-                };
-                if n > 0 {
-                    if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME)) != 0 {
-                        let _ = self.register_dir();
-                    }
-                    return WaitOutcome::Changed;
-                }
-                if n == 0 {
-                    return WaitOutcome::TimedOut;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    if Instant::now() >= deadline {
-                        return WaitOutcome::TimedOut;
-                    }
-                    continue;
-                }
-                // Unexpected kqueue error: sleep the remaining duration to avoid busy-spinning.
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if !rem.is_zero() {
-                    std::thread::sleep(rem);
-                }
-                return WaitOutcome::TimedOut;
-            }
-        }
-    }
-
-    impl Drop for DirWatcher {
-        fn drop(&mut self) {
-            if self.dir_fd >= 0 {
-                unsafe {
-                    libc::close(self.dir_fd);
-                }
-                self.dir_fd = -1;
-            }
-            if self.kq_fd >= 0 {
-                unsafe {
-                    libc::close(self.kq_fd);
-                }
-                self.kq_fd = -1;
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod watcher {
-    use super::WaitOutcome;
-    use std::path::Path;
-    use std::time::Duration;
-
-    pub(crate) struct DirWatcher;
-
-    impl DirWatcher {
-        pub(crate) fn new(dir: &Path) -> std::io::Result<Self> {
-            std::fs::create_dir_all(dir)?;
-            Ok(Self)
-        }
-
-        pub(crate) fn drain_pending(&mut self) {}
-
-        pub(crate) fn wait(&mut self, timeout: Duration) -> WaitOutcome {
-            std::thread::sleep(timeout);
-            WaitOutcome::TimedOut
-        }
-    }
-}
-
 fn hash_path_stat(path: &Path, h: &mut DefaultHasher) {
     if let Ok(meta) = std::fs::metadata(path) {
         1u8.hash(h);
@@ -516,7 +328,7 @@ pub fn run_daemon_loop(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> 
         Ok(())
     });
 
-    let mut dir_watcher = watcher::DirWatcher::new(&paths.root).ok();
+    let mut dir_watcher = DirWatcher::new_dirs(&[&paths.root, &paths.leases_dir]).ok();
     let mut force_drain = true;
     let mut was_idle = false;
     let mut last_fp: Option<u64> = None;
@@ -566,9 +378,9 @@ pub fn run_daemon_loop(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> 
 
         let timeout = next_idle_timeout(paths, poll, remote_sync, was_idle, paused_now, now_unix());
         let outcome = match dir_watcher {
-            Some(ref mut w) => w.wait(timeout),
+            Some(ref mut w) => w.wait_or_poll(timeout, poll),
             None => {
-                std::thread::sleep(timeout);
+                std::thread::sleep(timeout.min(poll));
                 WaitOutcome::TimedOut
             }
         };
@@ -581,59 +393,7 @@ pub fn run_daemon_loop(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use tempfile::TempDir;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn kqueue_dir_watcher_wakes_immediately_on_file_write() {
-        let tmp = TempDir::new().unwrap();
-        let watch_dir = tmp.path().join("mq");
-        let mut w = watcher::DirWatcher::new(&watch_dir).unwrap();
-        w.drain_pending();
-
-        let target = watch_dir.join("state.json");
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(15));
-            std::fs::write(&target, b"{\"items\":[]}").unwrap();
-        });
-
-        let start = Instant::now();
-        let outcome = w.wait(Duration::from_secs(5));
-        let elapsed = start.elapsed();
-        handle.join().unwrap();
-
-        assert_eq!(outcome, WaitOutcome::Changed);
-        assert!(
-            elapsed < Duration::from_millis(100),
-            "expected kqueue wake in < 100ms, took {:?}",
-            elapsed
-        );
-    }
-
-    #[test]
-    fn dir_watcher_times_out_cleanly_without_busy_spinning() {
-        let tmp = TempDir::new().unwrap();
-        let watch_dir = tmp.path().join("mq");
-        let mut w = watcher::DirWatcher::new(&watch_dir).unwrap();
-        w.drain_pending();
-
-        let start = Instant::now();
-        let outcome = w.wait(Duration::from_millis(50));
-        let elapsed = start.elapsed();
-
-        assert_eq!(outcome, WaitOutcome::TimedOut);
-        assert!(
-            elapsed >= Duration::from_millis(40),
-            "watcher returned too early ({:?}), possible busy-spin",
-            elapsed
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "watcher overslept timeout ({:?})",
-            elapsed
-        );
-    }
 
     #[test]
     fn idle_fingerprint_stable_when_unchanged_and_detects_mutations() {
