@@ -681,7 +681,7 @@ fn verify_and_land_sub_batch(
     }
 
     // Cache trusted config + executor per base_sha so bisect probes avoid repeated git show/toml parse.
-    if !cached_exec.as_ref().is_some_and(|(sha, _, _)| sha == base_sha) {
+    if cached_exec.as_ref().is_none_or(|(sha, _, _)| sha != base_sha) {
         let (trusted_cfg, _) = match load_trusted_config(
             repo,
             Some(base_sha),
