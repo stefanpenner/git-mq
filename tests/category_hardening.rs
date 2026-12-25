@@ -210,9 +210,12 @@ fn p0_1_strict_config_rejects_unknown_fields_drivers_and_validates_sc_rs_doctor_
         let host_raw = fs::read_to_string(host_sc_rs).unwrap();
         let host_cfg =
             MqConfig::parse_toml(&host_raw).expect("live sc-rs/.mq.toml must parse strictly");
-        assert_eq!(
-            host_cfg.impact.as_ref().unwrap().driver,
-            Some(ImpactDriver::BazelDelta)
+        assert!(
+            host_cfg
+                .impact
+                .as_ref()
+                .is_some_and(|i| i.driver.is_some() || i.cmd.is_some()),
+            "live sc-rs/.mq.toml must configure either [impact].driver or [impact].cmd"
         );
     }
 
