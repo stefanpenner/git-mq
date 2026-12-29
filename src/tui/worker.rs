@@ -127,8 +127,8 @@ impl BgWorker {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let requests = Arc::clone(&pending);
         let (wake_tx, wake_rx) = mpsc::sync_channel(1);
-        // Backpressure only the worker. Dropping upd_rx releases a blocked send.
-        let (upd_tx, upd_rx) = mpsc::sync_channel(1);
+        // Backpressure only the worker while allowing refresh + inspect bursts without stalling.
+        let (upd_tx, upd_rx) = mpsc::sync_channel(8);
 
         let handle = thread::Builder::new()
             .name("git-mq-ui-bg".into())

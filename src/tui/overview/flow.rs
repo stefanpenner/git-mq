@@ -333,7 +333,7 @@ fn verification(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             bep.errors.len() + bep.tests.len(),
             "PgUp/PgDn",
         );
-        let mut lines = Vec::with_capacity(height);
+        let mut lines = Vec::with_capacity(height.min(1024));
         for error in bep.errors.iter().rev().skip(first).take(height) {
             lines.push(Line::from(span(format!(" × {error}"), RED)));
         }
