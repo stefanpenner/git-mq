@@ -56,9 +56,8 @@ pub fn payload_contains_ac_update(buf: &[u8]) -> bool {
         .any(|w| w == AC_UPDATE_NEEDLE)
 }
 
-/// Write one length-prefixed JSON frame (`4-byte BE length + payload`).
-pub fn write_framed_json<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result<()> {
-    let payload = serde_json::to_vec(value)?;
+/// Write one length-prefixed payload (`4-byte BE length + payload`).
+fn write_framed_bytes(w: &mut dyn Write, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         bail!(
             "vsock payload size {} exceeds {} byte limit",
@@ -68,13 +67,19 @@ pub fn write_framed_json<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result
     }
     let len_be = (payload.len() as u32).to_be_bytes();
     w.write_all(&len_be)?;
-    w.write_all(&payload)?;
+    w.write_all(payload)?;
     w.flush()?;
     Ok(())
 }
 
-/// Read one length-prefixed JSON frame (`4-byte BE length + payload`), bounded by `MAX_FRAME_BYTES`.
-pub fn read_framed_json<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T> {
+/// Write one length-prefixed JSON frame (`4-byte BE length + payload`).
+pub fn write_framed_json<W: Write, T: Serialize>(w: &mut W, value: &T) -> Result<()> {
+    let payload = serde_json::to_vec(value)?;
+    write_framed_bytes(w, &payload)
+}
+
+/// Read one length-prefixed payload (`4-byte BE length + payload`), bounded by `MAX_FRAME_BYTES`.
+fn read_framed_bytes(r: &mut dyn Read) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -83,5 +88,11 @@ pub fn read_framed_json<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Res
     }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+/// Read one length-prefixed JSON frame (`4-byte BE length + payload`), bounded by `MAX_FRAME_BYTES`.
+pub fn read_framed_json<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T> {
+    let payload = read_framed_bytes(r)?;
     Ok(serde_json::from_slice(&payload)?)
 }

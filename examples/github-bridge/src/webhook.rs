@@ -172,11 +172,29 @@ pub fn serve_webhooks<C: GitHubClient + 'static>(
     secret: Option<Vec<u8>>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    let fallback_interval = Duration::from_secs(bridge.config().fallback_poll_secs.max(1));
+    let webhook_path = bridge.config().webhook_path.clone();
+    serve_webhooks_inner(
+        listener,
+        webhook_path,
+        fallback_interval,
+        secret,
+        stop,
+        Box::new(move || bridge.reconcile_once().map(|_| ())),
+    )
+}
+
+fn serve_webhooks_inner(
+    listener: TcpListener,
+    webhook_path: String,
+    fallback_interval: Duration,
+    secret: Option<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    reconcile: Box<dyn Fn() -> Result<()> + Send + 'static>,
+) -> Result<()> {
     let wake = Arc::new((Mutex::new(true), Condvar::new()));
     let wake_worker = Arc::clone(&wake);
     let stop_worker = Arc::clone(&stop);
-    let bridge_worker = Arc::clone(&bridge);
-    let fallback_interval = Duration::from_secs(bridge.config().fallback_poll_secs.max(1));
 
     let worker = std::thread::spawn(move || {
         let (lock, cv) = &*wake_worker;
@@ -197,13 +215,12 @@ pub fn serve_webhooks<C: GitHubClient + 'static>(
             if stop_worker.load(Ordering::Relaxed) {
                 break;
             }
-            if let Err(err) = bridge_worker.reconcile_once() {
+            if let Err(err) = reconcile() {
                 eprintln!("git-mq-github webhook reconcile error: {err:#}");
             }
         }
     });
 
-    let webhook_path = bridge.config().webhook_path.clone();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
