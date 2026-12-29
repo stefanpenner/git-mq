@@ -3,7 +3,7 @@ members = [".", "examples/firecracker-kvm", "examples/github-bridge"]
 resolver = "2"
 
 [workspace.metadata.carnage]
-tiers = ["fast", "safe", "promises"]
+packs = ["fast", "safe", "live", "verify"]
 
 [workspace.metadata.carnage.promises.merge_queue]
 crates = ["git-mq"]
@@ -40,6 +40,9 @@ categories = ["command-line-utilities", "development-tools"]
 
 [package.metadata.carnage]
 hot = ["core"]
+allow_io = ["cli", "engine", "tui", "main"]
+allow_ffi = ["engine"]
+allow_native = ["libc"]
 
 [features]
 default = ["tui"]

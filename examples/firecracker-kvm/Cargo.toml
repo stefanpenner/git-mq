@@ -27,3 +27,17 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[package.metadata.carnage]
+allow_io = [
+    "config",
+    "executor",
+    "guest",
+    "proxy",
+    "vm",
+    "vsock",
+    "bin::mq_fc_executor",
+    "bin::mq_guest_agent",
+]
+allow_ffi = ["guest", "vm", "bin::mq_guest_agent"]
+allow_native = ["libc"]
