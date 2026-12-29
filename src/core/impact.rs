@@ -318,34 +318,62 @@ impl VerifyPlan {
             && self.head_sha == head_sha
             && self.policy_digest == policy_digest
     }
+}
 
+/// Typed validation error returned when a `VerifyPlan` no longer matches the candidate push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyPlanMismatch {
+    BaseSha { verified: String, push: String },
+    HeadSha { verified: String, push: String },
+    PolicyDigest { verified: String, push: String },
+}
+
+impl std::fmt::Display for VerifyPlanMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BaseSha { verified, push } => write!(
+                f,
+                "VerifyPlan invalidated: verified base_sha '{verified}' != push base_sha '{push}'"
+            ),
+            Self::HeadSha { verified, push } => write!(
+                f,
+                "VerifyPlan invalidated: verified head_sha '{verified}' != push head_sha '{push}'"
+            ),
+            Self::PolicyDigest { verified, push } => write!(
+                f,
+                "VerifyPlan invalidated: verified policy_digest '{verified}' != push policy_digest '{push}'"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VerifyPlanMismatch {}
+
+impl VerifyPlan {
     /// Enforce that `(base_sha, head_sha, policy_digest)` exactly match this verified plan.
     pub fn ensure_valid_for(
         &self,
         base_sha: &str,
         head_sha: &str,
         policy_digest: &str,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), VerifyPlanMismatch> {
         if self.base_sha != base_sha {
-            anyhow::bail!(
-                "VerifyPlan invalidated: verified base_sha '{}' != push base_sha '{}'",
-                self.base_sha,
-                base_sha
-            );
+            return Err(VerifyPlanMismatch::BaseSha {
+                verified: self.base_sha.clone(),
+                push: base_sha.to_owned(),
+            });
         }
         if self.head_sha != head_sha {
-            anyhow::bail!(
-                "VerifyPlan invalidated: verified head_sha '{}' != push head_sha '{}'",
-                self.head_sha,
-                head_sha
-            );
+            return Err(VerifyPlanMismatch::HeadSha {
+                verified: self.head_sha.clone(),
+                push: head_sha.to_owned(),
+            });
         }
         if self.policy_digest != policy_digest {
-            anyhow::bail!(
-                "VerifyPlan invalidated: verified policy_digest '{}' != push policy_digest '{}'",
-                self.policy_digest,
-                policy_digest
-            );
+            return Err(VerifyPlanMismatch::PolicyDigest {
+                verified: self.policy_digest.clone(),
+                push: policy_digest.to_owned(),
+            });
         }
         Ok(())
     }
