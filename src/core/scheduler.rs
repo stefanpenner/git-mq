@@ -225,11 +225,12 @@ impl DepResolution {
 /// and pruned `QueueState::replacements` tombstones.
 #[derive(Debug, Clone)]
 pub struct DepResolver<'a> {
+    items: &'a [QueueItem],
     by_id: HashMap<&'a str, &'a QueueItem>,
     pending_leases: HashSet<String>,
     landed_leases: HashSet<String>,
-    lease_to_item: HashMap<Cow<'a, str>, Cow<'a, str>>,
-    replacements: HashMap<Cow<'a, str>, Cow<'a, str>>,
+    lease_to_item: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    replacements: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
 }
 
 enum TargetHop<'a> {
@@ -243,17 +244,17 @@ impl<'a> DepResolver<'a> {
     pub fn new(items: &'a [QueueItem], leases: &LeaseDepContext) -> Self {
         let by_id: HashMap<&'a str, &'a QueueItem> =
             items.iter().map(|i| (i.id.as_str(), i)).collect();
-        let mut lease_to_item: HashMap<_, _> = leases
+        let mut lease_to_item = leases
             .lease_to_item
             .iter()
             .map(|(k, v)| (Cow::Owned(k.clone()), Cow::Owned(v.clone())))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
         let pending_leases = leases.pending_leases.clone();
         let landed_leases = leases.landed_leases.clone();
 
         // Supplement `lease_to_item` from `item.lease_id` so already-reaped leases still resolve
         // to their most recent `QueueItem.id`.
-        let mut best_by_lease: HashMap<&str, (bool, u64, &str)> = HashMap::new();
+        let mut best_by_lease: BTreeMap<&str, (bool, u64, &str)> = BTreeMap::new();
         for item in items {
             if let Some(ref lid) = item.lease_id {
                 if !lease_to_item.contains_key(lid.as_str())
@@ -275,19 +276,20 @@ impl<'a> DepResolver<'a> {
         }
 
         // Merge persisted tombstones (`leases.replacements`) with live `item.replacement_id()`.
-        let mut replacements: HashMap<Cow<'a, str>, Cow<'a, str>> = leases
+        let mut replacements = leases
             .replacements
             .iter()
             .filter(|(k, v)| !k.is_empty() && !v.is_empty() && k != v)
             .map(|(k, v)| (Cow::Owned(k.clone()), Cow::Owned(v.clone())))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
         for item in items {
             if let Some(next) = item.replacement_id() {
-                replacements.insert(Cow::Borrowed(&item.id), Cow::Borrowed(next));
+                replacements.insert(Cow::Borrowed(item.id.as_str()), Cow::Borrowed(next));
             }
         }
 
         Self {
+            items,
             by_id,
             pending_leases,
             landed_leases,
@@ -673,8 +675,8 @@ impl<'a> DepResolver<'a> {
     }
 
     pub fn landed_set(&self, quarantined_in_bisect: Option<&HashSet<String>>) -> HashSet<&'a str> {
-        self.by_id
-            .values()
+        self.items
+            .iter()
             .filter(|i| {
                 matches!(i.state, ItemState::Landed)
                     && !quarantined_in_bisect.is_some_and(|q| q.contains(&i.id))
