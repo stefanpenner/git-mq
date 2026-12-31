@@ -21,7 +21,7 @@ pub use crate::core::ledger_types::{
 use crate::core::ledger_types::{
     apply_queue_delta, build_compact_state_compat, compact_queue_state_landed, compute_queue_delta,
     compute_us_dist, hydrate_queue_state, item_phase_label, merge_external_state_file, push_sample,
-    LandedTombstone,
+    LandedTombstone, KEEP_RECENT_LANDED_FULL,
 };
 use crate::core::state::{ItemState, QueueItem, QueueState};
 use crate::engine::lock::{write_atomic, MqPaths};
@@ -580,9 +580,18 @@ pub fn save_queue_state_locked(
     let _ = before;
     // Always diff against ledger.log's own persisted QueueState (via O(1) tail cache)
     // so external edits loaded from state.json are persisted even when `before == after`.
-    let ledger_prev = load_ledger_image(paths)
-        .ok()
-        .and_then(|img| img.hydrated_queue_state());
+    let ledger_img = load_ledger_image(paths).ok();
+    let full_landed_in_qs = ledger_img
+        .as_ref()
+        .and_then(|img| img.queue_state.as_ref())
+        .map(|q| {
+            q.items
+                .iter()
+                .filter(|i| matches!(i.state, ItemState::Landed))
+                .count()
+        })
+        .unwrap_or(0);
+    let ledger_prev = ledger_img.and_then(|img| img.hydrated_queue_state());
     let (upserted, removed) = compute_queue_delta(ledger_prev.as_ref(), after);
     let wake_ids: Vec<(String, &'static str)> = upserted
         .iter()
@@ -613,7 +622,7 @@ pub fn save_queue_state_locked(
     }
 
     let threshold = effective_compact_threshold(&paths.ledger_log, DEFAULT_COMPACT_THRESHOLD_BYTES);
-    if new_len > threshold {
+    if new_len > threshold || full_landed_in_qs > KEEP_RECENT_LANDED_FULL * 2 {
         let mut img = load_from_log_uncached(&paths.ledger_log, true)?;
         let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
     }
