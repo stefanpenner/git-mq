@@ -356,7 +356,7 @@ pub fn wt_meta(
 
 /// Implicitly renew an active worktree lease when `git mq status` or `git mq sync` runs inside it.
 pub fn auto_renew_if_active(repo: &GitRepo, paths: &MqPaths, cfg: &MqConfig) -> Result<()> {
-    if !paths.leases_dir.exists() {
+    if !paths.leases_dir.exists() && !paths.ledger_log.exists() {
         return Ok(());
     }
     let Some(found) = find_lease_by_worktree(paths, repo.root()) else {

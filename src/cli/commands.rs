@@ -583,6 +583,7 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
     let state = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
     let stats = state.compute_stats();
     let history = metrics::summarize_log(&metrics::repo_metrics_path(&paths.root));
+    let ledger_sre = crate::engine::ledger_io::ledger_golden_signals(paths).ok();
     let mode_total = history.scoped_batches + history.full_batches;
     let scoped_rate = if mode_total > 0 {
         history.scoped_batches as f64 / mode_total as f64
@@ -658,13 +659,28 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
                     "coalesce_hits": history.coalesce_hits,
                     "coalesce_hit_rate": coalesce_hit_rate,
                 },
+                "ledger": ledger_sre,
             }),
         );
         obj.insert("history".into(), serde_json::to_value(&history)?);
     }
+    let ledger_line = match &ledger_sre {
+        Some(l) => format!(
+            "\nLedger      log={}B ({:.0}%)  live_wt={}  tombstones={}  apply_p99={}us  read_p99={}us  torn_tails={}  stale_main={}",
+            l.saturation.log_bytes,
+            l.saturation.log_fill_ratio * 100.0,
+            l.saturation.live_wt_leases,
+            l.saturation.reaped_tombstones,
+            l.latency.apply_us.p99_us,
+            l.latency.read_us.p99_us,
+            l.errors.torn_tails_repaired,
+            l.errors.main_stale_leases,
+        ),
+        None => String::new(),
+    };
     emit(&payload, json, || {
         format!(
-            "Traffic     submitted={}  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr  active={:.1}/hr  overall={:.1}/hr\nLatency     verify: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s | wait: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (gate={} [{:.1}%]  conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nSaturation  queue_depth={} (queued={} testing={})  batch_size={}  consecutive_failures={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}\n{}",
+            "Traffic     submitted={}  landed={}  batches={} (avg {:.1}/batch)  peak_1h={}/hr  active={:.1}/hr  overall={:.1}/hr\nLatency     verify: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s | wait: p50={:.1}s p95={:.1}s p99={:.1}s max={:.1}s\nErrors      fail_rate={:.1}% (gate={} [{:.1}%]  conflict={} [{:.1}%])  bisects={}  fixes={}/{} ({} failed)\nSaturation  queue_depth={} (queued={} testing={})  batch_size={}  consecutive_failures={}\nWorktrees   created={} (stacked={})  pruned={}  archived={}  claims={}\n{}{}",
             stats.total_submitted,
             stats.landed,
             stats.batches_total,
@@ -700,6 +716,7 @@ fn cmd_stats(repo: &GitRepo, paths: &MqPaths, global: bool, json: bool) -> Resul
             history.wt_archived,
             history.claims,
             format_impact_stats_line(&history),
+            ledger_line,
         )
     })?;
     Ok(0)
@@ -1159,6 +1176,15 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, strict: bool, json: bool) -> Resu
     let hook_path = pre_push_hook_path(repo);
     let pre_commit_status = pre_commit_hook_status(repo);
     let pre_commit_path = pre_commit_hook_path(repo);
+    let ledger_sre = crate::engine::ledger_io::ledger_golden_signals(paths).ok();
+    if let Some(ref l) = ledger_sre {
+        if l.errors.torn_tails_repaired > 0 {
+            warnings.push(format!(
+                "ledger.log repaired {} torn tail frame(s) after prior crash",
+                l.errors.torn_tails_repaired
+            ));
+        }
+    }
     let ok = errors.is_empty();
 
     let report = serde_json::json!({
@@ -1197,6 +1223,7 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, strict: bool, json: bool) -> Resu
             "bdlt_target_snapshot": bdlt_target_snapshot.as_ref().map(|p| p.display().to_string()),
             "bdlt_snapshots_count": bdlt_snapshots_count,
         },
+        "ledger": ledger_sre,
         "errors": errors,
         "warnings": warnings,
     });

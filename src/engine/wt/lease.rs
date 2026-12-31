@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::core::scheduler::LeaseDepContext;
 use crate::core::state::QueueItem;
 use crate::engine::git::GitRepo;
-use crate::engine::lock::{write_atomic, MqPaths};
+use crate::engine::ledger_io;
+use crate::engine::lock::MqPaths;
 use crate::engine::wt::{
     LeaseState, WorktreeLease, ARCHIVE_REF_PREFIX, BASE_REF_PREFIX, WT_CARD_PREFIX,
 };
@@ -103,34 +104,22 @@ pub fn load_all_leases_unlocked(paths: &MqPaths) -> Vec<WorktreeLease> {
 }
 
 pub(crate) fn strict_leases(paths: &MqPaths) -> Result<Vec<WorktreeLease>> {
-    let mut leases = Vec::new();
-    if paths.leases_dir.try_exists()? {
-        for entry in fs::read_dir(&paths.leases_dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                let lease: WorktreeLease = serde_json::from_slice(&fs::read(&path)?)?;
-                validate_lease_name(&lease.name)?;
-                if paths.lease_path(&lease.name) != path {
-                    bail!("lease name mismatch at {}", path.display());
-                }
-                leases.push(lease);
-            }
-        }
-    }
-    leases.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(leases)
+    Ok(ledger_io::load_ledger_image(paths)?.all_wt_leases())
 }
 
 pub fn read_lease_unlocked(paths: &MqPaths, name: &str) -> Option<WorktreeLease> {
+    if let Ok(img) = ledger_io::load_ledger_image(paths) {
+        if let Some(found) = img.get_wt_lease(name) {
+            return Some(found);
+        }
+    }
     let p = paths.lease_path(name);
     let raw = fs::read_to_string(p).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 pub(crate) fn save_lease_unlocked(paths: &MqPaths, lease: &WorktreeLease) -> Result<()> {
-    fs::create_dir_all(&paths.leases_dir)?;
-    let bytes = serde_json::to_vec_pretty(lease)?;
-    write_atomic(&paths.lease_path(&lease.name), &bytes)
+    ledger_io::upsert_wt_lease_locked(paths, lease)
 }
 
 pub(super) fn canonicalize_best_effort(p: &Path) -> PathBuf {
@@ -139,7 +128,7 @@ pub(super) fn canonicalize_best_effort(p: &Path) -> PathBuf {
 
 /// Find the non-reaped lease whose worktree path matches `wt_root`, if any.
 pub fn find_lease_by_worktree(paths: &MqPaths, wt_root: &Path) -> Option<WorktreeLease> {
-    if !paths.leases_dir.exists() {
+    if !paths.leases_dir.exists() && !paths.ledger_log.exists() {
         return None;
     }
     let target = canonicalize_best_effort(wt_root);

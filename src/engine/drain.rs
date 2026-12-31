@@ -173,8 +173,13 @@ pub fn drain_once(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> Resul
         let mut phase1_quarantined_items: Vec<FailureDispatch> = Vec::new();
         let mut phase1_cancelled_items: Vec<QueueItem> = Vec::new();
         let phase1 = update_state(paths, repo, &target_branch, &base_sha, cfg.queue.batch_size, |state| {
+            let prev_slow_items: HashSet<String> = state
+                .active_batch
+                .as_ref()
+                .map(|ab| ab.items.iter().cloned().collect())
+                .unwrap_or_default();
             state.active_batch = None;
-            reconcile_queue_refs(repo, &cfg, state)?;
+            reconcile_queue_refs(repo, paths, &cfg, state, &prev_slow_items)?;
             if state.paused {
                 return Ok(Phase1::Paused(state.batch_counter, state.next_action()));
             }
@@ -965,6 +970,7 @@ fn verify_and_land_sub_batch(
             // P0.3 invariant: target branch moved during gate execution, invalidating `verify_plan`
             // (`base_sha` and rebased `head_sha` both change). Abort this push attempt so the outer
             // drain loop fetches the new `base_sha`, rebases, and re-runs verification gates.
+            crate::engine::ledger_io::record_main_stale_lease(paths);
             push_span.finish(false, vec![("git_mq.stale_lease".into(), "true".into())]);
             *stale_lease_hit = true;
             BatchCheck::Aborted
@@ -1475,7 +1481,13 @@ fn quarantine_dep_issues(
     Ok(())
 }
 
-fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) -> Result<()> {
+fn reconcile_queue_refs(
+    repo: &GitRepo,
+    paths: &MqPaths,
+    cfg: &MqConfig,
+    state: &mut QueueState,
+    prev_slow_items: &HashSet<String>,
+) -> Result<()> {
     let prefix = cfg.queue.normalized_ref_prefix();
     let refs = repo.list_refs(&prefix)?;
     let live_ids: HashSet<String> = refs
@@ -1483,11 +1495,21 @@ fn reconcile_queue_refs(repo: &GitRepo, cfg: &MqConfig, state: &mut QueueState) 
         .map(|(ref_name, _)| ref_name.strip_prefix(&prefix).unwrap_or(ref_name).to_string())
         .collect();
 
-    // Recover any items left stuck in `Testing` by a prior SIGKILL'd drain runner.
+    // Recover any items left stuck in `Testing` by a prior SIGKILL'd drain runner,
+    // without clobbering an item currently owned by a live concurrent fast-lane runner.
+    let fast_lane_alive = FastLaneLock::is_held(paths);
+    let mut recovered = 0usize;
     for item in &mut state.items {
         if matches!(item.state, ItemState::Testing) && live_ids.contains(&item.id) {
+            if fast_lane_alive && !prev_slow_items.contains(&item.id) {
+                continue;
+            }
             item.state = ItemState::Queued;
+            recovered += 1;
         }
+    }
+    if recovered > 0 {
+        crate::engine::ledger_io::record_crash_cleanup(paths, "recovered_stale_testing");
     }
 
     let known: HashSet<String> = state.items.iter().map(|i| i.id.clone()).collect();

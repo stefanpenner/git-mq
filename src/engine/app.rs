@@ -113,7 +113,7 @@ fn watch_item_inner(
     let auto_drain = load_trusted_config(repo, None, None, None)
         .map(|(c, _)| c.queue.auto_drain)
         .unwrap_or(false);
-    let mut watcher = DirWatcher::new_dirs(&[&paths.root, &paths.leases_dir]).ok();
+    let mut watcher = DirWatcher::new_dirs(&[&paths.root, &paths.leases_dir, &paths.wake_dir]).ok();
     let poll_fallback = Duration::from_millis(poll_ms.max(25));
     let tick_interval = Duration::from_secs(3);
     let mut last_tick: Option<Instant> = None;

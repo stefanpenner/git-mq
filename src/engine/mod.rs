@@ -9,6 +9,7 @@ pub mod fixer;
 pub mod git;
 pub mod hook;
 pub mod impact;
+pub mod ledger_io;
 pub mod lock;
 pub mod metrics;
 pub mod otel;

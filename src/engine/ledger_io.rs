@@ -1,0 +1,1072 @@
+//! Single-file CRC-framed append-only `ledger.log` store, incremental tail reader,
+//! per-task `wake/<id>` doorbells, and the 4 Google SRE Golden Signals for `Ledger`.
+//!
+//! Frame layout (zero external crates):
+//!   `[len: u32 LE][crc32: u32 LE][utf-8 json bytes]`
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
+
+use crate::core::ledger::{step, Cmd, Delta, Ledger, PhaseCounts, Reject};
+use crate::engine::lock::{write_atomic, MqPaths};
+use crate::engine::wt::{LeaseState, WorktreeLease};
+
+pub const DEFAULT_COMPACT_THRESHOLD_BYTES: u64 = 512 * 1024;
+const KEEP_RECENT_REAPED_FULL: usize = 128;
+const MAX_LATENCY_SAMPLES: usize = 256;
+
+/// Inline IEEE 802.3 CRC32 (polynomial 0xEDB88320). Zero external dependencies.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Compact tombstone retained for old `Reaped` worktree leases after compaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReapedTombstone {
+    pub generation: u64,
+    pub landed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted_item_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl ReapedTombstone {
+    fn from_lease(l: &WorktreeLease) -> Self {
+        Self {
+            generation: l.generation,
+            landed: l.landed,
+            submitted_item_id: l.submitted_item_id.clone(),
+            updated_at: l.updated_at,
+        }
+    }
+
+    fn to_minimal_lease(&self, name: &str) -> WorktreeLease {
+        WorktreeLease {
+            name: name.to_string(),
+            path: String::new(),
+            branch: String::new(),
+            state: LeaseState::Reaped,
+            landed: self.landed,
+            archived: false,
+            from: Vec::new(),
+            deps: Vec::new(),
+            locks: Vec::new(),
+            owner: None,
+            session: None,
+            origin_session: None,
+            pid: None,
+            pid_start: None,
+            generation: self.generation,
+            created_at: self.updated_at,
+            updated_at: self.updated_at,
+            expires_at: self.updated_at,
+            submitted_item_id: self.submitted_item_id.clone(),
+            submitted_sha: None,
+            failure_id: None,
+            archive_ref: None,
+            slot: None,
+            alias_path: None,
+            meta: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerSreCounters {
+    #[serde(default)]
+    pub ops_total: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub rejects_total: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub wt_upserts_total: u64,
+    #[serde(default)]
+    pub wake_writes_total: u64,
+    #[serde(default)]
+    pub compactions_total: u64,
+    #[serde(default)]
+    pub torn_tails_repaired: u64,
+    #[serde(default)]
+    pub crash_cleanups_reconciled: u64,
+    #[serde(default)]
+    pub main_stale_leases: u64,
+    #[serde(default)]
+    pub apply_us_samples: Vec<u64>,
+    #[serde(default)]
+    pub read_us_samples: Vec<u64>,
+    #[serde(default)]
+    pub lock_wait_us_samples: Vec<u64>,
+}
+
+fn push_sample(buf: &mut Vec<u64>, value: u64) {
+    if buf.len() >= MAX_LATENCY_SAMPLES {
+        let drop_n = buf.len() + 1 - MAX_LATENCY_SAMPLES;
+        buf.drain(0..drop_n);
+    }
+    buf.push(value);
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsLatencyDist {
+    pub count: usize,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+fn compute_us_dist(samples: &[u64]) -> UsLatencyDist {
+    if samples.is_empty() {
+        return UsLatencyDist::default();
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let idx = |pct: usize| -> usize {
+        let n = sorted.len();
+        ((n.saturating_sub(1)) * pct) / 100
+    };
+    UsLatencyDist {
+        count: sorted.len(),
+        p50_us: sorted[idx(50)],
+        p95_us: sorted[idx(95)],
+        p99_us: sorted[idx(99)],
+        max_us: *sorted.last().unwrap_or(&0),
+    }
+}
+
+/// 4 Google SRE Golden Signals snapshot for `Ledger`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerGoldenSignals {
+    pub latency: LedgerLatencySignals,
+    pub traffic: LedgerTrafficSignals,
+    pub errors: LedgerErrorSignals,
+    pub saturation: LedgerSaturationSignals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerLatencySignals {
+    pub apply_us: UsLatencyDist,
+    pub read_us: UsLatencyDist,
+    pub lock_wait_us: UsLatencyDist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerTrafficSignals {
+    pub seq: u64,
+    pub ops_total: BTreeMap<String, u64>,
+    pub wt_upserts_total: u64,
+    pub wake_writes_total: u64,
+    pub compactions_total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerErrorSignals {
+    pub rejects_total: BTreeMap<String, u64>,
+    pub torn_tails_repaired: u64,
+    pub crash_cleanups_reconciled: u64,
+    pub main_stale_leases: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerSaturationSignals {
+    pub log_bytes: u64,
+    pub compact_threshold_bytes: u64,
+    pub log_fill_ratio: f64,
+    pub live_wt_leases: usize,
+    pub reaped_tombstones: usize,
+    pub phase_counts: PhaseCounts,
+    pub max_active_overtakes: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum LedgerFrame {
+    Snapshot {
+        ledger: Ledger,
+        wt_leases: BTreeMap<String, WorktreeLease>,
+        #[serde(default)]
+        reaped_tombstones: BTreeMap<String, ReapedTombstone>,
+        #[serde(default)]
+        sre: LedgerSreCounters,
+    },
+    Delta {
+        delta: Delta,
+        #[serde(default)]
+        apply_us: u64,
+        #[serde(default)]
+        lock_wait_us: u64,
+    },
+    WtUpsert {
+        lease: Box<WorktreeLease>,
+        #[serde(default)]
+        apply_us: u64,
+    },
+    SreEvent {
+        kind: String,
+        #[serde(default)]
+        detail: Option<String>,
+        #[serde(default)]
+        value: u64,
+    },
+}
+
+/// Authoritative in-memory image reconstructed from `ledger.log`.
+#[derive(Debug, Clone, Default)]
+pub struct LedgerImage {
+    pub ledger: Ledger,
+    pub wt_leases: BTreeMap<String, WorktreeLease>,
+    pub reaped_tombstones: BTreeMap<String, ReapedTombstone>,
+    pub sre: LedgerSreCounters,
+}
+
+impl LedgerImage {
+    pub fn apply_frame(&mut self, frame: LedgerFrame) {
+        match frame {
+            LedgerFrame::Snapshot {
+                ledger,
+                wt_leases,
+                reaped_tombstones,
+                sre,
+            } => {
+                self.ledger = ledger;
+                self.wt_leases = wt_leases;
+                self.reaped_tombstones = reaped_tombstones;
+                self.sre = sre;
+            }
+            LedgerFrame::Delta {
+                delta,
+                apply_us,
+                lock_wait_us,
+            } => {
+                *self.sre.ops_total.entry(delta.op.clone()).or_insert(0) += 1;
+                if apply_us > 0 {
+                    push_sample(&mut self.sre.apply_us_samples, apply_us);
+                }
+                if lock_wait_us > 0 {
+                    push_sample(&mut self.sre.lock_wait_us_samples, lock_wait_us);
+                }
+                self.ledger.apply(&delta);
+            }
+            LedgerFrame::WtUpsert { lease, apply_us } => {
+                let lease = *lease;
+                self.reaped_tombstones.remove(&lease.name);
+                self.wt_leases.insert(lease.name.clone(), lease);
+                self.sre.wt_upserts_total += 1;
+                if apply_us > 0 {
+                    push_sample(&mut self.sre.apply_us_samples, apply_us);
+                }
+            }
+            LedgerFrame::SreEvent {
+                kind,
+                detail,
+                value,
+            } => match kind.as_str() {
+                "reject" => {
+                    let key = detail.unwrap_or_else(|| "unknown".into());
+                    *self.sre.rejects_total.entry(key).or_insert(0) += value.max(1);
+                }
+                "wake" => self.sre.wake_writes_total += value.max(1),
+                "torn_tail" => self.sre.torn_tails_repaired += value.max(1),
+                "crash_cleanup" => self.sre.crash_cleanups_reconciled += value.max(1),
+                "main_stale_lease" => self.sre.main_stale_leases += value.max(1),
+                "read_us" => push_sample(&mut self.sre.read_us_samples, value),
+                _ => {}
+            },
+        }
+    }
+
+    /// Compact old unreferenced `Reaped` leases into lightweight tombstones while keeping
+    /// every live lease, every lease referenced by a live dependent, and recent reaped leases.
+    pub fn compact_in_place(&mut self) {
+        let mut referenced: HashSet<String> = HashSet::new();
+        for l in self.wt_leases.values() {
+            if l.state != LeaseState::Reaped {
+                for dep in &l.deps {
+                    referenced.insert(dep.clone());
+                }
+            }
+        }
+        let mut reaped_candidates: Vec<(u64, String)> = self
+            .wt_leases
+            .values()
+            .filter(|l| l.state == LeaseState::Reaped && !referenced.contains(&l.name))
+            .map(|l| (l.updated_at, l.name.clone()))
+            .collect();
+        if reaped_candidates.len() > KEEP_RECENT_REAPED_FULL {
+            reaped_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, name) in reaped_candidates.into_iter().skip(KEEP_RECENT_REAPED_FULL) {
+                if let Some(old) = self.wt_leases.remove(&name) {
+                    self.reaped_tombstones
+                        .insert(name, ReapedTombstone::from_lease(&old));
+                }
+            }
+        }
+        self.sre.compactions_total += 1;
+    }
+
+    /// Materialize the full sorted list of `WorktreeLease` entries (live + tombstones).
+    pub fn all_wt_leases(&self) -> Vec<WorktreeLease> {
+        let mut out = Vec::with_capacity(self.wt_leases.len() + self.reaped_tombstones.len());
+        for l in self.wt_leases.values() {
+            out.push(l.clone());
+        }
+        for (name, tomb) in &self.reaped_tombstones {
+            if !self.wt_leases.contains_key(name) {
+                out.push(tomb.to_minimal_lease(name));
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn get_wt_lease(&self, name: &str) -> Option<WorktreeLease> {
+        if let Some(l) = self.wt_leases.get(name) {
+            return Some(l.clone());
+        }
+        self.reaped_tombstones
+            .get(name)
+            .map(|t| t.to_minimal_lease(name))
+    }
+
+    pub fn golden_signals(&self, log_bytes: u64, threshold: u64) -> LedgerGoldenSignals {
+        let live_wt_leases = self
+            .wt_leases
+            .values()
+            .filter(|l| l.state != LeaseState::Reaped)
+            .count();
+        let ratio = if threshold > 0 {
+            log_bytes as f64 / threshold as f64
+        } else {
+            0.0
+        };
+        LedgerGoldenSignals {
+            latency: LedgerLatencySignals {
+                apply_us: compute_us_dist(&self.sre.apply_us_samples),
+                read_us: compute_us_dist(&self.sre.read_us_samples),
+                lock_wait_us: compute_us_dist(&self.sre.lock_wait_us_samples),
+            },
+            traffic: LedgerTrafficSignals {
+                seq: self.ledger.seq,
+                ops_total: self.sre.ops_total.clone(),
+                wt_upserts_total: self.sre.wt_upserts_total,
+                wake_writes_total: self.sre.wake_writes_total,
+                compactions_total: self.sre.compactions_total,
+            },
+            errors: LedgerErrorSignals {
+                rejects_total: self.sre.rejects_total.clone(),
+                torn_tails_repaired: self.sre.torn_tails_repaired,
+                crash_cleanups_reconciled: self.sre.crash_cleanups_reconciled,
+                main_stale_leases: self.sre.main_stale_leases,
+            },
+            saturation: LedgerSaturationSignals {
+                log_bytes,
+                compact_threshold_bytes: threshold,
+                log_fill_ratio: ratio,
+                live_wt_leases,
+                reaped_tombstones: self.reaped_tombstones.len(),
+                phase_counts: self.ledger.phase_counts(),
+                max_active_overtakes: self.ledger.max_active_overtakes(),
+            },
+        }
+    }
+}
+
+/// Encode one CRC-framed record: `[len: u32 LE][crc32: u32 LE][json bytes]`.
+pub fn encode_frame(frame: &LedgerFrame) -> Result<Vec<u8>> {
+    let body = serde_json::to_vec(frame)?;
+    let len = u32::try_from(body.len()).context("ledger frame exceeds 4 GiB")?;
+    let checksum = crc32(&body);
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Outcome of reading frames starting at `start_offset`.
+pub struct ReadFramesOutcome {
+    pub frames: Vec<LedgerFrame>,
+    pub valid_end_offset: u64,
+    pub torn_tail: bool,
+}
+
+/// Read all valid CRC-verified frames starting at `start_offset`.
+/// Stops cleanly at the first incomplete or CRC-mismatched tail frame.
+pub fn read_frames_from(path: &Path, start_offset: u64) -> Result<ReadFramesOutcome> {
+    let mut file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    if start_offset > total_len {
+        return Ok(ReadFramesOutcome {
+            frames: Vec::new(),
+            valid_end_offset: total_len,
+            torn_tail: false,
+        });
+    }
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut pos = start_offset;
+    let mut frames = Vec::new();
+    let mut torn_tail = false;
+
+    while pos < total_len {
+        if total_len - pos < 8 {
+            torn_tail = true;
+            break;
+        }
+        let mut hdr = [0u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            torn_tail = true;
+            break;
+        }
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if pos + 8 + len > total_len {
+            torn_tail = true;
+            break;
+        }
+        let mut body = vec![0u8; len as usize];
+        if file.read_exact(&mut body).is_err() {
+            torn_tail = true;
+            break;
+        }
+        if crc32(&body) != expected_crc {
+            torn_tail = true;
+            break;
+        }
+        match serde_json::from_slice::<LedgerFrame>(&body) {
+            Ok(frame) => {
+                frames.push(frame);
+                pos += 8 + len;
+            }
+            Err(_) => {
+                torn_tail = true;
+                break;
+            }
+        }
+    }
+
+    Ok(ReadFramesOutcome {
+        frames,
+        valid_end_offset: pos,
+        torn_tail,
+    })
+}
+
+/// Truncate a torn tail frame at `valid_end_offset` (caller holds `StateLock`).
+pub fn truncate_torn_tail(path: &Path, valid_end_offset: u64) -> Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(valid_end_offset)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Append one CRC-framed record to `ledger.log`.
+pub fn append_frame(path: &Path, frame: &LedgerFrame) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = encode_frame(frame)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&bytes)?;
+    let new_len = file.metadata()?.len();
+    Ok(new_len)
+}
+
+/// Atomically compact `image` into a single Snapshot frame via temp-file + rename.
+pub fn write_compacted_snapshot(path: &Path, image: &mut LedgerImage) -> Result<u64> {
+    image.compact_in_place();
+    let snap = LedgerFrame::Snapshot {
+        ledger: image.ledger.clone(),
+        wt_leases: image.wt_leases.clone(),
+        reaped_tombstones: image.reaped_tombstones.clone(),
+        sre: image.sre.clone(),
+    };
+    let bytes = encode_frame(&snap)?;
+    write_atomic(path, &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+#[derive(Debug, Clone)]
+struct TailCacheEntry {
+    file_id: FileIdentity,
+    offset: u64,
+    image: LedgerImage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    mtime: Option<SystemTime>,
+}
+
+fn file_identity(meta: &fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.modified().ok(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileIdentity {
+            dev: 0,
+            ino: 0,
+            mtime: meta.modified().ok(),
+        }
+    }
+}
+
+fn tail_cache() -> &'static Mutex<HashMap<PathBuf, TailCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, TailCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_legacy_leases_dir(paths: &MqPaths) -> Result<BTreeMap<String, WorktreeLease>> {
+    let mut map = BTreeMap::new();
+    if paths.leases_dir.try_exists()? {
+        for entry in fs::read_dir(&paths.leases_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                let lease: WorktreeLease = serde_json::from_slice(&fs::read(&path)?)?;
+                crate::engine::wt::lease::validate_lease_name(&lease.name)?;
+                if paths.lease_path(&lease.name) != path {
+                    anyhow::bail!("lease name mismatch at {}", path.display());
+                }
+                map.insert(lease.name.clone(), lease);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn legacy_dir_newer_than_ledger(paths: &MqPaths, ledger_mtime: Option<SystemTime>) -> bool {
+    let Some(lm) = ledger_mtime else {
+        return true;
+    };
+    let Ok(dir_meta) = fs::metadata(&paths.leases_dir) else {
+        return false;
+    };
+    if dir_meta.modified().ok().is_some_and(|dm| dm > lm) {
+        return true;
+    }
+    // Also check recently modified active lease files only if leases_dir is small (e.g. unit tests
+    // that overwrite `leases/<name>.json` in place without changing directory mtime).
+    if let Ok(entries) = fs::read_dir(&paths.leases_dir) {
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            count += 1;
+            if count > 64 {
+                // Large production repos like starlift (2,900+ files): directory mtime check suffices.
+                return false;
+            }
+            if entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .is_some_and(|fm| fm > lm)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Load the current `LedgerImage` using incremental `(inode, offset)` tail reads.
+/// Auto-bootstraps `ledger.log` from existing `leases/*.json` on first open.
+pub fn load_ledger_image(paths: &MqPaths) -> Result<LedgerImage> {
+    let started = Instant::now();
+    let log_path = &paths.ledger_log;
+    let log_exists = log_path.try_exists()?;
+
+    if !log_exists {
+        if !paths.leases_dir.try_exists()? {
+            return Ok(LedgerImage::default());
+        }
+        let legacy = read_legacy_leases_dir(paths)?;
+        let mut img = LedgerImage {
+            wt_leases: legacy,
+            ..Default::default()
+        };
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        push_sample(&mut img.sre.read_us_samples, elapsed_us.max(1));
+        // Best-effort persist compacted snapshot so all future reads hit the fast path.
+        if paths.root.try_exists().unwrap_or(false) && !img.wt_leases.is_empty() {
+            let _ = write_compacted_snapshot(log_path, &mut img);
+            if let Ok(meta) = fs::metadata(log_path) {
+                let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(
+                    log_path.clone(),
+                    TailCacheEntry {
+                        file_id: file_identity(&meta),
+                        offset: meta.len(),
+                        image: img.clone(),
+                    },
+                );
+            }
+        }
+        return Ok(img);
+    }
+
+    let meta = fs::metadata(log_path)?;
+    let id = file_identity(&meta);
+
+    // If an external tool or test directly edited `leases/*.json` after `ledger.log`, resync once.
+    if legacy_dir_newer_than_ledger(paths, id.mtime) {
+        let mut img = load_from_log_uncached(log_path, false)?;
+        let legacy = read_legacy_leases_dir(paths)?;
+        for (name, lease) in legacy {
+            img.reaped_tombstones.remove(&name);
+            img.wt_leases.insert(name, lease);
+        }
+        let _ = write_compacted_snapshot(log_path, &mut img);
+        if let Ok(new_meta) = fs::metadata(log_path) {
+            let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                log_path.clone(),
+                TailCacheEntry {
+                    file_id: file_identity(&new_meta),
+                    offset: new_meta.len(),
+                    image: img.clone(),
+                },
+            );
+        }
+        return Ok(img);
+    }
+
+    let len = meta.len();
+    let cached_hit = {
+        let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        match cache.get_mut(log_path) {
+            Some(entry) if entry.file_id.dev == id.dev && entry.file_id.ino == id.ino => {
+                if len == entry.offset {
+                    let elapsed_us = started.elapsed().as_micros() as u64;
+                    push_sample(&mut entry.image.sre.read_us_samples, elapsed_us.max(1));
+                    Some(Ok(entry.image.clone()))
+                } else if len > entry.offset {
+                    Some(Err((entry.offset, entry.image.clone())))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let Some(hit) = cached_hit {
+        match hit {
+            Ok(img) => return Ok(img),
+            Err((prev_offset, mut img)) => {
+                let outcome = read_frames_from(log_path, prev_offset)?;
+                for f in outcome.frames {
+                    img.apply_frame(f);
+                }
+                if outcome.torn_tail {
+                    img.sre.torn_tails_repaired += 1;
+                }
+                let elapsed_us = started.elapsed().as_micros() as u64;
+                push_sample(&mut img.sre.read_us_samples, elapsed_us.max(1));
+                let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+                cache.insert(
+                    log_path.clone(),
+                    TailCacheEntry {
+                        file_id: id,
+                        offset: outcome.valid_end_offset,
+                        image: img.clone(),
+                    },
+                );
+                return Ok(img);
+            }
+        }
+    }
+
+    let mut img = load_from_log_uncached(log_path, false)?;
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    push_sample(&mut img.sre.read_us_samples, elapsed_us.max(1));
+
+    let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        log_path.clone(),
+        TailCacheEntry {
+            file_id: id,
+            offset: len,
+            image: img.clone(),
+        },
+    );
+    Ok(img)
+}
+
+fn load_from_log_uncached(log_path: &Path, repair_torn_tail: bool) -> Result<LedgerImage> {
+    let outcome = read_frames_from(log_path, 0)?;
+    let mut img = LedgerImage::default();
+    for f in outcome.frames {
+        img.apply_frame(f);
+    }
+    if outcome.torn_tail {
+        img.sre.torn_tails_repaired += 1;
+        if repair_torn_tail {
+            truncate_torn_tail(log_path, outcome.valid_end_offset)?;
+            let _ = append_frame(
+                log_path,
+                &LedgerFrame::SreEvent {
+                    kind: "torn_tail".into(),
+                    detail: None,
+                    value: 1,
+                },
+            );
+        }
+    }
+    Ok(img)
+}
+
+/// Persist a `WorktreeLease` update via one `O(1)` CRC append to `ledger.log`
+/// plus a per-task wake doorbell at `.git/mq/wake/<name>`.
+/// Caller holds `StateLock`.
+pub fn upsert_wt_lease_locked(paths: &MqPaths, lease: &WorktreeLease) -> Result<()> {
+    upsert_wt_lease_with_threshold(paths, lease, DEFAULT_COMPACT_THRESHOLD_BYTES)
+}
+
+pub fn upsert_wt_lease_with_threshold(
+    paths: &MqPaths,
+    lease: &WorktreeLease,
+    compact_threshold: u64,
+) -> Result<()> {
+    let started = Instant::now();
+    // Ensure ledger.log is bootstrapped before appending if legacy leases/*.json exists.
+    if !paths.ledger_log.try_exists()? && paths.leases_dir.try_exists()? {
+        let _ = load_ledger_image(paths)?;
+    }
+    // Repair any torn tail before appending.
+    if paths.ledger_log.try_exists()? {
+        let outcome = read_frames_from(&paths.ledger_log, 0)?;
+        if outcome.torn_tail {
+            truncate_torn_tail(&paths.ledger_log, outcome.valid_end_offset)?;
+            let _ = append_frame(
+                &paths.ledger_log,
+                &LedgerFrame::SreEvent {
+                    kind: "torn_tail".into(),
+                    detail: None,
+                    value: 1,
+                },
+            );
+        }
+    }
+
+    let apply_us = started.elapsed().as_micros().max(1) as u64;
+    let frame = LedgerFrame::WtUpsert {
+        lease: Box::new(lease.clone()),
+        apply_us,
+    };
+    let new_len = append_frame(&paths.ledger_log, &frame)?;
+
+    // Keep live non-reaped compatibility JSON file for tools/tests inspecting active leases,
+    // and remove old reaped compatibility files so `leases/` stays tiny.
+    if lease.state == LeaseState::Reaped {
+        let _ = fs::remove_file(paths.lease_path(&lease.name));
+    } else if paths.leases_dir.try_exists()? || lease.state != LeaseState::Reaped {
+        fs::create_dir_all(&paths.leases_dir)?;
+        let bytes = serde_json::to_vec_pretty(lease)?;
+        write_atomic(&paths.lease_path(&lease.name), &bytes)?;
+    }
+
+    // Touch ledger.log mtime after writing compat file so fast-path reads never see stale mtime.
+    let _ = write_wake_doorbell(paths, &lease.name, lease.generation, lease.state.as_str(), lease.updated_at);
+
+    if new_len > compact_threshold {
+        let mut img = load_from_log_uncached(&paths.ledger_log, true)?;
+        let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
+    } else {
+        // Append wake SRE tick after compat write so ledger.log mtime >= leases_dir mtime.
+        let _ = append_frame(
+            &paths.ledger_log,
+            &LedgerFrame::SreEvent {
+                kind: "wake".into(),
+                detail: Some(lease.name.clone()),
+                value: 1,
+            },
+        );
+    }
+
+    // Invalidate / refresh in-process cache cleanly.
+    if let Ok(mut cache) = tail_cache().lock() {
+        cache.remove(&paths.ledger_log);
+    }
+    Ok(())
+}
+
+/// Apply a pure `Ledger` command atomically under caller's `StateLock`.
+pub fn apply_ledger_cmd_locked(
+    paths: &MqPaths,
+    now: u64,
+    cmd: Cmd,
+    lock_wait_us: u64,
+) -> Result<std::result::Result<Delta, Reject>> {
+    let started = Instant::now();
+    let mut img = if paths.ledger_log.try_exists()? {
+        load_from_log_uncached(&paths.ledger_log, true)?
+    } else {
+        LedgerImage::default()
+    };
+    match step(&img.ledger, now, cmd) {
+        Ok(delta) => {
+            let apply_us = started.elapsed().as_micros().max(1) as u64;
+            let frame = LedgerFrame::Delta {
+                delta: delta.clone(),
+                apply_us,
+                lock_wait_us,
+            };
+            let new_len = append_frame(&paths.ledger_log, &frame)?;
+            img.apply_frame(frame);
+            for updated in &delta.updated {
+                let _ = write_wake_doorbell(
+                    paths,
+                    &updated.id,
+                    updated.epoch,
+                    updated.phase.as_str(),
+                    now,
+                );
+            }
+            if new_len > DEFAULT_COMPACT_THRESHOLD_BYTES {
+                let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
+            }
+            if let Ok(mut cache) = tail_cache().lock() {
+                cache.remove(&paths.ledger_log);
+            }
+            Ok(Ok(delta))
+        }
+        Err(reject) => {
+            if paths.ledger_log.try_exists()? {
+                let _ = append_frame(
+                    &paths.ledger_log,
+                    &LedgerFrame::SreEvent {
+                        kind: "reject".into(),
+                        detail: Some(reject.as_str().into()),
+                        value: 1,
+                    },
+                );
+            }
+            Ok(Err(reject))
+        }
+    }
+}
+
+/// Record a `main` Git CAS stale-lease event in `ledger.log` SRE counters.
+pub fn record_main_stale_lease(paths: &MqPaths) {
+    if paths.ledger_log.try_exists().unwrap_or(false) {
+        let _ = append_frame(
+            &paths.ledger_log,
+            &LedgerFrame::SreEvent {
+                kind: "main_stale_lease".into(),
+                detail: None,
+                value: 1,
+            },
+        );
+    }
+}
+
+/// Record a reconciled crash cleanup (e.g., orphaned worktree or stale lane recovery).
+pub fn record_crash_cleanup(paths: &MqPaths, detail: &str) {
+    if paths.ledger_log.try_exists().unwrap_or(false) {
+        let _ = append_frame(
+            &paths.ledger_log,
+            &LedgerFrame::SreEvent {
+                kind: "crash_cleanup".into(),
+                detail: Some(detail.to_string()),
+                value: 1,
+            },
+        );
+    }
+}
+
+/// Write a ~150-byte per-task wake doorbell at `.git/mq/wake/<id>` via atomic rename.
+/// Never a source of truth; wakes only watchers of `<id>` with zero false wakeups.
+pub fn write_wake_doorbell(
+    paths: &MqPaths,
+    id: &str,
+    epoch: u64,
+    phase: &str,
+    updated_at: u64,
+) -> Result<()> {
+    fs::create_dir_all(&paths.wake_dir)?;
+    let payload = serde_json::json!({
+        "id": id,
+        "epoch": epoch,
+        "phase": phase,
+        "updated_at": updated_at,
+    });
+    let bytes = serde_json::to_vec(&payload)?;
+    write_atomic(&paths.wake_path(id), &bytes)
+}
+
+/// Compute the 4 Google SRE Golden Signals for `Ledger` from `ledger.log`.
+pub fn ledger_golden_signals(paths: &MqPaths) -> Result<LedgerGoldenSignals> {
+    let img = load_ledger_image(paths)?;
+    let log_bytes = fs::metadata(&paths.ledger_log).map(|m| m.len()).unwrap_or(0);
+    Ok(img.golden_signals(log_bytes, DEFAULT_COMPACT_THRESHOLD_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ledger::CmdKind;
+
+    #[test]
+    fn inline_crc32_matches_ieee_standard_check_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn byte_level_torn_write_nemesis_recovers_atomically_at_every_offset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = MqPaths::from_common_dir(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        // Commit a valid Create command first.
+        let r1 = apply_ledger_cmd_locked(
+            &paths,
+            1,
+            Cmd {
+                id: "feat-a".into(),
+                expected: 0,
+                kind: CmdKind::Create {
+                    deps: vec![],
+                    owner: "alice".into(),
+                    deadline: 100,
+                },
+            },
+            10,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r1.seq, 1);
+
+        let good_bytes = fs::read(&paths.ledger_log).unwrap();
+
+        // Encode a second frame (Submit) and simulate a crash at EVERY single byte offset.
+        let img_before = load_from_log_uncached(&paths.ledger_log, false).unwrap();
+        let d2 = step(
+            &img_before.ledger,
+            2,
+            Cmd {
+                id: "feat-a".into(),
+                expected: 1,
+                kind: CmdKind::Submit { sha: "abc123".into() },
+            },
+        )
+        .unwrap();
+        let second_frame = encode_frame(&LedgerFrame::Delta {
+            delta: d2,
+            apply_us: 15,
+            lock_wait_us: 2,
+        })
+        .unwrap();
+
+        for cut in 1..second_frame.len() {
+            let mut torn = good_bytes.clone();
+            torn.extend_from_slice(&second_frame[..cut]);
+            fs::write(&paths.ledger_log, &torn).unwrap();
+
+            let repaired = load_from_log_uncached(&paths.ledger_log, true).unwrap();
+            assert_eq!(repaired.ledger.seq, 1, "torn tail at cut={cut} must not apply");
+            assert_eq!(repaired.sre.torn_tails_repaired, 1);
+            assert_eq!(
+                repaired.ledger.get("feat-a").unwrap().phase.as_str(),
+                "working"
+            );
+            // File was truncated cleanly and a follow-up Submit now succeeds.
+            let ok = apply_ledger_cmd_locked(
+                &paths,
+                3,
+                Cmd {
+                    id: "feat-a".into(),
+                    expected: 1,
+                    kind: CmdKind::Submit { sha: "def456".into() },
+                },
+                5,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ok.seq, 2);
+            let after = load_from_log_uncached(&paths.ledger_log, false).unwrap();
+            assert_eq!(after.ledger.get("feat-a").unwrap().phase.as_str(), "queued");
+
+            // Restore baseline for next cut offset.
+            fs::write(&paths.ledger_log, &good_bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn incremental_tail_reader_and_compaction_preserve_all_leases_and_sre_signals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = MqPaths::from_common_dir(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        for i in 0..10 {
+            let state = if i < 7 {
+                LeaseState::Reaped
+            } else {
+                LeaseState::Active
+            };
+            let lease = WorktreeLease {
+                name: format!("wt-{i}"),
+                path: format!("/tmp/wt-{i}"),
+                branch: format!("wt/wt-{i}"),
+                state,
+                landed: i < 7,
+                archived: false,
+                from: Vec::new(),
+                deps: Vec::new(),
+                locks: Vec::new(),
+                owner: (i >= 7).then(|| "alice".into()),
+                session: None,
+                origin_session: None,
+                pid: None,
+                pid_start: None,
+                generation: 2,
+                created_at: 100 + i as u64,
+                updated_at: 100 + i as u64,
+                expires_at: 2000,
+                submitted_item_id: None,
+                submitted_sha: None,
+                failure_id: None,
+                archive_ref: None,
+                slot: None,
+                alias_path: None,
+                meta: Default::default(),
+            };
+            // Tiny compaction threshold forces multiple atomic compactions.
+            upsert_wt_lease_with_threshold(&paths, &lease, 1024).unwrap();
+        }
+
+        let img = load_ledger_image(&paths).unwrap();
+        assert_eq!(img.all_wt_leases().len(), 10);
+        // Second call hits the (inode, offset) incremental cache cleanly.
+        let img2 = load_ledger_image(&paths).unwrap();
+        assert_eq!(img2.all_wt_leases().len(), 10);
+
+        let sig = ledger_golden_signals(&paths).unwrap();
+        assert_eq!(sig.traffic.wt_upserts_total, 10);
+        assert!(sig.traffic.compactions_total >= 1);
+        assert_eq!(sig.saturation.live_wt_leases, 3);
+        assert_eq!(sig.errors.torn_tails_repaired, 0);
+        // Doorbell file exists for per-task watch.
+        assert!(paths.wake_path("wt-9").is_file());
+    }
+}

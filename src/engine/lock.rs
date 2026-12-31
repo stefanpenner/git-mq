@@ -31,6 +31,8 @@ pub struct MqPaths {
     pub current_log: PathBuf,
     pub failures_dir: PathBuf,
     pub leases_dir: PathBuf,
+    pub ledger_log: PathBuf,
+    pub wake_dir: PathBuf,
     pub snapshots_dir: PathBuf,
     pub local_blob_dir: PathBuf,
     /// Unified `SKY5` + `SKR1` cache root: `<git-common-dir>/mq/cache`.
@@ -44,6 +46,8 @@ impl MqPaths {
         let logs_dir = root.join("logs");
         let failures_dir = root.join("failures");
         let leases_dir = root.join("leases");
+        let ledger_log = root.join("ledger.log");
+        let wake_dir = root.join("wake");
         let snapshots_dir = root.join("snapshots");
         let local_blob_dir = root.join("local-blob");
         let cache_dir = root.join("cache");
@@ -62,6 +66,8 @@ impl MqPaths {
             logs_dir,
             failures_dir,
             leases_dir,
+            ledger_log,
+            wake_dir,
             snapshots_dir,
             local_blob_dir,
             cache_dir,
@@ -186,6 +192,20 @@ impl MqPaths {
 
     pub fn lease_path(&self, name: &str) -> PathBuf {
         self.leases_dir.join(format!("{name}.json"))
+    }
+
+    pub fn wake_path(&self, id: &str) -> PathBuf {
+        let safe: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.wake_dir.join(safe)
     }
 
     /// Target-branch-scoped shared analysis-cache base directory:
