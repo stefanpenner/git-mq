@@ -1,0 +1,306 @@
+//! Pure sans-IO serialization, `QueueDelta`, CRC32, and SRE Golden Signals helpers for `Ledger`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::core::ledger::PhaseCounts;
+use crate::core::state::{ActiveBatch, BisectNode, FailureReceipt, ItemState, QueueItem, QueueState};
+
+pub const COMPAT_RECENT_LANDED_LIMIT: usize = 32;
+pub const MAX_LATENCY_SAMPLES: usize = 256;
+
+/// Inline IEEE 802.3 CRC32 (polynomial 0xEDB88320). Zero external dependencies.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerSreCounters {
+    #[serde(default)]
+    pub ops_total: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub rejects_total: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub wt_upserts_total: u64,
+    #[serde(default)]
+    pub wake_writes_total: u64,
+    #[serde(default)]
+    pub compactions_total: u64,
+    #[serde(default)]
+    pub torn_tails_repaired: u64,
+    #[serde(default)]
+    pub crash_cleanups_reconciled: u64,
+    #[serde(default)]
+    pub main_stale_leases: u64,
+    #[serde(default)]
+    pub apply_us_samples: Vec<u64>,
+    #[serde(default)]
+    pub read_us_samples: Vec<u64>,
+    #[serde(default)]
+    pub lock_wait_us_samples: Vec<u64>,
+}
+
+pub fn push_sample(buf: &mut Vec<u64>, value: u64) {
+    if buf.len() >= MAX_LATENCY_SAMPLES {
+        let drop_n = buf.len() + 1 - MAX_LATENCY_SAMPLES;
+        buf.drain(0..drop_n);
+    }
+    buf.push(value);
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsLatencyDist {
+    pub count: usize,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+    pub max_us: u64,
+}
+
+pub fn compute_us_dist(samples: &[u64]) -> UsLatencyDist {
+    if samples.is_empty() {
+        return UsLatencyDist::default();
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let idx = |pct: usize| -> usize {
+        let n = sorted.len();
+        ((n.saturating_sub(1)) * pct) / 100
+    };
+    UsLatencyDist {
+        count: sorted.len(),
+        p50_us: sorted[idx(50)],
+        p95_us: sorted[idx(95)],
+        p99_us: sorted[idx(99)],
+        max_us: *sorted.last().unwrap_or(&0),
+    }
+}
+
+/// 4 Google SRE Golden Signals snapshot for `Ledger`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerGoldenSignals {
+    pub latency: LedgerLatencySignals,
+    pub traffic: LedgerTrafficSignals,
+    pub errors: LedgerErrorSignals,
+    pub saturation: LedgerSaturationSignals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerLatencySignals {
+    pub apply_us: UsLatencyDist,
+    pub read_us: UsLatencyDist,
+    pub lock_wait_us: UsLatencyDist,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerTrafficSignals {
+    pub seq: u64,
+    pub ops_total: BTreeMap<String, u64>,
+    pub wt_upserts_total: u64,
+    pub wake_writes_total: u64,
+    pub compactions_total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerErrorSignals {
+    pub rejects_total: BTreeMap<String, u64>,
+    pub torn_tails_repaired: u64,
+    pub crash_cleanups_reconciled: u64,
+    pub main_stale_leases: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerSaturationSignals {
+    pub log_bytes: u64,
+    pub compact_threshold_bytes: u64,
+    pub log_fill_ratio: f64,
+    pub live_wt_leases: usize,
+    pub reaped_tombstones: usize,
+    pub phase_counts: PhaseCounts,
+    pub max_active_overtakes: u8,
+}
+
+/// Non-item scalar/header fields of `QueueState` included in `O(1)` `QueueDelta` frames.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueHeader {
+    pub repo_name: String,
+    pub target_branch: String,
+    pub target_sha: String,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_pid: Option<u32>,
+    pub batch_counter: u64,
+    pub consecutive_failures: u32,
+    pub effective_batch_size: usize,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_batch: Option<ActiveBatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_bisect_tree: Option<BisectNode>,
+    #[serde(default)]
+    pub lifetime_quarantined: u64,
+    #[serde(default)]
+    pub lifetime_conflicts: u64,
+    #[serde(default)]
+    pub lifetime_gate_failures: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replacements: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_receipts: Vec<FailureReceipt>,
+}
+
+impl QueueHeader {
+    pub fn from_state(s: &QueueState) -> Self {
+        Self {
+            repo_name: s.repo_name.clone(),
+            target_branch: s.target_branch.clone(),
+            target_sha: s.target_sha.clone(),
+            paused: s.paused,
+            daemon_pid: s.daemon_pid,
+            batch_counter: s.batch_counter,
+            consecutive_failures: s.consecutive_failures,
+            effective_batch_size: s.effective_batch_size,
+            updated_at: s.updated_at,
+            active_batch: s.active_batch.clone(),
+            last_bisect_tree: s.last_bisect_tree.clone(),
+            lifetime_quarantined: s.lifetime_quarantined,
+            lifetime_conflicts: s.lifetime_conflicts,
+            lifetime_gate_failures: s.lifetime_gate_failures,
+            replacements: s.replacements.clone(),
+            failure_receipts: s.failure_receipts.clone(),
+        }
+    }
+
+    pub fn apply_to(&self, s: &mut QueueState) {
+        s.repo_name = self.repo_name.clone();
+        s.target_branch = self.target_branch.clone();
+        s.target_sha = self.target_sha.clone();
+        s.paused = self.paused;
+        s.daemon_pid = self.daemon_pid;
+        s.batch_counter = self.batch_counter;
+        s.consecutive_failures = self.consecutive_failures;
+        s.effective_batch_size = self.effective_batch_size;
+        s.updated_at = self.updated_at;
+        s.active_batch = self.active_batch.clone();
+        s.last_bisect_tree = self.last_bisect_tree.clone();
+        s.lifetime_quarantined = self.lifetime_quarantined;
+        s.lifetime_conflicts = self.lifetime_conflicts;
+        s.lifetime_gate_failures = self.lifetime_gate_failures;
+        s.replacements = self.replacements.clone();
+        s.failure_receipts = self.failure_receipts.clone();
+    }
+}
+
+pub fn apply_queue_delta(
+    qs: &mut QueueState,
+    header: &QueueHeader,
+    upserted: Vec<QueueItem>,
+    removed: &[String],
+) {
+    header.apply_to(qs);
+    if !removed.is_empty() {
+        let rm: HashSet<&str> = removed.iter().map(String::as_str).collect();
+        qs.items.retain(|it| !rm.contains(it.id.as_str()));
+    }
+    if !upserted.is_empty() {
+        let mut idx: HashMap<String, usize> = qs
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.id.clone(), i))
+            .collect();
+        for item in upserted {
+            if let Some(&pos) = idx.get(&item.id) {
+                qs.items[pos] = item;
+            } else {
+                let pos = qs.items.len();
+                idx.insert(item.id.clone(), pos);
+                qs.items.push(item);
+            }
+        }
+    }
+}
+
+pub fn compute_queue_delta(
+    before: Option<&QueueState>,
+    after: &QueueState,
+) -> (Vec<QueueItem>, Vec<String>) {
+    let Some(prev) = before else {
+        return (after.items.clone(), Vec::new());
+    };
+    let prev_map: HashMap<&str, &QueueItem> =
+        prev.items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let after_ids: HashSet<&str> = after.items.iter().map(|i| i.id.as_str()).collect();
+    let mut upserted = Vec::new();
+    for item in &after.items {
+        if prev_map.get(item.id.as_str()) != Some(&item) {
+            upserted.push(item.clone());
+        }
+    }
+    let removed: Vec<String> = prev
+        .items
+        .iter()
+        .filter(|i| !after_ids.contains(i.id.as_str()))
+        .map(|i| i.id.clone())
+        .collect();
+    (upserted, removed)
+}
+
+/// Build a compact compatibility projection of `QueueState` for `state.json`
+/// (all active non-landed items + the most recent `COMPAT_RECENT_LANDED_LIMIT` landed items).
+pub fn build_compact_state_compat(state: &QueueState) -> QueueState {
+    let mut active = Vec::new();
+    let mut landed = Vec::new();
+    for item in &state.items {
+        if matches!(item.state, ItemState::Landed) {
+            landed.push(item.clone());
+        } else {
+            active.push(item.clone());
+        }
+    }
+    if landed.len() > COMPAT_RECENT_LANDED_LIMIT {
+        let keep_from = landed.len() - COMPAT_RECENT_LANDED_LIMIT;
+        landed.drain(0..keep_from);
+    }
+    let mut items = landed;
+    items.extend(active);
+    let mut out = state.clone();
+    out.items = items;
+    out
+}
+
+pub fn merge_external_state_file(base: Option<QueueState>, ext: QueueState) -> QueueState {
+    let Some(mut prev) = base else {
+        return ext;
+    };
+    let ext_ids: HashSet<String> = ext.items.iter().map(|i| i.id.clone()).collect();
+    let mut preserved_landed: Vec<QueueItem> = prev
+        .items
+        .drain(..)
+        .filter(|i| matches!(i.state, ItemState::Landed) && !ext_ids.contains(&i.id))
+        .collect();
+    let mut merged = ext;
+    if !preserved_landed.is_empty() {
+        preserved_landed.extend(merged.items);
+        merged.items = preserved_landed;
+    }
+    merged
+}
+
+pub fn item_phase_label(state: &ItemState) -> &'static str {
+    match state {
+        ItemState::Queued => "queued",
+        ItemState::Testing => "testing",
+        ItemState::Landed => "landed",
+        ItemState::Quarantined(r) if r.is_cancellation() => "cancelled",
+        ItemState::Quarantined(_) => "failed",
+    }
+}

@@ -5,8 +5,10 @@ use std::io::Write;
 use crate::core::failure::FailureReport;
 use crate::core::state::{EventRecord, QueueState};
 use crate::engine::git::GitRepo;
-use crate::engine::lock::{write_atomic, MqPaths, StateLock};
+use crate::engine::ledger_io;
+use crate::engine::lock::{MqPaths, StateLock};
 use crate::engine::metrics::now_unix;
+use std::time::Instant;
 
 /// Load `state.json` from `<git-common-dir>/mq/state.json` or initialize a clean default.
 pub fn load_state(
@@ -26,8 +28,7 @@ pub(crate) fn strict_state(
     target_sha: &str,
     default_batch_size: usize,
 ) -> Result<QueueState> {
-    if paths.state_file.try_exists()? {
-        let mut s: QueueState = serde_json::from_slice(&fs::read(&paths.state_file)?)?;
+    if let Some(mut s) = ledger_io::load_queue_state(paths)? {
         s.repo_name = repo.repo_name();
         if !target_branch.is_empty() {
             s.target_branch = target_branch.to_string();
@@ -63,14 +64,12 @@ pub(crate) fn strict_state(
     })
 }
 
-/// Atomically persist `state.json`.
+/// Atomically persist `QueueState` into `ledger.log` (with compact `state.json` mirror).
 pub fn save_state(paths: &MqPaths, state: &QueueState) -> Result<()> {
-    paths.ensure_dirs()?;
-    let bytes = serde_json::to_vec_pretty(state)?;
-    write_atomic(&paths.state_file, &bytes)
+    ledger_io::save_queue_state_locked(paths, None, state, 0)
 }
 
-/// Perform an atomic, `StateLock`-serialized read-modify-write on `state.json`.
+/// Perform an atomic, `StateLock`-serialized read-modify-write on `QueueState` via `ledger.log`.
 /// Never blocks on `DrainLock`; always syncs canonical `repo_name` and `paused` sentinel.
 pub fn update_state<F, R>(
     paths: &MqPaths,
@@ -83,10 +82,10 @@ pub fn update_state<F, R>(
 where
     F: FnOnce(&mut QueueState) -> Result<R>,
 {
-    let (_state_lock, mut state) =
+    let (_state_lock, before, mut state, lock_wait_us) =
         begin_update(paths, repo, target_branch, target_sha, default_batch_size)?;
     let result = mutate(&mut state)?;
-    finish_update(paths, repo, &mut state).map(|()| result)
+    finish_update(paths, repo, Some(&before), &mut state, lock_wait_us).map(|()| result)
 }
 
 fn begin_update(
@@ -95,32 +94,44 @@ fn begin_update(
     target_branch: &str,
     target_sha: &str,
     default_batch_size: usize,
-) -> Result<(StateLock, QueueState)> {
+) -> Result<(StateLock, QueueState, QueueState, u64)> {
+    let lock_started = Instant::now();
     let lock = StateLock::acquire_blocking(paths)?;
+    let lock_wait_us = lock_started.elapsed().as_micros().max(1) as u64;
     let state = strict_state(paths, repo, target_branch, target_sha, default_batch_size)?;
-    Ok((lock, state))
+    let before = state.clone();
+    Ok((lock, before, state, lock_wait_us))
 }
 
-fn finish_update(paths: &MqPaths, repo: &GitRepo, state: &mut QueueState) -> Result<()> {
+fn finish_update(
+    paths: &MqPaths,
+    repo: &GitRepo,
+    before: Option<&QueueState>,
+    state: &mut QueueState,
+    lock_wait_us: u64,
+) -> Result<()> {
     state.prune_cancelled_items(|id| crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some());
     state.repo_name = repo.repo_name();
     state.paused = paths.is_paused();
     state.updated_at = now_unix();
-    save_state(paths, state)
+    ledger_io::save_queue_state_locked(paths, before, state, lock_wait_us)
 }
 
-/// Atomically toggle the queue paused sentinel and sync `state.json` under `StateLock`.
+/// Atomically toggle the queue paused sentinel and sync `QueueState` under `StateLock`.
 pub fn set_queue_paused(repo: &GitRepo, paths: &MqPaths, paused: bool) -> Result<QueueState> {
+    let lock_started = Instant::now();
     let _state_lock = StateLock::acquire_blocking(paths)?;
+    let lock_wait_us = lock_started.elapsed().as_micros().max(1) as u64;
     paths.set_paused(paused)?;
     let mut state = strict_state(paths, repo, "", "", 4)?;
+    let before = state.clone();
     state.prune_cancelled_items(|id| {
         crate::engine::fixer::active_watcher_pid(&paths.root, id).is_some()
     });
     state.paused = paused;
     state.repo_name = repo.repo_name();
     state.updated_at = now_unix();
-    save_state(paths, &state)?;
+    ledger_io::save_queue_state_locked(paths, Some(&before), &state, lock_wait_us)?;
     Ok(state)
 }
 

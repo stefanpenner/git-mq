@@ -37,6 +37,7 @@ pub(super) fn state_fingerprint(paths: &MqPaths, repo: &GitRepo) -> u64 {
 
     let mut h = DefaultHasher::new();
     let probe = [
+        paths.ledger_log.as_path(),
         paths.state_file.as_path(),
         paths.events_file.as_path(),
         paths.paused_file.as_path(),

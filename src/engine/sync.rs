@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::core::state::{ItemState, QueueState};
+use crate::core::state::ItemState;
 use crate::engine::config::{load_trusted_config, load_trusted_target_config};
 use crate::engine::dir_watch::{DirWatcher, WaitOutcome};
 use crate::engine::drain::{drain_once, effective_queue_remote, DrainOptions};
@@ -240,6 +240,7 @@ pub(crate) fn idle_fingerprint(
     let packed_refs = common_dir.join("packed-refs");
 
     for p in [
+        paths.ledger_log.as_path(),
         paths.state_file.as_path(),
         paths.paused_file.as_path(),
         paths.leases_dir.as_path(),
@@ -253,12 +254,9 @@ pub(crate) fn idle_fingerprint(
     h.finish()
 }
 
-/// Fast local check (zero `git` subprocesses) for whether `state.json` has no queued or testing items.
+/// Fast local check (zero `git` subprocesses) for whether `Ledger` has no queued or testing items.
 pub(crate) fn queue_is_idle(paths: &MqPaths) -> bool {
-    let Ok(bytes) = std::fs::read(&paths.state_file) else {
-        return false;
-    };
-    let Ok(state) = serde_json::from_slice::<QueueState>(&bytes) else {
+    let Ok(Some(state)) = crate::engine::ledger_io::load_queue_state(paths) else {
         return false;
     };
     state.active_batch.is_none()
@@ -271,7 +269,7 @@ pub(crate) fn queue_is_idle(paths: &MqPaths) -> bool {
 /// Returns `true` if any active worktree lease is expired, within `margin_secs` of expiry,
 /// or has a dead worker PID.
 pub(crate) fn has_lease_near_expiry(paths: &MqPaths, now: u64, margin_secs: u64) -> bool {
-    if !paths.leases_dir.exists() {
+    if !paths.leases_dir.exists() && !paths.ledger_log.exists() {
         return false;
     }
     let cutoff = now.saturating_add(margin_secs);
@@ -299,7 +297,7 @@ fn next_idle_timeout(
         return poll;
     }
     let mut timeout = IDLE_FALLBACK_TIMEOUT;
-    if paths.leases_dir.exists() {
+    if paths.leases_dir.exists() || paths.ledger_log.exists() {
         for lease in wt::load_all_leases_unlocked(paths) {
             if lease.state == wt::LeaseState::Active {
                 if lease.expires_at <= now || lease.worker_dead() {
