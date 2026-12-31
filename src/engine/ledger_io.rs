@@ -596,7 +596,7 @@ pub fn save_queue_state_locked(
     let compat_crc = crc32(&compat_bytes);
     write_atomic(&paths.state_file, &compat_bytes)?;
 
-    let header = QueueHeader::from_state(after);
+    let header = QueueHeader::from_state_diff(ledger_prev.as_ref(), after);
     let apply_us = started.elapsed().as_micros().max(1) as u64;
     let frame = LedgerFrame::QueueDelta {
         header: Box::new(header),

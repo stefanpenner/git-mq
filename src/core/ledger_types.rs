@@ -278,14 +278,22 @@ pub struct QueueHeader {
     pub lifetime_conflicts: u64,
     #[serde(default)]
     pub lifetime_gate_failures: u64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub replacements: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failure_receipts: Vec<FailureReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacements: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_receipts: Option<Vec<FailureReceipt>>,
 }
 
 impl QueueHeader {
-    pub fn from_state(s: &QueueState) -> Self {
+    pub fn from_state_diff(prev: Option<&QueueState>, s: &QueueState) -> Self {
+        let replacements = match prev {
+            Some(p) if p.replacements == s.replacements => None,
+            _ => Some(s.replacements.clone()),
+        };
+        let failure_receipts = match prev {
+            Some(p) if p.failure_receipts == s.failure_receipts => None,
+            _ => Some(s.failure_receipts.clone()),
+        };
         Self {
             repo_name: s.repo_name.clone(),
             target_branch: s.target_branch.clone(),
@@ -301,8 +309,8 @@ impl QueueHeader {
             lifetime_quarantined: s.lifetime_quarantined,
             lifetime_conflicts: s.lifetime_conflicts,
             lifetime_gate_failures: s.lifetime_gate_failures,
-            replacements: s.replacements.clone(),
-            failure_receipts: s.failure_receipts.clone(),
+            replacements,
+            failure_receipts,
         }
     }
 
@@ -321,8 +329,12 @@ impl QueueHeader {
         s.lifetime_quarantined = self.lifetime_quarantined;
         s.lifetime_conflicts = self.lifetime_conflicts;
         s.lifetime_gate_failures = self.lifetime_gate_failures;
-        s.replacements = self.replacements.clone();
-        s.failure_receipts = self.failure_receipts.clone();
+        if let Some(ref reps) = self.replacements {
+            s.replacements = reps.clone();
+        }
+        if let Some(ref recs) = self.failure_receipts {
+            s.failure_receipts = recs.clone();
+        }
     }
 }
 
