@@ -7,7 +7,134 @@ use crate::core::ledger::PhaseCounts;
 use crate::core::state::{ActiveBatch, BisectNode, FailureReceipt, ItemState, QueueItem, QueueState};
 
 pub const COMPAT_RECENT_LANDED_LIMIT: usize = 32;
+pub const KEEP_RECENT_LANDED_FULL: usize = 64;
 pub const MAX_LATENCY_SAMPLES: usize = 256;
+
+/// Compact tombstone for historical `Landed` `QueueItem`s (> `KEEP_RECENT_LANDED_FULL` old).
+/// Preserves every field read by `compute_stats()`, `DepResolver`, `watch`, and `git mq who`
+/// in ~110 bytes instead of ~820 bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LandedTombstone {
+    #[serde(rename = "i")]
+    pub id: String,
+    #[serde(rename = "s")]
+    pub sha: String,
+    #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
+    pub landed_sha: Option<String>,
+    #[serde(rename = "t")]
+    pub submitted_at: u64,
+    #[serde(rename = "f", default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(rename = "v", default, skip_serializing_if = "Option::is_none")]
+    pub verify_secs: Option<f64>,
+    #[serde(rename = "w", default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(rename = "g", default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(rename = "o", default, skip_serializing_if = "Option::is_none")]
+    pub origin_session: Option<String>,
+}
+
+impl LandedTombstone {
+    pub fn from_item(it: &QueueItem) -> Self {
+        Self {
+            id: it.id.clone(),
+            sha: it.sha.clone(),
+            landed_sha: it.landed_sha.clone(),
+            submitted_at: it.submitted_at,
+            finished_at: it.finished_at,
+            verify_secs: it.verify_secs,
+            lease_id: it.lease_id.clone(),
+            group: it.group.clone(),
+            origin_session: it.origin_session.clone(),
+        }
+    }
+
+    pub fn to_item(&self) -> QueueItem {
+        QueueItem {
+            id: self.id.clone(),
+            slug: String::new(),
+            sha: self.sha.clone(),
+            branch: String::new(),
+            ref_name: String::new(),
+            priority: crate::core::state::Priority::Normal,
+            after: Vec::new(),
+            submitted_at: self.submitted_at,
+            state: ItemState::Landed,
+            landed_sha: self.landed_sha.clone(),
+            finished_at: self.finished_at,
+            verify_secs: self.verify_secs,
+            failure_summary: None,
+            repro_cmd: None,
+            submitted_by: None,
+            session: None,
+            base_sha: None,
+            lease_id: self.lease_id.clone(),
+            group: self.group.clone(),
+            origin_session: self.origin_session.clone(),
+            lease_generation: None,
+            dispatch_until: None,
+            task_id: None,
+            title: None,
+            impact: None,
+            owner: None,
+            owner_expires_at: None,
+            owner_transfers: 0,
+            replaced_by: None,
+            traceparent: None,
+        }
+    }
+}
+
+/// Split old `Landed` items out of `QueueState` into compact [`LandedTombstone`]s while
+/// keeping all active items and the most recent `KEEP_RECENT_LANDED_FULL` landed items verbatim.
+pub fn compact_queue_state_landed(
+    qs: &mut QueueState,
+    tombstones: &mut Vec<LandedTombstone>,
+) {
+    let mut landed_indices: Vec<usize> = qs
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| matches!(it.state, ItemState::Landed))
+        .map(|(idx, _)| idx)
+        .collect();
+    if landed_indices.len() <= KEEP_RECENT_LANDED_FULL {
+        return;
+    }
+    let compact_n = landed_indices.len() - KEEP_RECENT_LANDED_FULL;
+    let to_compact: HashSet<usize> = landed_indices.drain(0..compact_n).collect();
+    let existing_ids: HashSet<String> = tombstones.iter().map(|t| t.id.clone()).collect();
+    let mut kept = Vec::with_capacity(qs.items.len() - to_compact.len());
+    for (idx, item) in qs.items.drain(..).enumerate() {
+        if to_compact.contains(&idx) {
+            if !existing_ids.contains(&item.id) {
+                tombstones.push(LandedTombstone::from_item(&item));
+            }
+        } else {
+            kept.push(item);
+        }
+    }
+    qs.items = kept;
+}
+
+/// Materialize a complete `QueueState` by prepending `landed_tombstones` ahead of `qs.items`.
+pub fn hydrate_queue_state(qs: &QueueState, tombstones: &[LandedTombstone]) -> QueueState {
+    if tombstones.is_empty() {
+        return qs.clone();
+    }
+    let live_ids: HashSet<&str> = qs.items.iter().map(|i| i.id.as_str()).collect();
+    let mut items = Vec::with_capacity(tombstones.len() + qs.items.len());
+    for tomb in tombstones {
+        if !live_ids.contains(tomb.id.as_str()) {
+            items.push(tomb.to_item());
+        }
+    }
+    items.extend(qs.items.iter().cloned());
+    let mut out = qs.clone();
+    out.items = items;
+    out
+}
 
 /// Inline IEEE 802.3 CRC32 (polynomial 0xEDB88320). Zero external dependencies.
 pub fn crc32(bytes: &[u8]) -> u32 {
