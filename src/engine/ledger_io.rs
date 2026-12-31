@@ -742,6 +742,24 @@ pub fn upsert_wt_lease_locked(paths: &MqPaths, lease: &WorktreeLease) -> Result<
     upsert_wt_lease_with_threshold(paths, lease, DEFAULT_COMPACT_THRESHOLD_BYTES)
 }
 
+/// Read the byte length of the first frame (the compacted snapshot) in O(1) (4 bytes).
+fn read_snapshot_frame_bytes(path: &Path) -> u64 {
+    let Ok(mut f) = File::open(path) else {
+        return 0;
+    };
+    let mut hdr = [0u8; 4];
+    if f.read_exact(&mut hdr).is_err() {
+        return 0;
+    }
+    u64::from(u32::from_le_bytes(hdr)).saturating_add(8)
+}
+
+/// Effective compaction threshold: `max(base, 2 * snapshot_bytes)` so large repos never thrash.
+pub fn effective_compact_threshold(path: &Path, base_threshold: u64) -> u64 {
+    let snap = read_snapshot_frame_bytes(path);
+    base_threshold.max(snap.saturating_mul(2))
+}
+
 pub fn upsert_wt_lease_with_threshold(
     paths: &MqPaths,
     lease: &WorktreeLease,
@@ -752,28 +770,12 @@ pub fn upsert_wt_lease_with_threshold(
     if !paths.ledger_log.try_exists()? && paths.leases_dir.try_exists()? {
         let _ = load_ledger_image(paths)?;
     }
-    // Repair any torn tail before appending.
-    if paths.ledger_log.try_exists()? {
-        let outcome = read_frames_from(&paths.ledger_log, 0)?;
-        if outcome.torn_tail {
-            truncate_torn_tail(&paths.ledger_log, outcome.valid_end_offset)?;
-            let _ = append_frame(
-                &paths.ledger_log,
-                &LedgerFrame::SreEvent {
-                    kind: "torn_tail".into(),
-                    detail: None,
-                    value: 1,
-                },
-            );
-        }
-    }
 
-    let apply_us = started.elapsed().as_micros().max(1) as u64;
-    let frame = LedgerFrame::WtUpsert {
+    let frame_placeholder = LedgerFrame::WtUpsert {
         lease: Box::new(lease.clone()),
-        apply_us,
+        apply_us: started.elapsed().as_micros().max(1) as u64,
     };
-    let new_len = append_frame(&paths.ledger_log, &frame)?;
+    let new_len = append_frame(&paths.ledger_log, &frame_placeholder)?;
 
     // Keep live non-reaped compatibility JSON file for tools/tests inspecting active leases,
     // and remove old reaped compatibility files so `leases/` stays tiny.
@@ -785,10 +787,10 @@ pub fn upsert_wt_lease_with_threshold(
         write_atomic(&paths.lease_path(&lease.name), &bytes)?;
     }
 
-    // Touch ledger.log mtime after writing compat file so fast-path reads never see stale mtime.
     let _ = write_wake_doorbell(paths, &lease.name, lease.generation, lease.state.as_str(), lease.updated_at);
 
-    if new_len > compact_threshold {
+    let threshold = effective_compact_threshold(&paths.ledger_log, compact_threshold);
+    if new_len > threshold {
         let mut img = load_from_log_uncached(&paths.ledger_log, true)?;
         let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
     } else {
@@ -842,7 +844,9 @@ pub fn apply_ledger_cmd_locked(
                     now,
                 );
             }
-            if new_len > DEFAULT_COMPACT_THRESHOLD_BYTES {
+            let threshold =
+                effective_compact_threshold(&paths.ledger_log, DEFAULT_COMPACT_THRESHOLD_BYTES);
+            if new_len > threshold {
                 let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
             }
             if let Ok(mut cache) = tail_cache().lock() {
@@ -918,7 +922,8 @@ pub fn write_wake_doorbell(
 pub fn ledger_golden_signals(paths: &MqPaths) -> Result<LedgerGoldenSignals> {
     let img = load_ledger_image(paths)?;
     let log_bytes = fs::metadata(&paths.ledger_log).map(|m| m.len()).unwrap_or(0);
-    Ok(img.golden_signals(log_bytes, DEFAULT_COMPACT_THRESHOLD_BYTES))
+    let threshold = effective_compact_threshold(&paths.ledger_log, DEFAULT_COMPACT_THRESHOLD_BYTES);
+    Ok(img.golden_signals(log_bytes, threshold))
 }
 
 #[cfg(test)]
