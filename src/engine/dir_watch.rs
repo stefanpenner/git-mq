@@ -140,7 +140,7 @@ mod imp {
             }
         }
 
-        fn has_active_watch(&self) -> bool {
+        pub fn has_active_watch(&self) -> bool {
             self.entries.iter().any(|e| e.fd >= 0)
         }
 
@@ -251,6 +251,10 @@ mod imp {
 
         pub fn new_dirs(_dirs: &[&Path]) -> std::io::Result<Self> {
             Ok(Self)
+        }
+
+        pub fn has_active_watch(&self) -> bool {
+            false
         }
 
         pub fn drain_pending(&mut self) {}
@@ -416,6 +420,87 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "watcher overslept timeout ({:?})",
             elapsed
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn per_item_wake_bell_isolates_unrelated_writes_and_wakes_on_in_place_ring() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let mq_dir = tmp.path().join("mq");
+        let wake_dir = mq_dir.join("wake");
+        std::fs::create_dir_all(&wake_dir).unwrap();
+
+        let bell_a = wake_dir.join("task-a");
+        let bell_b = wake_dir.join("task-b");
+        let ledger = mq_dir.join("ledger.log");
+        std::fs::write(&bell_a, b"{\"phase\":\"queued\"}").unwrap();
+
+        let mut w = DirWatcher::new_dirs(&[bell_a.as_path()]).unwrap();
+        assert!(w.has_active_watch());
+        w.drain_pending();
+
+        // Unrelated writes to ledger.log and wake/task-b must NOT wake task-a's watcher.
+        std::fs::write(&ledger, b"unrelated ledger append").unwrap();
+        std::fs::write(&bell_b, b"{\"phase\":\"landed\"}").unwrap();
+        assert_eq!(
+            w.wait(Duration::from_millis(60)),
+            WaitOutcome::TimedOut,
+            "unrelated ledger.log / wake/task-b writes must not cause spurious wakeups"
+        );
+
+        // In-place ring on wake/task-a must wake immediately (buffered by kqueue) without changing inode.
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&bell_a)
+            .unwrap();
+        f.write_all(b"{\"phase\":\"landed\"}").unwrap();
+
+        let start = Instant::now();
+        let outcome = w.wait(Duration::from_secs(5));
+        let elapsed = start.elapsed();
+
+        assert_eq!(outcome, WaitOutcome::Changed);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected buffered in-place wake in < 50ms, took {:?}",
+            elapsed
+        );
+        assert!(w.has_active_watch(), "in-place ring preserves watched inode");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn per_item_wake_bell_wakes_immediately_when_pruned() {
+        let tmp = TempDir::new().unwrap();
+        let wake_dir = tmp.path().join("wake");
+        std::fs::create_dir_all(&wake_dir).unwrap();
+        let bell_a = wake_dir.join("task-a");
+        std::fs::write(&bell_a, b"{}").unwrap();
+
+        let mut w = DirWatcher::new_dirs(&[bell_a.as_path()]).unwrap();
+        assert!(w.has_active_watch());
+        w.drain_pending();
+
+        std::fs::remove_file(&bell_a).unwrap();
+
+        let start = Instant::now();
+        let outcome = w.wait(Duration::from_secs(5));
+        let elapsed = start.elapsed();
+
+        assert_eq!(outcome, WaitOutcome::Changed);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected buffered prune delete wake in < 50ms, took {:?}",
+            elapsed
+        );
+        assert!(
+            !w.has_active_watch(),
+            "after unlink, watcher drops stale fd until recreated"
         );
     }
 }

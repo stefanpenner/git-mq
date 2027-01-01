@@ -816,8 +816,54 @@ fn maybe_compact_locked(paths: &MqPaths, new_len: u64, base_threshold: u64, forc
     if force || new_len > threshold {
         let mut img = load_from_log_uncached(&paths.ledger_log, true)?;
         let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
+        let _ = prune_stale_wakes_locked(paths, &img);
     }
     Ok(())
+}
+
+/// Remove stale `.git/mq/wake/<id>` doorbells for non-live items/leases during compaction.
+/// Preserves every live item, active worktree lease, and open core ledger lease using the
+/// formally verified liveness predicate in `crate::core::wake`. Caller holds `StateLock`.
+pub fn prune_stale_wakes_locked(paths: &MqPaths, image: &LedgerImage) -> usize {
+    let Ok(entries) = fs::read_dir(&paths.wake_dir) else {
+        return 0;
+    };
+    let live_items: Vec<&str> = image
+        .queue_state
+        .as_ref()
+        .map(|qs| {
+            qs.items
+                .iter()
+                .filter(|it| crate::core::wake::is_item_live(&it.state))
+                .map(|it| it.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let live_wt: Vec<&str> = image
+        .wt_leases
+        .values()
+        .filter(|l| l.state != LeaseState::Reaped)
+        .map(|l| l.name.as_str())
+        .collect();
+    let live_core: Vec<&str> = image
+        .ledger
+        .leases
+        .values()
+        .filter(|l| !matches!(l.phase, crate::core::ledger::LeasePhase::Closed { .. }))
+        .map(|l| l.id.as_str())
+        .collect();
+    let keep = crate::core::wake::collect_live_wake_filenames(&live_items, &live_wt, &live_core);
+
+    let mut pruned = 0usize;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if !keep.contains(&name) && fs::remove_file(entry.path()).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
 }
 
 /// Strictly read-only `QueueState` loader from `ledger.log`.
@@ -853,6 +899,7 @@ pub fn save_queue_state_locked(
     let wake_ids: Vec<(String, &'static str)> = upserted
         .iter()
         .map(|it| (it.id.clone(), item_phase_label(&it.state)))
+        .chain(removed.iter().map(|id| (id.clone(), "removed")))
         .collect();
 
     let header = QueueHeader::from_state_diff(ledger_prev.as_ref(), after);
@@ -900,6 +947,7 @@ pub fn commit_submit_locked(
     let wake_ids: Vec<(String, &'static str)> = upserted
         .iter()
         .map(|it| (it.id.clone(), item_phase_label(&it.state)))
+        .chain(removed.iter().map(|id| (id.clone(), "removed")))
         .collect();
     let wt_wakes: Vec<(String, u64, &'static str, u64)> = wt_upserts
         .iter()
@@ -1177,7 +1225,8 @@ pub fn record_crash_cleanup(paths: &MqPaths, detail: &str) {
     }
 }
 
-/// Write an ~80-byte per-task wake doorbell at `.git/mq/wake/<id>` via atomic rename.
+/// Ring an ~80-byte per-task wake doorbell at `.git/mq/wake/<id>` via in-place write.
+/// Keeps the watched inode stable so `kqueue` receives `NOTE_WRITE` without fd churn.
 pub fn write_wake_doorbell(
     paths: &MqPaths,
     id: &str,
@@ -1186,14 +1235,33 @@ pub fn write_wake_doorbell(
     updated_at: u64,
 ) -> Result<()> {
     fs::create_dir_all(&paths.wake_dir)?;
-    let payload = serde_json::json!({
+    let bytes = serde_json::to_vec(&serde_json::json!({
         "id": id,
         "epoch": epoch,
         "phase": phase,
         "updated_at": updated_at,
-    });
-    let bytes = serde_json::to_vec(&payload)?;
-    write_atomic(&paths.wake_path(id), &bytes)
+    }))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(paths.wake_path(id))?;
+    file.write_all(&bytes)?;
+    Ok(())
+}
+
+/// Atomically create an empty `.git/mq/wake/<id>` doorbell only if missing (`O_CREAT | O_EXCL`).
+pub fn ensure_wake_bell_if_missing(paths: &MqPaths, id: &str) -> Result<()> {
+    fs::create_dir_all(&paths.wake_dir)?;
+    match OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(paths.wake_path(id))
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub fn ledger_golden_signals(paths: &MqPaths) -> Result<LedgerGoldenSignals> {

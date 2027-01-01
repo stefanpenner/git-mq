@@ -583,11 +583,7 @@ fn wait_coalesce(
 ) -> f64 {
     let cw = std::time::Instant::now();
     let deadline = cw + Duration::from_secs(wait_secs);
-    let mut watcher = crate::engine::dir_watch::DirWatcher::new_dirs(&[
-        &paths.root,
-        &paths.leases_dir,
-    ])
-    .ok();
+    let mut watcher = crate::engine::dir_watch::DirWatcher::new_dirs(&[&paths.root]).ok();
     let poll_fallback = Duration::from_millis(250);
     while std::time::Instant::now() < deadline {
         if let Some(ref mut w) = watcher {
@@ -1881,11 +1877,7 @@ fn spawn_speculative_slot_b(
 
     let join = std::thread::spawn(move || -> Option<SpecResult> {
         let mut selected: Vec<QueueItem> = Vec::new();
-        let mut watcher = crate::engine::dir_watch::DirWatcher::new_dirs(&[
-            &paths.root,
-            &paths.leases_dir,
-        ])
-        .ok();
+        let mut watcher = crate::engine::dir_watch::DirWatcher::new_dirs(&[&paths.root]).ok();
         let max_wait = Duration::from_millis(500);
         let poll_fallback = Duration::from_millis(50);
         while !cancel_bg.load(Ordering::Acquire) {

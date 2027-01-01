@@ -194,17 +194,8 @@ impl MqPaths {
     }
 
     pub fn wake_path(&self, id: &str) -> PathBuf {
-        let safe: String = id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.wake_dir.join(safe)
+        self.wake_dir
+            .join(crate::core::wake::sanitize_wake_filename(id))
     }
 
     /// Target-branch-scoped shared analysis-cache base directory:

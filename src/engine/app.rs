@@ -112,7 +112,8 @@ fn watch_item_inner(
     let auto_drain = load_trusted_config(repo, None, None, None)
         .map(|(c, _)| c.queue.auto_drain)
         .unwrap_or(false);
-    let mut watcher = DirWatcher::new_dirs(&[&paths.root, &paths.leases_dir, &paths.wake_dir]).ok();
+    let wake_path = paths.wake_path(id);
+    let mut watcher = DirWatcher::new_dirs(&[wake_path.as_path()]).ok();
     let poll_fallback = Duration::from_millis(poll_ms.max(25));
     let tick_interval = Duration::from_secs(3);
     let mut last_tick: Option<Instant> = None;
@@ -154,6 +155,7 @@ fn watch_item_inner(
                 }
             }
         }
+        let mut item_is_live = false;
         if let Some(item) = state.items.iter().find(|i| i.id == id) {
             match &item.state {
                 ItemState::Landed => return Ok(WatchOutcome::Landed(Box::new(item.clone()))),
@@ -164,7 +166,24 @@ fn watch_item_inner(
                         failure_card_json,
                     });
                 }
-                ItemState::Queued | ItemState::Testing => {}
+                ItemState::Queued | ItemState::Testing => {
+                    item_is_live = true;
+                }
+            }
+        }
+        // Formally verified EnsureBell step (core::wake): if the live item's doorbell was
+        // missing when we armed, create it via O_CREAT|O_EXCL, arm kqueue, and re-read
+        // ledger.log BEFORE sleeping (strict arm-before-read).
+        if item_is_live {
+            if let Some(ref mut w) = watcher {
+                if !w.has_active_watch()
+                    && crate::engine::ledger_io::ensure_wake_bell_if_missing(paths, id).is_ok()
+                {
+                    w.drain_pending();
+                    if w.has_active_watch() {
+                        continue;
+                    }
+                }
             }
         }
         let max_wait =
