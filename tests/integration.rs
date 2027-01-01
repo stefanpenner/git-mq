@@ -759,7 +759,13 @@ run = "test ! -f POISON"
 fn t13_nonblocking_submit_and_pause_during_active_drain_no_lost_updates() {
     let tmp_marker = TempDir::new().unwrap();
     let started = tmp_marker.path().join("gate_started");
-    let gate_cmd = format!("touch {} && sleep 3", started.display());
+    let release = tmp_marker.path().join("gate_release");
+    let gate_cmd = format!(
+        "touch {} && i=0; while [ ! -f {} ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; test -f {}",
+        started.display(),
+        release.display(),
+        release.display()
+    );
     let cfg = format!(
         r#"
 [queue]
@@ -784,7 +790,7 @@ run = "{gate_cmd}"
     git(&wt_b, &["add", "b.txt"]);
     git(&wt_b, &["commit", "-m", "feat-b"]);
 
-    // Launch drain in background thread (holds DrainLock across the 3s gate).
+    // Launch drain in background thread (holds DrainLock until we write `release`).
     let drain_dir = f.work.clone();
     let drain_handle = std::thread::spawn(move || {
         bin_cmd()
@@ -795,7 +801,7 @@ run = "{gate_cmd}"
     });
 
     // Wait until the slow gate is definitely running (DrainLock is actively held).
-    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !started.exists() {
         assert!(
             std::time::Instant::now() < wait_deadline,
@@ -804,8 +810,7 @@ run = "{gate_cmd}"
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
 
-    // 1. Concurrent submit MUST NOT block on DrainLock (must finish well under the 3s gate).
-    let t0 = std::time::Instant::now();
+    // 1. Concurrent submit MUST NOT block on DrainLock (completes while drain is held at barrier).
     let sub_b_out = bin_cmd()
         .current_dir(&wt_b)
         .args([
@@ -822,15 +827,14 @@ run = "{gate_cmd}"
         ])
         .output()
         .expect("submit b");
-    let submit_elapsed = t0.elapsed();
     assert!(
         sub_b_out.status.success(),
         "concurrent submit failed: {}",
         String::from_utf8_lossy(&sub_b_out.stderr)
     );
     assert!(
-        submit_elapsed < std::time::Duration::from_millis(1800),
-        "submit blocked behind active drain ({submit_elapsed:?} >= 1.8s)"
+        !drain_handle.is_finished(),
+        "drain must still be active inside gate when concurrent submit completes"
     );
     let sub_b: Value = serde_json::from_slice(&sub_b_out.stdout).unwrap();
     let id_b = sub_b["id"].as_str().unwrap().to_string();
@@ -853,6 +857,9 @@ run = "{gate_cmd}"
         !cancel_a.status.success(),
         "cancelling an actively testing item must be refused"
     );
+
+    // Release the gate barrier so drain A finishes landing.
+    fs::write(&release, "go\n").unwrap();
 
     // Wait for drain A to finish landing.
     let drain_out = drain_handle.join().unwrap();
