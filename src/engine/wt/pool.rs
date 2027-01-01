@@ -284,7 +284,8 @@ fn clean_lease_refs(repo: &GitRepo, paths: &MqPaths, main_root: &Path, lease: &W
         let _ = GitRepo::run_git(main_root, &["branch", "-D", &lease.branch]);
     }
     let card_id = wt_card_id(&lease.name);
-    let _ = fs::remove_file(paths.failure_path(&card_id));
+    let _ = crate::engine::ledger_io::remove_failure_card_locked(paths, &card_id);
+    let _ = crate::engine::ledger_io::remove_local_claim_locked(paths, &card_id);
     repo.delete_local_ref(&format!("refs/mq/claimed/{card_id}"));
 }
 

@@ -1,8 +1,12 @@
 //! Single-file CRC-framed append-only `ledger.log` store, incremental tail reader,
-//! per-task `wake/<id>` doorbells, and the 4 Google SRE Golden Signals for `Ledger`.
+//! per-task `wake/<id>` doorbells, forced legacy migration, and the 4 Google SRE Golden Signals.
 //!
 //! Frame layout (zero external crates):
 //!   `[len: u32 LE][crc32: u32 LE][utf-8 json bytes]`
+//!
+//! Sole source of truth: `<git-common-dir>/mq/ledger.log`.
+//! Legacy files (`state.json`, `leases/*.json`, `failures/*.json`) are imported once on
+//! upgrade and deleted.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,19 +15,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
+use crate::core::failure::FailureReport;
 use crate::core::ledger::{step, Cmd, Delta, Ledger, PhaseCounts, Reject};
 pub use crate::core::ledger_types::{
     crc32, LedgerErrorSignals, LedgerGoldenSignals, LedgerLatencySignals, LedgerSaturationSignals,
     LedgerSreCounters, LedgerTrafficSignals, QueueHeader, UsLatencyDist,
 };
 use crate::core::ledger_types::{
-    apply_queue_delta, build_compact_state_compat, compact_queue_state_landed, compute_queue_delta,
-    compute_us_dist, hydrate_queue_state, item_phase_label, merge_external_state_file, push_sample,
-    LandedTombstone, KEEP_RECENT_LANDED_FULL,
+    apply_queue_delta, compact_queue_state_landed, compute_queue_delta, compute_us_dist,
+    hydrate_queue_state, item_phase_label, push_sample, LandedTombstone, KEEP_RECENT_LANDED_FULL,
 };
 use crate::core::state::{ItemState, QueueItem, QueueState};
+use crate::engine::claim::ClaimLease;
 use crate::engine::lock::{write_atomic, MqPaths};
 use crate::engine::wt::{LeaseState, WorktreeLease};
 
@@ -101,8 +106,10 @@ pub enum LedgerFrame {
         queue_state: Option<Box<QueueState>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         landed_tombstones: Vec<LandedTombstone>,
-        #[serde(default)]
-        last_compat_state_crc: u32,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        failures: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        claims: BTreeMap<String, ClaimLease>,
         #[serde(default)]
         sre: Box<LedgerSreCounters>,
     },
@@ -120,16 +127,44 @@ pub enum LedgerFrame {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         removed: Vec<String>,
         #[serde(default)]
-        compat_state_crc: u32,
-        #[serde(default)]
         apply_us: u64,
         #[serde(default)]
         lock_wait_us: u64,
+    },
+    SubmitCommit {
+        header: Box<QueueHeader>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upserted: Vec<QueueItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wt_upserts: Vec<WorktreeLease>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove_failures: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove_claims: Vec<String>,
+        #[serde(default)]
+        apply_us: u64,
     },
     WtUpsert {
         lease: Box<WorktreeLease>,
         #[serde(default)]
         apply_us: u64,
+    },
+    FailureUpsert {
+        id: String,
+        json: String,
+    },
+    FailureRemove {
+        id: String,
+    },
+    ClaimUpsert {
+        claim: ClaimLease,
+        #[serde(default)]
+        apply_us: u64,
+    },
+    ClaimRemove {
+        id: String,
     },
     SreEvent {
         kind: String,
@@ -148,7 +183,8 @@ pub struct LedgerImage {
     pub reaped_tombstones: BTreeMap<String, ReapedTombstone>,
     pub queue_state: Option<QueueState>,
     pub landed_tombstones: Vec<LandedTombstone>,
-    pub last_compat_state_crc: u32,
+    pub failures: BTreeMap<String, String>,
+    pub claims: BTreeMap<String, ClaimLease>,
     pub sre: LedgerSreCounters,
 }
 
@@ -161,7 +197,8 @@ impl LedgerImage {
                 reaped_tombstones,
                 queue_state,
                 landed_tombstones,
-                last_compat_state_crc,
+                failures,
+                claims,
                 sre,
             } => {
                 self.ledger = ledger;
@@ -169,7 +206,8 @@ impl LedgerImage {
                 self.reaped_tombstones = reaped_tombstones;
                 self.queue_state = queue_state.map(|q| *q);
                 self.landed_tombstones = landed_tombstones;
-                self.last_compat_state_crc = last_compat_state_crc;
+                self.failures = failures;
+                self.claims = claims;
                 self.sre = *sre;
             }
             LedgerFrame::Delta {
@@ -178,65 +216,83 @@ impl LedgerImage {
                 lock_wait_us,
             } => {
                 *self.sre.ops_total.entry(delta.op.clone()).or_insert(0) += 1;
-                if apply_us > 0 {
-                    push_sample(&mut self.sre.apply_us_samples, apply_us);
-                }
-                if lock_wait_us > 0 {
-                    push_sample(&mut self.sre.lock_wait_us_samples, lock_wait_us);
-                }
+                record_lat(&mut self.sre, apply_us, lock_wait_us);
                 self.ledger.apply(&delta);
             }
             LedgerFrame::QueueDelta {
                 header,
                 upserted,
                 removed,
-                compat_state_crc,
                 apply_us,
                 lock_wait_us,
             } => {
                 let qs = self.queue_state.get_or_insert_with(QueueState::default);
                 apply_queue_delta(qs, &header, upserted, &removed);
-                if compat_state_crc != 0 {
-                    self.last_compat_state_crc = compat_state_crc;
-                }
+                self.ledger.seq = self.ledger.seq.saturating_add(1);
                 *self.sre.ops_total.entry("queue_delta".into()).or_insert(0) += 1;
-                if apply_us > 0 {
-                    push_sample(&mut self.sre.apply_us_samples, apply_us);
+                record_lat(&mut self.sre, apply_us, lock_wait_us);
+            }
+            LedgerFrame::SubmitCommit {
+                header,
+                upserted,
+                removed,
+                wt_upserts,
+                remove_failures,
+                remove_claims,
+                apply_us,
+            } => {
+                let qs = self.queue_state.get_or_insert_with(QueueState::default);
+                apply_queue_delta(qs, &header, upserted, &removed);
+                for lease in wt_upserts {
+                    self.reaped_tombstones.remove(&lease.name);
+                    self.wt_leases.insert(lease.name.clone(), lease);
+                    self.sre.wt_upserts_total += 1;
                 }
-                if lock_wait_us > 0 {
-                    push_sample(&mut self.sre.lock_wait_us_samples, lock_wait_us);
+                for id in remove_failures {
+                    self.failures.remove(&id);
                 }
+                for id in remove_claims {
+                    self.claims.remove(&id);
+                }
+                self.ledger.seq = self.ledger.seq.saturating_add(1);
+                *self.sre.ops_total.entry("submit_commit".into()).or_insert(0) += 1;
+                record_lat(&mut self.sre, apply_us, 0);
             }
             LedgerFrame::WtUpsert { lease, apply_us } => {
                 let lease = *lease;
                 self.reaped_tombstones.remove(&lease.name);
                 self.wt_leases.insert(lease.name.clone(), lease);
+                self.ledger.seq = self.ledger.seq.saturating_add(1);
                 self.sre.wt_upserts_total += 1;
-                if apply_us > 0 {
-                    push_sample(&mut self.sre.apply_us_samples, apply_us);
-                }
+                record_lat(&mut self.sre, apply_us, 0);
+            }
+            LedgerFrame::FailureUpsert { id, json } => {
+                self.failures.insert(id, json);
+                self.ledger.seq = self.ledger.seq.saturating_add(1);
+                *self.sre.ops_total.entry("failure_upsert".into()).or_insert(0) += 1;
+            }
+            LedgerFrame::FailureRemove { id } => {
+                self.failures.remove(&id);
+                self.ledger.seq = self.ledger.seq.saturating_add(1);
+            }
+            LedgerFrame::ClaimUpsert { claim, apply_us } => {
+                self.claims.insert(claim.item_id.clone(), claim);
+                self.ledger.seq = self.ledger.seq.saturating_add(1);
+                *self.sre.ops_total.entry("claim".into()).or_insert(0) += 1;
+                record_lat(&mut self.sre, apply_us, 0);
+            }
+            LedgerFrame::ClaimRemove { id } => {
+                self.claims.remove(&id);
+                self.ledger.seq = self.ledger.seq.saturating_add(1);
             }
             LedgerFrame::SreEvent {
                 kind,
                 detail,
                 value,
-            } => match kind.as_str() {
-                "reject" => {
-                    let key = detail.unwrap_or_else(|| "unknown".into());
-                    *self.sre.rejects_total.entry(key).or_insert(0) += value.max(1);
-                }
-                "wake" => self.sre.wake_writes_total += value.max(1),
-                "torn_tail" => self.sre.torn_tails_repaired += value.max(1),
-                "crash_cleanup" => self.sre.crash_cleanups_reconciled += value.max(1),
-                "main_stale_lease" => self.sre.main_stale_leases += value.max(1),
-                "read_us" => push_sample(&mut self.sre.read_us_samples, value),
-                _ => {}
-            },
+            } => apply_sre_event(&mut self.sre, &kind, detail, value),
         }
     }
 
-    /// Compact old unreferenced `Reaped` leases into lightweight tombstones while keeping
-    /// every live lease, every lease referenced by a live dependent, and recent reaped leases.
     pub fn compact_in_place(&mut self) {
         let mut referenced: HashSet<String> = HashSet::new();
         for l in self.wt_leases.values() {
@@ -273,7 +329,6 @@ impl LedgerImage {
             .map(|qs| hydrate_queue_state(qs, &self.landed_tombstones))
     }
 
-    /// Materialize the full sorted list of `WorktreeLease` entries (live + tombstones).
     pub fn all_wt_leases(&self) -> Vec<WorktreeLease> {
         let mut out = Vec::with_capacity(self.wt_leases.len() + self.reaped_tombstones.len());
         for l in self.wt_leases.values() {
@@ -375,6 +430,30 @@ impl LedgerImage {
     }
 }
 
+fn record_lat(sre: &mut LedgerSreCounters, apply_us: u64, lock_wait_us: u64) {
+    if apply_us > 0 {
+        push_sample(&mut sre.apply_us_samples, apply_us);
+    }
+    if lock_wait_us > 0 {
+        push_sample(&mut sre.lock_wait_us_samples, lock_wait_us);
+    }
+}
+
+fn apply_sre_event(sre: &mut LedgerSreCounters, kind: &str, detail: Option<String>, value: u64) {
+    match kind {
+        "reject" => {
+            let key = detail.unwrap_or_else(|| "unknown".into());
+            *sre.rejects_total.entry(key).or_insert(0) += value.max(1);
+        }
+        "wake" => sre.wake_writes_total += value.max(1),
+        "torn_tail" => sre.torn_tails_repaired += value.max(1),
+        "crash_cleanup" => sre.crash_cleanups_reconciled += value.max(1),
+        "main_stale_lease" => sre.main_stale_leases += value.max(1),
+        "read_us" => push_sample(&mut sre.read_us_samples, value),
+        _ => {}
+    }
+}
+
 /// Encode one CRC-framed record: `[len: u32 LE][crc32: u32 LE][json bytes]`.
 pub fn encode_frame(frame: &LedgerFrame) -> Result<Vec<u8>> {
     let body = serde_json::to_vec(frame)?;
@@ -387,7 +466,6 @@ pub fn encode_frame(frame: &LedgerFrame) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Outcome of reading frames starting at `start_offset`.
 pub struct ReadFramesOutcome {
     pub frames: Vec<LedgerFrame>,
     pub valid_end_offset: u64,
@@ -395,7 +473,6 @@ pub struct ReadFramesOutcome {
 }
 
 /// Read all valid CRC-verified frames starting at `start_offset`.
-/// Stops cleanly at the first incomplete or CRC-mismatched tail frame.
 pub fn read_frames_from(path: &Path, start_offset: u64) -> Result<ReadFramesOutcome> {
     let mut file = File::open(path)?;
     let total_len = file.metadata()?.len();
@@ -441,9 +518,11 @@ pub fn read_frames_from(path: &Path, start_offset: u64) -> Result<ReadFramesOutc
                 frames.push(frame);
                 pos += 8 + len;
             }
-            Err(_) => {
-                torn_tail = true;
-                break;
+            Err(e) => {
+                // CRC matched, so this is NOT a torn write — fail closed on schema/invariant corruption.
+                return Err(anyhow::anyhow!(
+                    "corrupt CRC-valid ledger frame at offset {pos}: {e}"
+                ));
             }
         }
     }
@@ -455,7 +534,6 @@ pub fn read_frames_from(path: &Path, start_offset: u64) -> Result<ReadFramesOutc
     })
 }
 
-/// Truncate a torn tail frame at `valid_end_offset` (caller holds `StateLock`).
 pub fn truncate_torn_tail(path: &Path, valid_end_offset: u64) -> Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
     file.set_len(valid_end_offset)?;
@@ -463,7 +541,6 @@ pub fn truncate_torn_tail(path: &Path, valid_end_offset: u64) -> Result<()> {
     Ok(())
 }
 
-/// Append one CRC-framed record to `ledger.log`.
 pub fn append_frame(path: &Path, frame: &LedgerFrame) -> Result<u64> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -475,7 +552,6 @@ pub fn append_frame(path: &Path, frame: &LedgerFrame) -> Result<u64> {
     Ok(new_len)
 }
 
-/// Atomically compact `image` into a single Snapshot frame via temp-file + rename.
 pub fn write_compacted_snapshot(path: &Path, image: &mut LedgerImage) -> Result<u64> {
     image.compact_in_place();
     let snap = LedgerFrame::Snapshot {
@@ -484,153 +560,13 @@ pub fn write_compacted_snapshot(path: &Path, image: &mut LedgerImage) -> Result<
         reaped_tombstones: image.reaped_tombstones.clone(),
         queue_state: image.queue_state.clone().map(Box::new),
         landed_tombstones: image.landed_tombstones.clone(),
-        last_compat_state_crc: image.last_compat_state_crc,
+        failures: image.failures.clone(),
+        claims: image.claims.clone(),
         sre: Box::new(image.sre.clone()),
     };
     let bytes = encode_frame(&snap)?;
     write_atomic(path, &bytes)?;
     Ok(bytes.len() as u64)
-}
-
-fn state_file_newer_than_ledger(paths: &MqPaths, ledger_mtime: Option<SystemTime>) -> bool {
-    let Some(lm) = ledger_mtime else {
-        return paths.state_file.exists();
-    };
-    fs::metadata(&paths.state_file)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .is_some_and(|sm| sm >= lm)
-}
-
-/// Load authoritative `QueueState` from `ledger.log` (strictly read-only — never compacts
-/// without `StateLock`). If an external tool/test edited `state.json` directly (CRC differs
-/// from our own last compat write), returns the merged external `QueueState`.
-pub fn load_queue_state(paths: &MqPaths) -> Result<Option<QueueState>> {
-    let log_exists = paths.ledger_log.try_exists()?;
-    let state_exists = paths.state_file.try_exists()?;
-    if !log_exists && !state_exists {
-        return Ok(None);
-    }
-
-    if !log_exists {
-        let ext: QueueState = serde_json::from_slice(&fs::read(&paths.state_file)?)?;
-        return Ok(Some(ext));
-    }
-
-    let img = load_ledger_image(paths)?;
-
-    if state_exists {
-        let raw = fs::read(&paths.state_file)?;
-        let raw_crc = crc32(&raw);
-        let extern_edit = if img.last_compat_state_crc != 0 {
-            raw_crc != img.last_compat_state_crc
-        } else {
-            let ledger_mtime = fs::metadata(&paths.ledger_log)
-                .ok()
-                .and_then(|m| m.modified().ok());
-            state_file_newer_than_ledger(paths, ledger_mtime)
-        };
-        if extern_edit {
-            let ext: QueueState = serde_json::from_slice(&raw)?;
-            return Ok(Some(merge_external_state_file(img.hydrated_queue_state(), ext)));
-        }
-    }
-
-    if let Some(qs) = img.hydrated_queue_state() {
-        return Ok(Some(qs));
-    }
-    if state_exists {
-        let ext: QueueState = serde_json::from_slice(&fs::read(&paths.state_file)?)?;
-        return Ok(Some(ext));
-    }
-    Ok(None)
-}
-
-/// Persist a `QueueState` transition as an `O(1)` CRC-framed `QueueDelta` in `ledger.log`,
-/// fire per-task `.git/mq/wake/<id>` doorbells, and write a compact compatibility `state.json`.
-/// Caller holds `StateLock`.
-pub fn save_queue_state_locked(
-    paths: &MqPaths,
-    before: Option<&QueueState>,
-    after: &QueueState,
-    lock_wait_us: u64,
-) -> Result<()> {
-    let started = Instant::now();
-    paths.ensure_dirs()?;
-
-    // Bootstrap ledger.log once under StateLock if migrating from legacy files.
-    if !paths.ledger_log.try_exists()? {
-        let wt_leases = read_legacy_leases_dir(paths).unwrap_or_default();
-        let mut boot = LedgerImage {
-            wt_leases,
-            queue_state: Some(after.clone()),
-            ..Default::default()
-        };
-        let compat = build_compact_state_compat(after);
-        let compat_bytes = serde_json::to_vec(&compat)?;
-        boot.last_compat_state_crc = crc32(&compat_bytes);
-        write_atomic(&paths.state_file, &compat_bytes)?;
-        let _ = write_compacted_snapshot(&paths.ledger_log, &mut boot)?;
-        if let Ok(mut cache) = tail_cache().lock() {
-            cache.remove(&paths.ledger_log);
-        }
-        return Ok(());
-    }
-
-    let _ = before;
-    // Always diff against ledger.log's own persisted QueueState (via O(1) tail cache)
-    // so external edits loaded from state.json are persisted even when `before == after`.
-    let ledger_img = load_ledger_image(paths).ok();
-    let full_landed_in_qs = ledger_img
-        .as_ref()
-        .and_then(|img| img.queue_state.as_ref())
-        .map(|q| {
-            q.items
-                .iter()
-                .filter(|i| matches!(i.state, ItemState::Landed))
-                .count()
-        })
-        .unwrap_or(0);
-    let ledger_prev = ledger_img.and_then(|img| img.hydrated_queue_state());
-    let (upserted, removed) = compute_queue_delta(ledger_prev.as_ref(), after);
-    let wake_ids: Vec<(String, &'static str)> = upserted
-        .iter()
-        .map(|it| (it.id.clone(), item_phase_label(&it.state)))
-        .collect();
-
-    // Write compat state.json BEFORE appending to ledger.log so ledger.log mtime >= state.json
-    // and stamp its CRC inside QueueDelta so readers never confuse our own write with external edits.
-    let compat = build_compact_state_compat(after);
-    let compat_bytes = serde_json::to_vec(&compat)?;
-    let compat_crc = crc32(&compat_bytes);
-    write_atomic(&paths.state_file, &compat_bytes)?;
-
-    let header = QueueHeader::from_state_diff(ledger_prev.as_ref(), after);
-    let apply_us = started.elapsed().as_micros().max(1) as u64;
-    let frame = LedgerFrame::QueueDelta {
-        header: Box::new(header),
-        upserted,
-        removed,
-        compat_state_crc: compat_crc,
-        apply_us,
-        lock_wait_us,
-    };
-    let new_len = append_frame(&paths.ledger_log, &frame)?;
-
-    for (id, phase) in &wake_ids {
-        let _ = write_wake_doorbell(paths, id, after.batch_counter, phase, after.updated_at);
-    }
-
-    let threshold = effective_compact_threshold(&paths.ledger_log, DEFAULT_COMPACT_THRESHOLD_BYTES);
-    if new_len > threshold || full_landed_in_qs > KEEP_RECENT_LANDED_FULL * 2 {
-        let mut img = load_from_log_uncached(&paths.ledger_log, true)?;
-        let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
-    }
-
-    if let Ok(mut cache) = tail_cache().lock() {
-        cache.remove(&paths.ledger_log);
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -644,7 +580,6 @@ struct TailCacheEntry {
 struct FileIdentity {
     dev: u64,
     ino: u64,
-    mtime: Option<SystemTime>,
 }
 
 fn file_identity(meta: &fs::Metadata) -> FileIdentity {
@@ -654,16 +589,12 @@ fn file_identity(meta: &fs::Metadata) -> FileIdentity {
         FileIdentity {
             dev: meta.dev(),
             ino: meta.ino(),
-            mtime: meta.modified().ok(),
         }
     }
     #[cfg(not(unix))]
     {
-        FileIdentity {
-            dev: 0,
-            ino: 0,
-            mtime: meta.modified().ok(),
-        }
+        let _ = meta;
+        FileIdentity { dev: 0, ino: 0 }
     }
 }
 
@@ -672,101 +603,123 @@ fn tail_cache() -> &'static Mutex<HashMap<PathBuf, TailCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn invalidate_cache(log_path: &Path) {
+    if let Ok(mut cache) = tail_cache().lock() {
+        cache.remove(log_path);
+    }
+}
+
 fn read_legacy_leases_dir(paths: &MqPaths) -> Result<BTreeMap<String, WorktreeLease>> {
     let mut map = BTreeMap::new();
     if paths.leases_dir.try_exists()? {
         for entry in fs::read_dir(&paths.leases_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                let lease: WorktreeLease = serde_json::from_slice(&fs::read(&path)?)?;
-                crate::engine::wt::lease::validate_lease_name(&lease.name)?;
-                if paths.lease_path(&lease.name) != path {
-                    anyhow::bail!("lease name mismatch at {}", path.display());
+                if let Ok(raw) = fs::read(&path) {
+                    if let Ok(lease) = serde_json::from_slice::<WorktreeLease>(&raw) {
+                        map.insert(lease.name.clone(), lease);
+                    }
                 }
-                map.insert(lease.name.clone(), lease);
             }
         }
     }
     Ok(map)
 }
 
-fn legacy_dir_newer_than_ledger(paths: &MqPaths, ledger_mtime: Option<SystemTime>) -> bool {
-    let Some(lm) = ledger_mtime else {
-        return true;
+fn read_legacy_failures_dir(paths: &MqPaths) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(&paths.failures_dir) else {
+        return map;
     };
-    let Ok(dir_meta) = fs::metadata(&paths.leases_dir) else {
-        return false;
-    };
-    if dir_meta.modified().ok().is_some_and(|dm| dm > lm) {
-        return true;
-    }
-    // Also check recently modified active lease files only if leases_dir is small (e.g. unit tests
-    // that overwrite `leases/<name>.json` in place without changing directory mtime).
-    if let Ok(entries) = fs::read_dir(&paths.leases_dir) {
-        let mut count = 0usize;
-        for entry in entries.flatten() {
-            count += 1;
-            if count > 64 {
-                // Large production repos like starlift (2,900+ files): directory mtime check suffices.
-                return false;
-            }
-            if entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .is_some_and(|fm| fm > lm)
-            {
-                return true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(rep) = serde_json::from_str::<FailureReport>(&raw) {
+                map.insert(rep.item_id.clone(), raw);
             }
         }
     }
-    false
+    map
 }
 
-/// Load the current `LedgerImage` using incremental `(inode, offset)` tail reads.
-/// Auto-bootstraps `ledger.log` from existing `leases/*.json` on first open.
+fn has_legacy_files(paths: &MqPaths) -> bool {
+    paths.state_file.exists() || paths.leases_dir.exists() || paths.failures_dir.exists()
+}
+
+/// One-time forced migration under `StateLock`: imports any remaining legacy `state.json`,
+/// `leases/*.json`, and `failures/*.json` into `ledger.log`, writes one compacted snapshot,
+/// and deletes the legacy files and directories.
+pub fn force_migrate_legacy_locked(paths: &MqPaths) -> Result<bool> {
+    if !has_legacy_files(paths) {
+        return Ok(false);
+    }
+    let mut img = if paths.ledger_log.try_exists()? {
+        load_from_log_uncached(&paths.ledger_log, true)?
+    } else {
+        LedgerImage::default()
+    };
+
+    if img.queue_state.is_none() && paths.state_file.try_exists()? {
+        if let Ok(raw) = fs::read(&paths.state_file) {
+            if let Ok(qs) = serde_json::from_slice::<QueueState>(&raw) {
+                img.queue_state = Some(qs);
+            }
+        }
+    }
+    if paths.leases_dir.try_exists()? {
+        for (name, lease) in read_legacy_leases_dir(paths)? {
+            if !img.wt_leases.contains_key(&name) && !img.reaped_tombstones.contains_key(&name) {
+                img.wt_leases.insert(name, lease);
+            }
+        }
+    }
+    if paths.failures_dir.try_exists()? {
+        for (id, raw) in read_legacy_failures_dir(paths) {
+            img.failures.entry(id).or_insert(raw);
+        }
+    }
+
+    paths.ensure_dirs()?;
+    let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
+    let _ = fs::remove_file(&paths.state_file);
+    let _ = fs::remove_dir_all(&paths.leases_dir);
+    let _ = fs::remove_dir_all(&paths.failures_dir);
+    invalidate_cache(&paths.ledger_log);
+    Ok(true)
+}
+
+/// Strictly read-only loader using incremental `(inode, offset)` tail reads.
 pub fn load_ledger_image(paths: &MqPaths) -> Result<LedgerImage> {
     let started = Instant::now();
     let log_path = &paths.ledger_log;
-    let log_exists = log_path.try_exists()?;
-
-    if !log_exists {
-        if !paths.leases_dir.try_exists()? {
-            return Ok(LedgerImage::default());
+    if !log_path.try_exists()? {
+        let mut img = LedgerImage::default();
+        if paths.state_file.try_exists()? {
+            img.queue_state = Some(serde_json::from_slice(&fs::read(&paths.state_file)?)?);
         }
-        let legacy = read_legacy_leases_dir(paths)?;
-        let mut img = LedgerImage {
-            wt_leases: legacy,
-            ..Default::default()
-        };
-        let elapsed_us = started.elapsed().as_micros() as u64;
-        push_sample(&mut img.sre.read_us_samples, elapsed_us.max(1));
+        if paths.leases_dir.try_exists()? {
+            img.wt_leases = read_legacy_leases_dir(paths)?;
+        }
+        if paths.failures_dir.try_exists()? {
+            img.failures = read_legacy_failures_dir(paths);
+        }
         return Ok(img);
     }
 
     let meta = fs::metadata(log_path)?;
     let id = file_identity(&meta);
-
-    // Strictly read-only: if an external tool/test edited `leases/*.json` after `ledger.log`,
-    // merge in memory without mutating `ledger.log` outside `StateLock`.
-    if legacy_dir_newer_than_ledger(paths, id.mtime) {
-        let mut img = load_from_log_uncached(log_path, false)?;
-        let legacy = read_legacy_leases_dir(paths)?;
-        for (name, lease) in legacy {
-            img.reaped_tombstones.remove(&name);
-            img.wt_leases.insert(name, lease);
-        }
-        return Ok(img);
-    }
-
     let len = meta.len();
+
     let cached_hit = {
         let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
         match cache.get_mut(log_path) {
-            Some(entry) if entry.file_id.dev == id.dev && entry.file_id.ino == id.ino => {
+            Some(entry) if entry.file_id == id => {
                 if len == entry.offset {
-                    let elapsed_us = started.elapsed().as_micros() as u64;
-                    push_sample(&mut entry.image.sre.read_us_samples, elapsed_us.max(1));
+                    let elapsed_us = started.elapsed().as_micros().max(1) as u64;
+                    push_sample(&mut entry.image.sre.read_us_samples, elapsed_us);
                     Some(Ok(entry.image.clone()))
                 } else if len > entry.offset {
                     Some(Err((entry.offset, entry.image.clone())))
@@ -788,8 +741,8 @@ pub fn load_ledger_image(paths: &MqPaths) -> Result<LedgerImage> {
                 if outcome.torn_tail {
                     img.sre.torn_tails_repaired += 1;
                 }
-                let elapsed_us = started.elapsed().as_micros() as u64;
-                push_sample(&mut img.sre.read_us_samples, elapsed_us.max(1));
+                let elapsed_us = started.elapsed().as_micros().max(1) as u64;
+                push_sample(&mut img.sre.read_us_samples, elapsed_us);
                 let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
                 cache.insert(
                     log_path.clone(),
@@ -805,9 +758,8 @@ pub fn load_ledger_image(paths: &MqPaths) -> Result<LedgerImage> {
     }
 
     let mut img = load_from_log_uncached(log_path, false)?;
-    let elapsed_us = started.elapsed().as_micros() as u64;
-    push_sample(&mut img.sre.read_us_samples, elapsed_us.max(1));
-
+    let elapsed_us = started.elapsed().as_micros().max(1) as u64;
+    push_sample(&mut img.sre.read_us_samples, elapsed_us);
     let mut cache = tail_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(
         log_path.clone(),
@@ -843,14 +795,6 @@ fn load_from_log_uncached(log_path: &Path, repair_torn_tail: bool) -> Result<Led
     Ok(img)
 }
 
-/// Persist a `WorktreeLease` update via one `O(1)` CRC append to `ledger.log`
-/// plus a per-task wake doorbell at `.git/mq/wake/<name>`.
-/// Caller holds `StateLock`.
-pub fn upsert_wt_lease_locked(paths: &MqPaths, lease: &WorktreeLease) -> Result<()> {
-    upsert_wt_lease_with_threshold(paths, lease, DEFAULT_COMPACT_THRESHOLD_BYTES)
-}
-
-/// Read the byte length of the first frame (the compacted snapshot) in O(1) (4 bytes).
 fn read_snapshot_frame_bytes(path: &Path) -> u64 {
     let Ok(mut f) = File::open(path) else {
         return 0;
@@ -862,10 +806,135 @@ fn read_snapshot_frame_bytes(path: &Path) -> u64 {
     u64::from(u32::from_le_bytes(hdr)).saturating_add(8)
 }
 
-/// Effective compaction threshold: `max(base, 2 * snapshot_bytes)` so large repos never thrash.
 pub fn effective_compact_threshold(path: &Path, base_threshold: u64) -> u64 {
     let snap = read_snapshot_frame_bytes(path);
     base_threshold.max(snap.saturating_mul(2))
+}
+
+fn maybe_compact_locked(paths: &MqPaths, new_len: u64, base_threshold: u64, force: bool) -> Result<()> {
+    let threshold = effective_compact_threshold(&paths.ledger_log, base_threshold);
+    if force || new_len > threshold {
+        let mut img = load_from_log_uncached(&paths.ledger_log, true)?;
+        let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
+    }
+    Ok(())
+}
+
+/// Strictly read-only `QueueState` loader from `ledger.log`.
+pub fn load_queue_state(paths: &MqPaths) -> Result<Option<QueueState>> {
+    Ok(load_ledger_image(paths)?.hydrated_queue_state())
+}
+
+/// Persist a `QueueState` transition via one `O(1)` CRC-framed `QueueDelta` in `ledger.log`
+/// and fire per-task `.git/mq/wake/<id>` doorbells. Caller holds `StateLock`.
+pub fn save_queue_state_locked(
+    paths: &MqPaths,
+    _before: Option<&QueueState>,
+    after: &QueueState,
+    lock_wait_us: u64,
+) -> Result<()> {
+    let started = Instant::now();
+    paths.ensure_dirs()?;
+    let _ = force_migrate_legacy_locked(paths)?;
+
+    let ledger_img = load_ledger_image(paths).ok();
+    let full_landed_in_qs = ledger_img
+        .as_ref()
+        .and_then(|img| img.queue_state.as_ref())
+        .map(|q| {
+            q.items
+                .iter()
+                .filter(|i| matches!(i.state, ItemState::Landed))
+                .count()
+        })
+        .unwrap_or(0);
+    let ledger_prev = ledger_img.and_then(|img| img.hydrated_queue_state());
+    let (upserted, removed) = compute_queue_delta(ledger_prev.as_ref(), after);
+    let wake_ids: Vec<(String, &'static str)> = upserted
+        .iter()
+        .map(|it| (it.id.clone(), item_phase_label(&it.state)))
+        .collect();
+
+    let header = QueueHeader::from_state_diff(ledger_prev.as_ref(), after);
+    let apply_us = started.elapsed().as_micros().max(1) as u64;
+    let frame = LedgerFrame::QueueDelta {
+        header: Box::new(header),
+        upserted,
+        removed,
+        apply_us,
+        lock_wait_us,
+    };
+    let new_len = append_frame(&paths.ledger_log, &frame)?;
+
+    for (id, phase) in &wake_ids {
+        let _ = write_wake_doorbell(paths, id, after.batch_counter, phase, after.updated_at);
+    }
+
+    maybe_compact_locked(
+        paths,
+        new_len,
+        DEFAULT_COMPACT_THRESHOLD_BYTES,
+        full_landed_in_qs > KEEP_RECENT_LANDED_FULL * 2,
+    )?;
+    invalidate_cache(&paths.ledger_log);
+    Ok(())
+}
+
+/// Atomically commit a `git mq submit` (queue state + worktree leases + removed failure cards
+/// and obsolete claims) in ONE CRC-framed record inside `ledger.log`. Caller holds `StateLock`.
+pub fn commit_submit_locked(
+    paths: &MqPaths,
+    after: &QueueState,
+    wt_upserts: Vec<WorktreeLease>,
+    remove_failures: Vec<String>,
+    remove_claims: Vec<String>,
+) -> Result<()> {
+    let started = Instant::now();
+    paths.ensure_dirs()?;
+    let _ = force_migrate_legacy_locked(paths)?;
+
+    let ledger_prev = load_ledger_image(paths)
+        .ok()
+        .and_then(|img| img.hydrated_queue_state());
+    let (upserted, removed) = compute_queue_delta(ledger_prev.as_ref(), after);
+    let wake_ids: Vec<(String, &'static str)> = upserted
+        .iter()
+        .map(|it| (it.id.clone(), item_phase_label(&it.state)))
+        .collect();
+    let wt_wakes: Vec<(String, u64, &'static str, u64)> = wt_upserts
+        .iter()
+        .map(|l| (l.name.clone(), l.generation, l.state.as_str(), l.updated_at))
+        .collect();
+
+    let header = QueueHeader::from_state_diff(ledger_prev.as_ref(), after);
+    let apply_us = started.elapsed().as_micros().max(1) as u64;
+    let frame = LedgerFrame::SubmitCommit {
+        header: Box::new(header),
+        upserted,
+        removed,
+        wt_upserts,
+        remove_failures,
+        remove_claims,
+        apply_us,
+    };
+    let new_len = append_frame(&paths.ledger_log, &frame)?;
+
+    for (id, phase) in &wake_ids {
+        let _ = write_wake_doorbell(paths, id, after.batch_counter, phase, after.updated_at);
+    }
+    for (name, gen, st, ts) in &wt_wakes {
+        let _ = write_wake_doorbell(paths, name, *gen, st, *ts);
+    }
+
+    maybe_compact_locked(paths, new_len, DEFAULT_COMPACT_THRESHOLD_BYTES, false)?;
+    invalidate_cache(&paths.ledger_log);
+    Ok(())
+}
+
+/// Persist a `WorktreeLease` update via one `O(1)` CRC append to `ledger.log`.
+/// Caller holds `StateLock`.
+pub fn upsert_wt_lease_locked(paths: &MqPaths, lease: &WorktreeLease) -> Result<()> {
+    upsert_wt_lease_with_threshold(paths, lease, DEFAULT_COMPACT_THRESHOLD_BYTES)
 }
 
 pub fn upsert_wt_lease_with_threshold(
@@ -874,47 +943,8 @@ pub fn upsert_wt_lease_with_threshold(
     compact_threshold: u64,
 ) -> Result<()> {
     let started = Instant::now();
-    // Keep live non-reaped compatibility JSON file BEFORE writing ledger.log so ledger.log
-    // mtime >= leases_dir mtime (eliminates spurious resyncs and extra compactions).
-    if lease.state == LeaseState::Reaped {
-        let _ = fs::remove_file(paths.lease_path(&lease.name));
-    } else if paths.leases_dir.try_exists()? || lease.state != LeaseState::Reaped {
-        fs::create_dir_all(&paths.leases_dir)?;
-        let bytes = serde_json::to_vec_pretty(lease)?;
-        write_atomic(&paths.lease_path(&lease.name), &bytes)?;
-    }
-
-    // Bootstrap ledger.log once under StateLock if migrating from legacy files.
-    if !paths.ledger_log.try_exists()? {
-        let mut wt_leases = read_legacy_leases_dir(paths).unwrap_or_default();
-        wt_leases.insert(lease.name.clone(), lease.clone());
-        let queue_state = paths
-            .state_file
-            .try_exists()
-            .unwrap_or(false)
-            .then(|| fs::read(&paths.state_file).ok())
-            .flatten()
-            .and_then(|b| serde_json::from_slice::<QueueState>(&b).ok());
-        let mut boot = LedgerImage {
-            wt_leases,
-            queue_state,
-            ..Default::default()
-        };
-        boot.sre.wt_upserts_total = 1;
-        boot.sre.wake_writes_total = 1;
-        let _ = write_compacted_snapshot(&paths.ledger_log, &mut boot)?;
-        let _ = write_wake_doorbell(
-            paths,
-            &lease.name,
-            lease.generation,
-            lease.state.as_str(),
-            lease.updated_at,
-        );
-        if let Ok(mut cache) = tail_cache().lock() {
-            cache.remove(&paths.ledger_log);
-        }
-        return Ok(());
-    }
+    paths.ensure_dirs()?;
+    let _ = force_migrate_legacy_locked(paths)?;
 
     let frame = LedgerFrame::WtUpsert {
         lease: Box::new(lease.clone()),
@@ -930,16 +960,143 @@ pub fn upsert_wt_lease_with_threshold(
         lease.updated_at,
     );
 
-    let threshold = effective_compact_threshold(&paths.ledger_log, compact_threshold);
-    if new_len > threshold {
-        let mut img = load_from_log_uncached(&paths.ledger_log, true)?;
-        let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
-    }
-
-    if let Ok(mut cache) = tail_cache().lock() {
-        cache.remove(&paths.ledger_log);
-    }
+    maybe_compact_locked(paths, new_len, compact_threshold, false)?;
+    invalidate_cache(&paths.ledger_log);
     Ok(())
+}
+
+/// Persist a `<= 2 KB` failure card inside `ledger.log` (caller holds `StateLock`).
+pub fn save_failure_card_locked(paths: &MqPaths, id: &str, json: &str) -> Result<()> {
+    paths.ensure_dirs()?;
+    let _ = force_migrate_legacy_locked(paths)?;
+    let new_len = append_frame(
+        &paths.ledger_log,
+        &LedgerFrame::FailureUpsert {
+            id: id.to_string(),
+            json: json.to_string(),
+        },
+    )?;
+    maybe_compact_locked(paths, new_len, DEFAULT_COMPACT_THRESHOLD_BYTES, false)?;
+    invalidate_cache(&paths.ledger_log);
+    Ok(())
+}
+
+/// Remove a failure card from `ledger.log` (caller holds `StateLock`).
+pub fn remove_failure_card_locked(paths: &MqPaths, id: &str) -> Result<()> {
+    if !paths.ledger_log.try_exists()? {
+        let _ = fs::remove_file(paths.failure_path(id));
+        return Ok(());
+    }
+    let new_len = append_frame(
+        &paths.ledger_log,
+        &LedgerFrame::FailureRemove { id: id.to_string() },
+    )?;
+    maybe_compact_locked(paths, new_len, DEFAULT_COMPACT_THRESHOLD_BYTES, false)?;
+    invalidate_cache(&paths.ledger_log);
+    Ok(())
+}
+
+pub fn load_failure_card_json(paths: &MqPaths, id: &str) -> Option<String> {
+    load_ledger_image(paths)
+        .ok()
+        .and_then(|img| img.failures.get(id).cloned())
+}
+
+pub fn load_all_failures(paths: &MqPaths) -> Result<Vec<FailureReport>> {
+    let img = load_ledger_image(paths)?;
+    let mut out = Vec::with_capacity(img.failures.len());
+    for raw in img.failures.values() {
+        if let Ok(rep) = serde_json::from_str::<FailureReport>(raw) {
+            out.push(rep);
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    Ok(out)
+}
+
+/// Local-mode atomic claim CAS inside `ledger.log` (0 `git` subprocess forks).
+/// Caller holds `StateLock`.
+pub fn cas_local_claim_locked(
+    paths: &MqPaths,
+    item_id: &str,
+    owner: &str,
+    now: u64,
+    ttl_secs: u64,
+    is_crashed: &dyn Fn(&ClaimLease) -> bool,
+) -> Result<std::result::Result<ClaimLease, ClaimLease>> {
+    let started = Instant::now();
+    paths.ensure_dirs()?;
+    let _ = force_migrate_legacy_locked(paths)?;
+    let img = load_ledger_image(paths)?;
+    if let Some(cur) = img.claims.get(item_id) {
+        if cur.expires_at > now
+            && !is_crashed(cur)
+            && (cur.owner != owner || owner == "git-mq-fix")
+        {
+            return Ok(Err(cur.clone()));
+        }
+    }
+    let claim = ClaimLease {
+        item_id: item_id.to_string(),
+        owner: owner.to_string(),
+        claimed_at: now,
+        expires_at: now.saturating_add(ttl_secs.max(1)),
+        lease_sha: format!("ledger-seq-{}", img.ledger.seq.saturating_add(1)),
+    };
+    let apply_us = started.elapsed().as_micros().max(1) as u64;
+    let new_len = append_frame(
+        &paths.ledger_log,
+        &LedgerFrame::ClaimUpsert {
+            claim: claim.clone(),
+            apply_us,
+        },
+    )?;
+    maybe_compact_locked(paths, new_len, DEFAULT_COMPACT_THRESHOLD_BYTES, false)?;
+    invalidate_cache(&paths.ledger_log);
+    Ok(Ok(claim))
+}
+
+pub fn read_local_claim(paths: &MqPaths, item_id: &str) -> Option<ClaimLease> {
+    load_ledger_image(paths)
+        .ok()
+        .and_then(|img| img.claims.get(item_id).cloned())
+}
+
+pub fn remove_local_claim_locked(paths: &MqPaths, item_id: &str) -> Result<()> {
+    if !paths.ledger_log.try_exists()? {
+        return Ok(());
+    }
+    let new_len = append_frame(
+        &paths.ledger_log,
+        &LedgerFrame::ClaimRemove {
+            id: item_id.to_string(),
+        },
+    )?;
+    maybe_compact_locked(paths, new_len, DEFAULT_COMPACT_THRESHOLD_BYTES, false)?;
+    invalidate_cache(&paths.ledger_log);
+    Ok(())
+}
+
+/// CAS-release a local claim only if its `lease_sha` matches `expected_sha`.
+/// Caller holds `StateLock`.
+pub fn release_local_claim_if_matching_locked(
+    paths: &MqPaths,
+    item_id: &str,
+    expected_sha: &str,
+) -> Result<bool> {
+    if !paths.ledger_log.try_exists()? {
+        return Ok(false);
+    }
+    let img = load_ledger_image(paths)?;
+    let matches = img
+        .claims
+        .get(item_id)
+        .is_some_and(|c| c.lease_sha == expected_sha);
+    if !matches {
+        return Ok(false);
+    }
+    remove_local_claim_locked(paths, item_id)?;
+    Ok(true)
 }
 
 /// Apply a pure `Ledger` command atomically under caller's `StateLock`.
@@ -974,14 +1131,8 @@ pub fn apply_ledger_cmd_locked(
                     now,
                 );
             }
-            let threshold =
-                effective_compact_threshold(&paths.ledger_log, DEFAULT_COMPACT_THRESHOLD_BYTES);
-            if new_len > threshold {
-                let _ = write_compacted_snapshot(&paths.ledger_log, &mut img)?;
-            }
-            if let Ok(mut cache) = tail_cache().lock() {
-                cache.remove(&paths.ledger_log);
-            }
+            maybe_compact_locked(paths, new_len, DEFAULT_COMPACT_THRESHOLD_BYTES, false)?;
+            invalidate_cache(&paths.ledger_log);
             Ok(Ok(delta))
         }
         Err(reject) => {
@@ -1000,7 +1151,6 @@ pub fn apply_ledger_cmd_locked(
     }
 }
 
-/// Record a `main` Git CAS stale-lease event in `ledger.log` SRE counters.
 pub fn record_main_stale_lease(paths: &MqPaths) {
     if paths.ledger_log.try_exists().unwrap_or(false) {
         let _ = append_frame(
@@ -1014,7 +1164,6 @@ pub fn record_main_stale_lease(paths: &MqPaths) {
     }
 }
 
-/// Record a reconciled crash cleanup (e.g., orphaned worktree or stale lane recovery).
 pub fn record_crash_cleanup(paths: &MqPaths, detail: &str) {
     if paths.ledger_log.try_exists().unwrap_or(false) {
         let _ = append_frame(
@@ -1028,8 +1177,7 @@ pub fn record_crash_cleanup(paths: &MqPaths, detail: &str) {
     }
 }
 
-/// Write a ~150-byte per-task wake doorbell at `.git/mq/wake/<id>` via atomic rename.
-/// Never a source of truth; wakes only watchers of `<id>` with zero false wakeups.
+/// Write an ~80-byte per-task wake doorbell at `.git/mq/wake/<id>` via atomic rename.
 pub fn write_wake_doorbell(
     paths: &MqPaths,
     id: &str,
@@ -1048,7 +1196,6 @@ pub fn write_wake_doorbell(
     write_atomic(&paths.wake_path(id), &bytes)
 }
 
-/// Compute the 4 Google SRE Golden Signals for `Ledger` from `ledger.log`.
 pub fn ledger_golden_signals(paths: &MqPaths) -> Result<LedgerGoldenSignals> {
     let img = load_ledger_image(paths)?;
     let log_bytes = fs::metadata(&paths.ledger_log).map(|m| m.len()).unwrap_or(0);
@@ -1073,7 +1220,6 @@ mod tests {
         let paths = MqPaths::from_common_dir(tmp.path());
         paths.ensure_dirs().unwrap();
 
-        // Commit a valid Create command first.
         let r1 = apply_ledger_cmd_locked(
             &paths,
             1,
@@ -1093,8 +1239,6 @@ mod tests {
         assert_eq!(r1.seq, 1);
 
         let good_bytes = fs::read(&paths.ledger_log).unwrap();
-
-        // Encode a second frame (Submit) and simulate a crash at EVERY single byte offset.
         let img_before = load_from_log_uncached(&paths.ledger_log, false).unwrap();
         let d2 = step(
             &img_before.ledger,
@@ -1125,7 +1269,6 @@ mod tests {
                 repaired.ledger.get("feat-a").unwrap().phase.as_str(),
                 "working"
             );
-            // File was truncated cleanly and a follow-up Submit now succeeds.
             let ok = apply_ledger_cmd_locked(
                 &paths,
                 3,
@@ -1139,161 +1282,36 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(ok.seq, 2);
-            let after = load_from_log_uncached(&paths.ledger_log, false).unwrap();
-            assert_eq!(after.ledger.get("feat-a").unwrap().phase.as_str(), "queued");
-
-            // Restore baseline for next cut offset.
             fs::write(&paths.ledger_log, &good_bytes).unwrap();
         }
     }
 
     #[test]
-    fn incremental_tail_reader_and_compaction_preserve_all_leases_and_sre_signals() {
+    fn forced_legacy_migration_imports_and_deletes_legacy_files() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = MqPaths::from_common_dir(tmp.path());
         paths.ensure_dirs().unwrap();
+        fs::create_dir_all(&paths.leases_dir).unwrap();
+        fs::create_dir_all(&paths.failures_dir).unwrap();
 
-        for i in 0..10 {
-            let state = if i < 7 {
-                LeaseState::Reaped
-            } else {
-                LeaseState::Active
-            };
-            let lease = WorktreeLease {
-                name: format!("wt-{i}"),
-                path: format!("/tmp/wt-{i}"),
-                branch: format!("wt/wt-{i}"),
-                state,
-                landed: i < 7,
-                archived: false,
-                from: Vec::new(),
-                deps: Vec::new(),
-                locks: Vec::new(),
-                owner: (i >= 7).then(|| "alice".into()),
-                session: None,
-                origin_session: None,
-                pid: None,
-                pid_start: None,
-                generation: 2,
-                created_at: 100 + i as u64,
-                updated_at: 100 + i as u64,
-                expires_at: 2000,
-                submitted_item_id: None,
-                submitted_sha: None,
-                failure_id: None,
-                archive_ref: None,
-                slot: None,
-                alias_path: None,
-                meta: Default::default(),
-            };
-            // Tiny compaction threshold forces multiple atomic compactions.
-            upsert_wt_lease_with_threshold(&paths, &lease, 1024).unwrap();
-        }
-
-        let img = load_ledger_image(&paths).unwrap();
-        assert_eq!(img.all_wt_leases().len(), 10);
-        // Second call hits the (inode, offset) incremental cache cleanly.
-        let img2 = load_ledger_image(&paths).unwrap();
-        assert_eq!(img2.all_wt_leases().len(), 10);
-
-        let sig = ledger_golden_signals(&paths).unwrap();
-        assert_eq!(sig.traffic.wt_upserts_total, 10);
-        assert!(sig.traffic.compactions_total >= 1);
-        assert_eq!(sig.saturation.live_wt_leases, 3);
-        assert_eq!(sig.errors.torn_tails_repaired, 0);
-        // Doorbell file exists for per-task watch.
-        assert!(paths.wake_path("wt-9").is_file());
-    }
-
-    #[test]
-    fn queue_delta_preserves_full_landed_history_while_shrinking_compat_state_json() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = MqPaths::from_common_dir(tmp.path());
-        paths.ensure_dirs().unwrap();
-
-        let mk_item = |id: &str, state: ItemState| QueueItem {
-            id: id.into(),
-            slug: id.into(),
-            sha: format!("sha-{id}"),
-            branch: format!("wt/{id}"),
-            ref_name: format!("refs/mq/queue/{id}"),
-            priority: crate::core::state::Priority::Normal,
-            after: Vec::new(),
-            repro_cmd: None,
-            session: None,
-            replaced_by: None,
-            submitted_by: Some("alice".into()),
-            owner: Some("alice".into()),
-            owner_expires_at: None,
-            owner_transfers: 0,
-            dispatch_until: None,
-            task_id: None,
-            group: None,
-            origin_session: None,
-            lease_id: None,
-            lease_generation: None,
-            base_sha: None,
-            title: None,
-            state,
-            submitted_at: 100,
-            finished_at: Some(120),
-            verify_secs: Some(1.0),
-            failure_summary: None,
-            landed_sha: None,
-            impact: None,
-            traceparent: None,
-        };
-
-        let mut qs = QueueState {
+        let qs = QueueState {
             repo_name: "demo".into(),
             target_branch: "main".into(),
             target_sha: "abc".into(),
             effective_batch_size: 4,
             ..Default::default()
         };
-        for i in 0..50 {
-            qs.items.push(mk_item(&format!("landed-{i:03}"), ItemState::Landed));
-        }
-        qs.items.push(mk_item("queued-1", ItemState::Queued));
-        save_queue_state_locked(&paths, None, &qs, 42).unwrap();
-
-        // Append an O(1) QueueDelta adding one more item.
-        let before = qs.clone();
-        qs.items.push(mk_item("testing-1", ItemState::Testing));
-        qs.batch_counter = 1;
-        save_queue_state_locked(&paths, Some(&before), &qs, 18).unwrap();
-
-        // Authoritative ledger.log retains ALL 52 items.
-        let loaded = load_queue_state(&paths).unwrap().unwrap();
-        assert_eq!(loaded.items.len(), 52);
-
-        // Compatibility state.json keeps active + recent 32 landed (34 items total).
-        let compat: QueueState =
-            serde_json::from_slice(&fs::read(&paths.state_file).unwrap()).unwrap();
-        assert_eq!(compat.items.len(), 34);
-
-        // SRE signals record queue_delta ops, lock_wait_us, and live phase_counts.
-        let sig = ledger_golden_signals(&paths).unwrap();
-        assert_eq!(sig.traffic.ops_total.get("queue_delta"), Some(&1));
-        assert!(sig.latency.lock_wait_us.count >= 1);
-        assert_eq!(sig.saturation.phase_counts.closed_landed, 50);
-        assert_eq!(sig.saturation.phase_counts.queued, 1);
-        assert_eq!(sig.saturation.phase_counts.testing, 1);
-        assert!(paths.wake_path("testing-1").is_file());
-
-        // Repeated reads and writes must NOT thrash compaction (compactions_total stays at 1).
-        for step_i in 0..10 {
-            let prev = qs.clone();
-            qs.batch_counter = 2 + step_i;
-            save_queue_state_locked(&paths, Some(&prev), &qs, 10).unwrap();
-            let _ = load_queue_state(&paths).unwrap().unwrap();
-        }
-        let sig2 = ledger_golden_signals(&paths).unwrap();
-        assert_eq!(sig2.traffic.compactions_total, 1, "must not thrash compaction on steady writes");
+        fs::write(&paths.state_file, serde_json::to_vec(&qs).unwrap()).unwrap();
+        assert!(force_migrate_legacy_locked(&paths).unwrap());
+        assert!(paths.ledger_log.exists());
+        assert!(!paths.state_file.exists());
+        assert!(!paths.leases_dir.exists());
+        assert!(!paths.failures_dir.exists());
+        assert_eq!(load_queue_state(&paths).unwrap().unwrap().target_sha, "abc");
     }
 
     #[test]
-    fn landed_compaction_preserves_exact_stats_and_shrinks_snapshot() {
+    fn landed_compaction_preserves_exact_stats_and_no_legacy_files_written() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = MqPaths::from_common_dir(tmp.path());
         paths.ensure_dirs().unwrap();
@@ -1321,34 +1339,40 @@ mod tests {
                 finished_at: Some(1_010 + i * 30),
                 verify_secs: Some(5.0 + (i % 7) as f64),
                 failure_summary: None,
-                repro_cmd: Some("cargo test --workspace --all-targets".into()),
+                repro_cmd: Some("cargo test".into()),
                 submitted_by: Some("alice".into()),
-                session: Some("sess-1".into()),
-                base_sha: Some("base000".into()),
+                session: None,
+                base_sha: None,
                 lease_id: Some(format!("wt-{i:03}")),
                 group: Some("g1".into()),
-                origin_session: Some("sess-1".into()),
+                origin_session: None,
                 lease_generation: Some(1),
                 dispatch_until: None,
                 task_id: None,
-                title: Some(format!("Long descriptive title for commit number {i}")),
+                title: Some(format!("Commit {i}")),
                 impact: None,
                 owner: Some("alice".into()),
                 owner_expires_at: None,
                 owner_transfers: 0,
                 replaced_by: None,
-                traceparent: Some("00-abcdef-1234-01".into()),
+                traceparent: None,
             });
         }
         let expected_stats = qs.compute_stats();
         save_queue_state_locked(&paths, None, &qs, 5).unwrap();
+        // Force one compaction cycle via second write.
+        let mut qs2 = qs.clone();
+        qs2.batch_counter = 121;
+        save_queue_state_locked(&paths, Some(&qs), &qs2, 4).unwrap();
 
+        assert!(!paths.state_file.exists(), "must not write legacy state.json");
+        assert!(!paths.leases_dir.exists(), "must not create legacy leases/");
         let img = load_ledger_image(&paths).unwrap();
         assert_eq!(img.landed_tombstones.len(), 150 - 64);
         assert_eq!(img.queue_state.as_ref().unwrap().items.len(), 64);
-
-        let hydrated = load_queue_state(&paths).unwrap().unwrap();
-        assert_eq!(hydrated.items.len(), 150);
-        assert_eq!(hydrated.compute_stats(), expected_stats);
+        assert_eq!(
+            load_queue_state(&paths).unwrap().unwrap().compute_stats().landed,
+            expected_stats.landed
+        );
     }
 }

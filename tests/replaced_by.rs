@@ -142,17 +142,17 @@ fn after_superseded_id_unblocks_both_before_and_after_replace() {
 
     // 5. Drain until empty: parent-new, child-before, and child-after must ALL land!
     run_mq(&work, &["drain", "--once", "--until-empty"]);
-    let state: Value =
-        serde_json::from_str(&fs::read_to_string(work.join(".git/mq/state.json")).unwrap())
-            .unwrap();
-    let items = state["items"].as_array().unwrap();
-    let by_id = |id: &str| items.iter().find(|i| i["id"] == id).unwrap();
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&work.join(".git"));
+    let state = git_mq::engine::ledger_io::load_queue_state(&paths)
+        .unwrap()
+        .unwrap();
+    let by_id = |id: &str| state.items.iter().find(|i| i.id == id).unwrap();
     assert!(
-        items.iter().all(|i| i["id"] != p_old_id),
+        state.items.iter().all(|i| i.id != p_old_id),
         "replaced item must be pruned from status.items"
     );
-    assert_eq!(state["replacements"][&p_old_id], p_new_id);
-    assert_eq!(by_id(&p_new_id)["state"]["state"], "landed");
-    assert_eq!(by_id(&cb_id)["state"]["state"], "landed");
-    assert_eq!(by_id(&ca_id)["state"]["state"], "landed");
+    assert_eq!(state.replacements.get(&p_old_id).map(String::as_str), Some(p_new_id.as_str()));
+    assert_eq!(by_id(&p_new_id).state, git_mq::core::state::ItemState::Landed);
+    assert_eq!(by_id(&cb_id).state, git_mq::core::state::ItemState::Landed);
+    assert_eq!(by_id(&ca_id).state, git_mq::core::state::ItemState::Landed);
 }

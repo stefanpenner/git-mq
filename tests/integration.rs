@@ -871,16 +871,17 @@ run = "{gate_cmd}"
     assert_eq!(st["paused"], true, "drain clobbered concurrent pause!");
     assert_eq!(st["counts"]["queued"], 1, "drain clobbered concurrent submit B!");
 
-    let state_path = f.work.join(".git/mq/state.json");
-    let raw_state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    let item_b = raw_state["items"]
-        .as_array()
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+    let raw_state = git_mq::engine::ledger_io::load_queue_state(&paths)
         .unwrap()
+        .expect("queue state must exist in ledger.log");
+    let item_b = raw_state
+        .items
         .iter()
-        .find(|i| i["id"] == id_b)
-        .expect("item B must still exist in state.json");
-    assert_eq!(item_b["submitted_by"], "worker-b");
-    assert_eq!(item_b["session"], "agy:sess-b");
+        .find(|i| i.id == id_b)
+        .expect("item B must still exist in ledger.log");
+    assert_eq!(item_b.submitted_by.as_deref(), Some("worker-b"));
+    assert_eq!(item_b.session.as_deref(), Some("agy:sess-b"));
 }
 
 #[test]
@@ -942,15 +943,20 @@ run = "exit 0"
     let sub = f.mq_json(&["submit", "--branch", "feat-crash", "--name", "feat-crash"]);
     let id = sub["id"].as_str().unwrap().to_string();
 
-    // Simulate a SIGKILL mid-batch: item stuck in Testing in state.json while DrainLock is free.
-    let state_path = f.work.join(".git/mq/state.json");
-    let mut raw: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    for it in raw["items"].as_array_mut().unwrap() {
-        if it["id"] == id {
-            it["state"] = serde_json::json!({ "state": "testing" });
+    // Simulate a SIGKILL mid-batch: item stuck in Testing in ledger.log while DrainLock is free.
+    {
+        let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+        let _lock = git_mq::engine::lock::StateLock::acquire_blocking(&paths).unwrap();
+        let mut raw = git_mq::engine::ledger_io::load_queue_state(&paths)
+            .unwrap()
+            .unwrap();
+        for it in &mut raw.items {
+            if it.id == id {
+                it.state = git_mq::core::state::ItemState::Testing;
+            }
         }
+        git_mq::engine::ledger_io::save_queue_state_locked(&paths, None, &raw, 0).unwrap();
     }
-    fs::write(&state_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
 
     // Next drain acquires DrainLock, recovers the orphaned Testing item -> Queued, and lands it.
     let drain = f.mq_json(&["drain", "--once", "--push"]);
@@ -2185,16 +2191,20 @@ run = "exit 0"
     git(&testing_wt, &["add", "t.txt"]);
     git(&testing_wt, &["commit", "-m", "testing work"]);
     let t_id = f.submit("br-testing", "br-testing", &[]);
-    // Mark t_id as Testing in state.json to simulate an active drain.
-    let state_path = f.work.join(".git/mq/state.json");
-    let mut state_val: Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    for it in state_val["items"].as_array_mut().unwrap() {
-        if it["id"].as_str() == Some(t_id.as_str()) {
-            it["state"] = serde_json::json!({ "state": "testing" });
+    // Mark t_id as Testing in ledger.log to simulate an active drain.
+    {
+        let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+        let _lock = git_mq::engine::lock::StateLock::acquire_blocking(&paths).unwrap();
+        let mut state_val = git_mq::engine::ledger_io::load_queue_state(&paths)
+            .unwrap()
+            .unwrap();
+        for it in &mut state_val.items {
+            if it.id == t_id {
+                it.state = git_mq::core::state::ItemState::Testing;
+            }
         }
+        git_mq::engine::ledger_io::save_queue_state_locked(&paths, None, &state_val, 0).unwrap();
     }
-    fs::write(&state_path, serde_json::to_vec_pretty(&state_val).unwrap()).unwrap();
     backdate_worktree_git_files(&testing_wt, 600);
 
     // 3. Freshly modified unmanaged worktree (mtime < 300s, NOT in state.json).
@@ -2499,14 +2509,15 @@ run = "exit 0"
         "stale local main checkout must report behind_target=2 relative to origin/main; st={st}"
     );
 
-    // Persisted state.json on disk must also stay anchored to origin/main!
-    let raw_state: Value =
-        serde_json::from_str(&fs::read_to_string(f.work.join(".git/mq/state.json")).unwrap())
-            .unwrap();
+    // Persisted queue state in ledger.log must also stay anchored to origin/main!
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+    let raw_state = git_mq::engine::ledger_io::load_queue_state(&paths)
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        raw_state["target_sha"].as_str().unwrap(),
+        raw_state.target_sha.as_str(),
         origin_main.trim(),
-        "state.json target_sha must never be overwritten with stale local main"
+        "ledger.log target_sha must never be overwritten with stale local main"
     );
 }
 
@@ -2890,8 +2901,10 @@ run = "test ! -f fail.flag"
     let dr1 = f.mq_json(&["drain", "--once"]);
     assert_eq!(dr1["quarantined"].as_array().unwrap(), &vec![Value::String(bad_id.clone())]);
 
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
     let fail_json: Value = serde_json::from_str(
-        &fs::read_to_string(f.work.join(format!(".git/mq/failures/{bad_id}.json"))).unwrap(),
+        &git_mq::engine::ledger_io::load_failure_card_json(&paths, &bad_id)
+            .expect("failure card must exist in ledger.log"),
     )
     .unwrap();
     let retry_cmd = fail_json["retry_command"].as_str().unwrap();
@@ -4487,23 +4500,66 @@ fn group_watch_recovers_published_submit_before_pid_expiry_and_fails_closed() {
     git(path, &["commit", "-m", "ok"]);
     mq_json_in(path, &["submit"]);
     let mq = f.work.join(".git/mq");
-    let state = mq.join("state.json");
-    let file = mq.join("leases/handoff.json");
-    let read = |p: &Path| serde_json::from_slice::<Value>(&fs::read(p).unwrap()).unwrap();
-    let mut before = lease["lease"].clone();
-    before["pid"] = 999999.into();
+    let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+    let submitted_state = git_mq::engine::ledger_io::load_queue_state(&paths)
+        .unwrap()
+        .unwrap();
+    let submitted_lease = git_mq::engine::ledger_io::load_ledger_image(&paths)
+        .unwrap()
+        .get_wt_lease("handoff")
+        .unwrap();
+    let mut before: git_mq::engine::wt::WorktreeLease =
+        serde_json::from_value(lease["lease"].clone()).unwrap();
+    before.pid = Some(999999);
     // Reconstruct the crash boundary with only the intent and the Git ref durable.
-    let intent = serde_json::json!({"state":read(&state),"submitted":[read(&file)],"cards":[],"obsolete_refs":[]});
+    let intent = serde_json::json!({
+        "state": submitted_state,
+        "submitted": [submitted_lease],
+        "cards": [],
+        "obsolete_refs": []
+    });
+    fs::remove_file(&paths.ledger_log).unwrap();
+    {
+        let _lock = git_mq::engine::lock::StateLock::acquire_blocking(&paths).unwrap();
+        git_mq::engine::ledger_io::upsert_wt_lease_locked(&paths, &before).unwrap();
+    }
     fs::write(mq.join("submit-intent.json"), intent.to_string()).unwrap();
-    fs::write(&file, before.to_string()).unwrap();
-    fs::remove_file(&state).unwrap();
     assert_eq!(observe(&f, &["--group", "handoff"], 2)["status"], "timeout");
-    assert_eq!(read(&file)["state"], "submitted");
+    assert_eq!(
+        git_mq::engine::ledger_io::load_ledger_image(&paths)
+            .unwrap()
+            .get_wt_lease("handoff")
+            .unwrap()
+            .state,
+        git_mq::engine::wt::LeaseState::Submitted
+    );
     f.mq_json(&["drain", "--once"]);
     observe(&f, &["--group", "handoff"], 0);
-    let mut corrupted = read(&state);
+    // Corrupt the persisted QueueState inside a CRC-valid ledger frame: must fail closed.
+    let landed_state = git_mq::engine::ledger_io::load_queue_state(&paths)
+        .unwrap()
+        .unwrap();
+    let mut corrupted = serde_json::to_value(&landed_state).unwrap();
     corrupted["items"][0]["card"] = "wrong".into();
-    fs::write(state, corrupted.to_string()).unwrap();
+    let bad_frame_json = serde_json::json!({
+        "kind": "snapshot",
+        "ledger": {},
+        "wt_leases": {},
+        "reaped_tombstones": {},
+        "queue_state": corrupted,
+        "landed_tombstones": {},
+        "failures": {},
+        "claims": {},
+        "sre": {}
+    });
+    let body = serde_json::to_vec(&bad_frame_json).unwrap();
+    let len = u32::try_from(body.len()).unwrap();
+    let checksum = git_mq::core::ledger_types::crc32(&body);
+    let mut raw_log = Vec::with_capacity(8 + body.len());
+    raw_log.extend_from_slice(&len.to_le_bytes());
+    raw_log.extend_from_slice(&checksum.to_le_bytes());
+    raw_log.extend_from_slice(&body);
+    fs::write(&paths.ledger_log, &raw_log).unwrap();
     assert_eq!(observe(&f, &["--group", "handoff"], 2)["status"], "error");
 }
 

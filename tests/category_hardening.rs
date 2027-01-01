@@ -365,14 +365,17 @@ run = "test ! -f fail_parent.txt"
     let dang_sub = f.mq_json(&["submit", "--name", "dangling"]);
     let dang_id = dang_sub["id"].as_str().unwrap().to_string();
     {
-        let st_path = f.work.join(".git/mq/state.json");
-        let mut st_val: Value = serde_json::from_str(&fs::read_to_string(&st_path).unwrap()).unwrap();
-        for item in st_val["items"].as_array_mut().unwrap() {
-            if item["id"] == dang_id {
-                item["after"] = serde_json::json!(["pruned-ancient-id-00000000"]);
+        let paths = git_mq::engine::lock::MqPaths::from_common_dir(&f.work.join(".git"));
+        let _lock = git_mq::engine::lock::StateLock::acquire_blocking(&paths).unwrap();
+        let mut st = git_mq::engine::ledger_io::load_queue_state(&paths)
+            .unwrap()
+            .unwrap();
+        for item in &mut st.items {
+            if item.id == dang_id {
+                item.after = vec!["pruned-ancient-id-00000000".into()];
             }
         }
-        fs::write(&st_path, serde_json::to_vec_pretty(&st_val).unwrap()).unwrap();
+        git_mq::engine::ledger_io::save_queue_state_locked(&paths, None, &st, 0).unwrap();
     }
 
     // Run `drain --once` 3 times AND `drain --once --until-empty`:

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 
 use crate::core::failure::FailureReport;
@@ -148,24 +148,7 @@ pub fn append_event(paths: &MqPaths, event: &EventRecord) -> Result<()> {
     Ok(())
 }
 
-/// Read all persisted `<=2 KB` `FailureReport` cards, newest first.
+/// Read all persisted `<=2 KB` `FailureReport` cards from `ledger.log`, newest first.
 pub fn load_failures(paths: &MqPaths) -> Result<Vec<FailureReport>> {
-    let mut out = Vec::new();
-    if !paths.failures_dir.exists() {
-        return Ok(out);
-    }
-    for entry in fs::read_dir(&paths.failures_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(rep) = serde_json::from_str::<FailureReport>(&raw) {
-                out.push(rep);
-            }
-        }
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
-    Ok(out)
+    ledger_io::load_all_failures(paths)
 }

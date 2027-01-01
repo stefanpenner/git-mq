@@ -1,5 +1,4 @@
 use anyhow::{anyhow, bail, Result};
-use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -159,8 +158,7 @@ fn watch_item_inner(
             match &item.state {
                 ItemState::Landed => return Ok(WatchOutcome::Landed(Box::new(item.clone()))),
                 ItemState::Quarantined(_) => {
-                    let fail_path = paths.failure_path(id);
-                    let failure_card_json = fs::read_to_string(&fail_path).ok();
+                    let failure_card_json = crate::engine::ledger_io::load_failure_card_json(paths, id);
                     return Ok(WatchOutcome::Quarantined {
                         item: Box::new(item.clone()),
                         failure_card_json,

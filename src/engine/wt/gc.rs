@@ -7,7 +7,7 @@ use crate::core::failure::{FailureReport, CARD_KIND_ABANDONED_WORKTREE};
 use crate::core::state::{EventRecord, ItemState, QuarantineReason, QueueItem};
 use crate::engine::config::{load_trusted_target_config, MqConfig};
 use crate::engine::git::{GitRepo, LinkedWorktreeInfo};
-use crate::engine::lock::{write_atomic, MqPaths, StateLock};
+use crate::engine::lock::{MqPaths, StateLock};
 use crate::engine::metrics::now_unix;
 use crate::engine::store::append_event;
 use crate::engine::sync::{latest_target_sha, run_hook_envs};
@@ -425,8 +425,9 @@ pub fn sweep_expired_leases(
             updated.failure_id = Some(wt_card_id(&updated.name));
             updated.updated_at = now;
             save_lease_unlocked(paths, &updated)?;
-            // Remove any stale claim ref so the newly Claimable card is immediately claimable.
+            // Remove any stale claim so the newly Claimable card is immediately claimable.
             let card_id = wt_card_id(&updated.name);
+            let _ = crate::engine::ledger_io::remove_local_claim_locked(paths, &card_id);
             repo.delete_local_ref(&format!(
                 "{}{}",
                 cfg.queue.normalized_claimed_prefix(),
@@ -639,34 +640,20 @@ pub fn on_lease_claimed(
     save_lease_unlocked(paths, &lease)?;
 
     if remove_abandoned_card {
-        let _ = fs::remove_file(paths.failure_path(&wt_card_id(lease_name)));
+        let _ = crate::engine::ledger_io::remove_failure_card_locked(paths, &wt_card_id(lease_name));
     }
     Ok(Some(lease))
 }
 
 
 fn has_active_quarantine_for_lease(paths: &MqPaths, lease_name: &str) -> bool {
-    let Ok(entries) = fs::read_dir(&paths.failures_dir) else {
+    let Ok(list) = crate::engine::ledger_io::load_all_failures(paths) else {
         return false;
     };
-    for ent in entries.flatten() {
-        let path = ent.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(rep) = serde_json::from_str::<FailureReport>(&raw) else {
-            continue;
-        };
-        if rep.kind != CARD_KIND_ABANDONED_WORKTREE
+    list.iter().any(|rep| {
+        rep.kind != CARD_KIND_ABANDONED_WORKTREE
             && (rep.slug == lease_name || rep.lease_id.as_deref() == Some(lease_name))
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 fn write_abandoned_card(
@@ -764,8 +751,8 @@ fn write_abandoned_card(
     };
 
     let json = report.to_bounded_json();
+    crate::engine::ledger_io::save_failure_card_locked(paths, &card_id, &json)?;
     let card_path = paths.failure_path(&card_id);
-    write_atomic(&card_path, json.as_bytes())?;
     Ok(card_path)
 }
 

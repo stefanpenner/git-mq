@@ -499,21 +499,24 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
             .iter()
             .map(|c| format!("{}{c}", cfg.queue.normalized_claimed_prefix())),
     );
-    let intent = SubmitIntent {
-        state,
-        submitted,
-        obsolete_refs,
-        cards,
-    };
-    write_atomic(&paths.root.join(INTENT), &serde_json::to_vec(&intent)?)?;
+    let remove_claims = cards.clone();
     repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &sha)?;
     if let Some(pid) = opts.register_watcher_pid {
         crate::engine::fixer::write_watcher_pid(&paths.root, &id, pid);
     }
-    intent.commit(paths)?;
+    for name in &obsolete_refs {
+        let _ = GitRepo::run_git(repo.root(), &["update-ref", "-d", name]);
+    }
+    crate::engine::ledger_io::commit_submit_locked(
+        paths,
+        &state,
+        submitted,
+        cards,
+        remove_claims,
+    )?;
     drop(lock);
     if let Some(remote) = queue_remote {
-        for name in &intent.obsolete_refs {
+        for name in &obsolete_refs {
             let _ = GitRepo::run_git(repo.root(), &["push", &remote, &format!(":{name}")]);
         }
     }
@@ -562,7 +565,6 @@ impl SubmitIntent {
     fn commit(&self, paths: &MqPaths) -> Result<()> {
         for lease in &self.submitted {
             wt::validate_lease_name(&lease.name)?;
-            wt::lease::save_lease_unlocked(paths, lease)?;
         }
         let repo_root = paths
             .root
@@ -574,7 +576,13 @@ impl SubmitIntent {
         for card in &self.cards {
             let _ = fs::remove_file(paths.failure_path(card));
         }
-        crate::engine::store::save_state(paths, &self.state)?;
+        crate::engine::ledger_io::commit_submit_locked(
+            paths,
+            &self.state,
+            self.submitted.clone(),
+            self.cards.clone(),
+            self.cards.clone(),
+        )?;
         fs::remove_file(paths.root.join(INTENT))?;
         Ok(())
     }
@@ -783,7 +791,8 @@ pub fn retry_item(
         repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &item.sha)?;
         repo.delete_ref(queue_remote.as_deref(), &failed_ref)?;
         let _ = repo.delete_ref(queue_remote.as_deref(), &claimed_ref);
-        let _ = fs::remove_file(paths.failure_path(&item.id));
+        let _ = crate::engine::ledger_io::remove_local_claim_locked(paths, &item.id);
+        let _ = crate::engine::ledger_io::remove_failure_card_locked(paths, &item.id);
 
         item.dispatch_until = None;
         item.state = ItemState::Queued;
@@ -899,7 +908,8 @@ pub fn cancel_in_state(
         let _ = repo.delete_ref(remote, &item.ref_name);
         let _ = repo.delete_ref(remote, &failed_ref);
         let _ = repo.delete_ref(remote, &claimed_ref);
-        let _ = fs::remove_file(paths.failure_path(&item.id));
+        let _ = crate::engine::ledger_io::remove_local_claim_locked(paths, &item.id);
+        let _ = crate::engine::ledger_io::remove_failure_card_locked(paths, &item.id);
         append_event(
             paths,
             &EventRecord {
@@ -1174,8 +1184,11 @@ pub(super) fn quarantine_item(
     };
 
     let json = report.to_bounded_json();
-    let fail_path = paths.failure_path(&item.id);
-    write_atomic(&fail_path, json.as_bytes())?;
+    crate::engine::ledger_io::save_failure_card_locked(paths, &item.id, &json)?;
+    if !cfg.hooks.on_fail.trim().is_empty() {
+        let fail_path = paths.failure_path(&item.id);
+        let _ = write_atomic(&fail_path, json.as_bytes());
+    }
     repo.move_to_failed_ref(remote, &item.ref_name, &failed_ref, &item.sha)?;
 
     item.state = ItemState::Quarantined(detail.reason);

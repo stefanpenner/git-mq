@@ -46,6 +46,7 @@ pub struct FixReport {
 /// has already taken over. Background wrappers inherit this responsibility.
 struct FixClaim<'a> {
     repo: &'a GitRepo,
+    item_id: String,
     name: String,
     sha: String,
     remote: Option<String>,
@@ -97,11 +98,24 @@ impl Drop for FixClaim<'_> {
                     &format!(":{}", self.name),
                 ],
             );
+            let _ = GitRepo::run_git(
+                self.repo.common_dir(),
+                &["update-ref", "-d", &self.name, &self.sha],
+            );
+        } else {
+            let paths = MqPaths::from_common_dir(self.repo.common_dir());
+            if let Ok(_lock) = crate::engine::lock::StateLock::acquire_blocking(&paths) {
+                let _ = crate::engine::ledger_io::release_local_claim_if_matching_locked(
+                    &paths,
+                    &self.item_id,
+                    &self.sha,
+                );
+            }
+            let _ = GitRepo::run_git(
+                self.repo.common_dir(),
+                &["update-ref", "-d", &self.name, &self.sha],
+            );
         }
-        let _ = GitRepo::run_git(
-            self.repo.common_dir(),
-            &["update-ref", "-d", &self.name, &self.sha],
-        );
         let _ = fs::remove_file(process_path(self.repo, &self.sha));
     }
 }
@@ -264,6 +278,7 @@ pub fn run_fix(repo: &GitRepo, paths: &MqPaths, opts: &FixOptions) -> Result<Fix
     let item_id = lease.item_id;
     let mut guard = FixClaim {
         repo,
+        item_id: item_id.clone(),
         name: format!("{}{}", cfg.queue.normalized_claimed_prefix(), item_id),
         sha: lease.lease_sha,
         remote: super::drain::effective_queue_remote(repo, &cfg, opts.local_only),
@@ -385,11 +400,15 @@ pub fn run_detached_fixer(
     let (cfg, _, _, _) = load_trusted_target_config(repo, false)?;
     let _guard = FixClaim {
         repo,
+        item_id: item_id.to_string(),
         name: format!("{}{}", cfg.queue.normalized_claimed_prefix(), item_id),
         sha: std::env::var("MQ_FIX_CLAIM_SHA")
             .ok()
             .filter(|sha| {
-                matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit())
+                (matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit()))
+                    || sha
+                        .strip_prefix("ledger-seq-")
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
             })
             .unwrap_or_default(),
         remote: std::env::var("MQ_FIX_CLAIM_REMOTE")

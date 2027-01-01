@@ -243,7 +243,6 @@ sans_io src/cli/commands.rs::std::fs
 sans_io src/cli/commands.rs::std::process
 sans_io src/cli/mcp.rs::std::env
 sans_io src/cli/mcp.rs::std::process
-sans_io src/engine/app.rs::std::fs
 sans_io src/engine/app.rs::std::process
 sans_io src/engine/app.rs::std::thread::sleep
 sans_io src/engine/bazel.rs::std::env
@@ -269,7 +268,6 @@ sans_io src/engine/impact.rs::std::env
 sans_io src/engine/impact.rs::std::fs
 sans_io src/engine/impact.rs::std::process
 sans_io src/engine/ledger_io.rs::std::fs
-sans_io src/engine/ledger_io.rs::std::time::SystemTime
 sans_io src/engine/lock.rs::std::fs
 sans_io src/engine/metrics.rs::std::env
 sans_io src/engine/metrics.rs::std::fs

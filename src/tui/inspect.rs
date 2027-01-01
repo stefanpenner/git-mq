@@ -190,11 +190,10 @@ pub fn read_tail_log(log_path: &Path, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
-/// Read the `<=2 KB` `failure.json` card for the selected item (or latest failure).
+/// Read the `<=2 KB` failure card for the selected item (or latest failure) from `ledger.log`.
 pub fn read_failure_card(paths: &MqPaths, selected: Option<&QueueItem>) -> String {
     if let Some(it) = selected {
-        let p = paths.failure_path(&it.id);
-        if let Ok(raw) = fs::read_to_string(&p) {
+        if let Some(raw) = crate::engine::ledger_io::load_failure_card_json(paths, &it.id) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                 return serde_json::to_string_pretty(&val).unwrap_or(raw);
             }

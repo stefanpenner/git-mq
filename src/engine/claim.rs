@@ -34,21 +34,24 @@ pub struct ClaimReport {
     pub next_action: String,
 }
 
-/// Read the current lease on `item_id`, if any (syncing remote claimed refs first).
+/// Read the current lease on `item_id`, if any.
+/// Local mode reads directly from `ledger.log` (0 `git` forks); remote mode syncs `refs/mq/claimed/*`.
 pub fn read_claim(
     repo: &GitRepo,
     cfg: &MqConfig,
     remote: Option<&str>,
     item_id: &str,
 ) -> Option<ClaimLease> {
-    let ref_name = format!("{}{item_id}", cfg.queue.normalized_claimed_prefix());
     if let Some(rem) = remote {
+        let ref_name = format!("{}{item_id}", cfg.queue.normalized_claimed_prefix());
         repo.fetch_ref_prefix(rem, &cfg.queue.normalized_claimed_prefix());
+        let (sha, body) = repo.read_lease_ref(&ref_name)?;
+        let mut lease: ClaimLease = serde_json::from_str(&body).ok()?;
+        lease.lease_sha = sha;
+        return Some(lease);
     }
-    let (sha, body) = repo.read_lease_ref(&ref_name)?;
-    let mut lease: ClaimLease = serde_json::from_str(&body).ok()?;
-    lease.lease_sha = sha;
-    Some(lease)
+    let paths = MqPaths::from_common_dir(repo.common_dir());
+    crate::engine::ledger_io::read_local_claim(&paths, item_id)
 }
 
 /// True when `item_id` currently has an unexpired active claim.
@@ -139,43 +142,79 @@ pub fn claim_failure(
         }
 
         let ref_name = format!("{claimed_prefix}{}", fail.item_id);
-        let existing = repo.read_lease_ref(&ref_name).and_then(|(sha, body)| {
-            serde_json::from_str::<ClaimLease>(&body).ok().map(|mut l| {
-                l.lease_sha = sha;
-                l
-            })
-        });
-
-        let expected_old = match existing {
-            Some(ref cur)
-                if cur.expires_at > now
-                    && !super::fixer::crashed(repo, cur)
-                    && (cur.owner != owner || owner == "git-mq-fix") =>
-            {
-                last_owner = Some(cur.clone());
-                continue;
+        let won_lease: Option<ClaimLease> = if let Some(rem) = remote.as_deref() {
+            let existing = repo.read_lease_ref(&ref_name).and_then(|(sha, body)| {
+                serde_json::from_str::<ClaimLease>(&body).ok().map(|mut l| {
+                    l.lease_sha = sha;
+                    l
+                })
+            });
+            let expected_old = match existing {
+                Some(ref cur)
+                    if cur.expires_at > now
+                        && !super::fixer::crashed(repo, cur)
+                        && (cur.owner != owner || owner == "git-mq-fix") =>
+                {
+                    last_owner = Some(cur.clone());
+                    continue;
+                }
+                Some(ref prior) => Some(prior.lease_sha.as_str()),
+                None => None,
+            };
+            let mut lease = ClaimLease {
+                item_id: fail.item_id.clone(),
+                owner: owner.to_string(),
+                claimed_at: now,
+                expires_at: now.saturating_add(ttl),
+                lease_sha: String::new(),
+            };
+            let payload = serde_json::to_string(&lease)?;
+            let commit_sha = repo.create_lease_commit(&payload)?;
+            if repo.cas_update_ref(Some(rem), &ref_name, &commit_sha, expected_old)? {
+                lease.lease_sha = commit_sha;
+                Some(lease)
+            } else {
+                repo.fetch_ref_prefix(rem, &claimed_prefix);
+                if let Some((sha, body)) = repo.read_lease_ref(&ref_name) {
+                    if let Ok(mut cur) = serde_json::from_str::<ClaimLease>(&body) {
+                        cur.lease_sha = sha;
+                        last_owner = Some(cur);
+                    }
+                }
+                None
             }
-            // Same owner renews; an expired claim on a still-owned item is a renewal/transfer.
-            Some(ref prior) => Some(prior.lease_sha.as_str()),
-            None => None,
+        } else {
+            let _lock = crate::engine::lock::StateLock::acquire_blocking(paths)?;
+            match crate::engine::ledger_io::cas_local_claim_locked(
+                paths,
+                &fail.item_id,
+                owner,
+                now,
+                ttl,
+                &|cur| super::fixer::crashed(repo, cur),
+            )? {
+                Ok(lease) => Some(lease),
+                Err(cur) => {
+                    last_owner = Some(cur);
+                    None
+                }
+            }
         };
 
-        let mut lease = ClaimLease {
-            item_id: fail.item_id.clone(),
-            owner: owner.to_string(),
-            claimed_at: now,
-            expires_at: now.saturating_add(ttl),
-            lease_sha: String::new(),
-        };
-        let payload = serde_json::to_string(&lease)?;
-        let commit_sha = repo.create_lease_commit(&payload)?;
-        if repo.cas_update_ref(remote.as_deref(), &ref_name, &commit_sha, expected_old)? {
-            lease.lease_sha = commit_sha;
+        if let Some(lease) = won_lease {
             if queue_item.is_some() {
                 if let Err(e) =
                     extend_owner_window(repo, paths, &cfg, &fail.item_id, Some(owner), ttl)
                 {
-                    let _ = repo.delete_ref(remote.as_deref(), &ref_name);
+                    if remote.is_some() {
+                        let _ = repo.delete_ref(remote.as_deref(), &ref_name);
+                    } else if let Ok(_lock) = crate::engine::lock::StateLock::acquire_blocking(paths)
+                    {
+                        let _ = crate::engine::ledger_io::remove_local_claim_locked(
+                            paths,
+                            &fail.item_id,
+                        );
+                    }
                     let msg = e.to_string();
                     return Ok(ClaimReport {
                         status: if msg.contains("handed off") {
@@ -243,16 +282,6 @@ pub fn claim_failure(
                 worktree_path,
                 next_action,
             });
-        }
-        // Lost the CAS race to another concurrent fixer; refresh and continue.
-        if let Some(rem) = remote.as_deref() {
-            repo.fetch_ref_prefix(rem, &claimed_prefix);
-        }
-        if let Some((sha, body)) = repo.read_lease_ref(&ref_name) {
-            if let Ok(mut cur) = serde_json::from_str::<ClaimLease>(&body) {
-                cur.lease_sha = sha;
-                last_owner = Some(cur);
-            }
         }
     }
 

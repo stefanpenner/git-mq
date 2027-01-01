@@ -59,6 +59,11 @@ impl Failure {
 }
 
 fn has_claim(repo: &GitRepo, cfg: &MqConfig, id: &str, now: u64) -> Result<bool> {
+    let paths = MqPaths::from_common_dir(repo.common_dir());
+    if let Some(claim) = super::ledger_io::read_local_claim(&paths, id) {
+        anyhow::ensure!(claim.item_id == id, "claim ID mismatch for {id}");
+        return Ok(claim.expires_at > now && !super::fixer::crashed(repo, &claim));
+    }
     let name = format!("{}{id}", cfg.queue.normalized_claimed_prefix());
     let Some((_, sha)) = repo.list_refs(&name)?.into_iter().find(|(r, _)| *r == name) else {
         return Ok(false);

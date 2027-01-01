@@ -79,7 +79,6 @@ impl MqPaths {
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(&self.logs_dir)?;
-        fs::create_dir_all(&self.failures_dir)?;
         fs::create_dir_all(&self.snapshots_dir)?;
         fs::create_dir_all(&self.local_blob_dir)?;
         Ok(())

@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::core::ledger::PhaseCounts;
 use crate::core::state::{ActiveBatch, BisectNode, FailureReceipt, ItemState, QueueItem, QueueState};
 
-pub const COMPAT_RECENT_LANDED_LIMIT: usize = 32;
 pub const KEEP_RECENT_LANDED_FULL: usize = 64;
 pub const MAX_LATENCY_SAMPLES: usize = 256;
 
@@ -391,47 +390,6 @@ pub fn compute_queue_delta(
         .map(|i| i.id.clone())
         .collect();
     (upserted, removed)
-}
-
-/// Build a compact compatibility projection of `QueueState` for `state.json`
-/// (all active non-landed items + the most recent `COMPAT_RECENT_LANDED_LIMIT` landed items).
-pub fn build_compact_state_compat(state: &QueueState) -> QueueState {
-    let mut active = Vec::new();
-    let mut landed = Vec::new();
-    for item in &state.items {
-        if matches!(item.state, ItemState::Landed) {
-            landed.push(item.clone());
-        } else {
-            active.push(item.clone());
-        }
-    }
-    if landed.len() > COMPAT_RECENT_LANDED_LIMIT {
-        let keep_from = landed.len() - COMPAT_RECENT_LANDED_LIMIT;
-        landed.drain(0..keep_from);
-    }
-    let mut items = landed;
-    items.extend(active);
-    let mut out = state.clone();
-    out.items = items;
-    out
-}
-
-pub fn merge_external_state_file(base: Option<QueueState>, ext: QueueState) -> QueueState {
-    let Some(mut prev) = base else {
-        return ext;
-    };
-    let ext_ids: HashSet<String> = ext.items.iter().map(|i| i.id.clone()).collect();
-    let mut preserved_landed: Vec<QueueItem> = prev
-        .items
-        .drain(..)
-        .filter(|i| matches!(i.state, ItemState::Landed) && !ext_ids.contains(&i.id))
-        .collect();
-    let mut merged = ext;
-    if !preserved_landed.is_empty() {
-        preserved_landed.extend(merged.items);
-        merged.items = preserved_landed;
-    }
-    merged
 }
 
 pub fn item_phase_label(state: &ItemState) -> &'static str {
