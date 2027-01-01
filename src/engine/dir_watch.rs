@@ -503,4 +503,39 @@ mod tests {
             "after unlink, watcher drops stale fd until recreated"
         );
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ledger_log_watcher_wakes_immediately_on_append_and_survives_compaction_rename() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let mq_dir = tmp.path().join("mq");
+        std::fs::create_dir_all(&mq_dir).unwrap();
+        let ledger = mq_dir.join("ledger.log");
+        std::fs::write(&ledger, b"snap1").unwrap();
+
+        let mut w = DirWatcher::new_dirs(&[ledger.as_path(), mq_dir.as_path()]).unwrap();
+        w.drain_pending();
+
+        // Pure append to ledger.log modifies the file vnode (not mq_dir) and must wake immediately.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+        f.write_all(b"delta1").unwrap();
+        drop(f);
+        assert_eq!(w.wait(Duration::from_millis(50)), WaitOutcome::Changed);
+        w.drain_pending();
+
+        // Atomic compaction rename swaps ledger.log's inode and must re-register seamlessly.
+        let tmp_log = mq_dir.join("ledger.log.tmp");
+        std::fs::write(&tmp_log, b"snap2").unwrap();
+        std::fs::rename(&tmp_log, &ledger).unwrap();
+        assert_eq!(w.wait(Duration::from_millis(50)), WaitOutcome::Changed);
+        w.drain_pending();
+
+        // Subsequent append on the NEW inode must also wake immediately.
+        let mut f2 = std::fs::OpenOptions::new().append(true).open(&ledger).unwrap();
+        f2.write_all(b"delta2").unwrap();
+        drop(f2);
+        assert_eq!(w.wait(Duration::from_millis(50)), WaitOutcome::Changed);
+    }
 }

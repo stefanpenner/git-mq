@@ -332,7 +332,7 @@ pub fn run_daemon_loop(repo: &GitRepo, paths: &MqPaths, opts: &DrainOptions) -> 
         Ok(())
     });
 
-    let mut dir_watcher = DirWatcher::new_dirs(&[&paths.root]).ok();
+    let mut dir_watcher = DirWatcher::new_dirs(&[&paths.ledger_log, &paths.root]).ok();
     let mut force_drain = true;
     let mut was_idle = false;
     let mut last_fp: Option<u64> = None;

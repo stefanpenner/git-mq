@@ -245,7 +245,7 @@ pub fn watch<'a>(
 ) -> Result<Report<'a>> {
     let start = Instant::now();
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
-    let mut watcher = DirWatcher::new_dirs(&[&paths.root]).ok();
+    let mut watcher = DirWatcher::new_dirs(&[&paths.ledger_log, &paths.root]).ok();
     let poll_fallback = Duration::from_millis(poll_ms.max(25));
     let tick_interval = Duration::from_secs(3);
     let mut last_tick: Option<Instant> = None;
