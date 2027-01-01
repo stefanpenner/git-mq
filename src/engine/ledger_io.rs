@@ -881,7 +881,7 @@ pub fn save_queue_state_locked(
 ) -> Result<()> {
     let started = Instant::now();
     paths.ensure_dirs()?;
-    let _ = force_migrate_legacy_locked(paths)?;
+    let migrated = force_migrate_legacy_locked(paths)?;
 
     let ledger_img = load_ledger_image(paths).ok();
     let full_landed_in_qs = ledger_img
@@ -896,6 +896,17 @@ pub fn save_queue_state_locked(
         .unwrap_or(0);
     let ledger_prev = ledger_img.and_then(|img| img.hydrated_queue_state());
     let (upserted, removed) = compute_queue_delta(ledger_prev.as_ref(), after);
+    let needs_landed_compact = full_landed_in_qs > KEEP_RECENT_LANDED_FULL * 2;
+    if !migrated
+        && !needs_landed_compact
+        && upserted.is_empty()
+        && removed.is_empty()
+        && ledger_prev
+            .as_ref()
+            .is_some_and(|prev| crate::core::ledger_types::queue_header_unchanged(prev, after))
+    {
+        return Ok(());
+    }
     let wake_ids: Vec<(String, &'static str)> = upserted
         .iter()
         .map(|it| (it.id.clone(), item_phase_label(&it.state)))

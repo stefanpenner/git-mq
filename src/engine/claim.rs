@@ -381,6 +381,27 @@ pub fn reap_expired_owners_in_state(
     Ok(out)
 }
 
+fn has_reapable_expired_owner(paths: &MqPaths, state: &QueueState, now: u64) -> bool {
+    let mut lease_ctx = None;
+    for item in &state.items {
+        if !(item.state.is_active_failure()
+            && !item.owner_alive(now)
+            && item.dispatch_until.is_none_or(|t| t <= now))
+        {
+            continue;
+        }
+        let ctx = lease_ctx.get_or_insert_with(|| wt::build_lease_dep_context_for_state(paths, state));
+        let descendants = unlanded_descendants(&state.items, &item.id, ctx);
+        if descendants
+            .iter()
+            .any(|d| state.items.iter().any(|i| &i.id == d && matches!(i.state, ItemState::Queued)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Waiter-side reaper (`submit --wait` / `watch` loops, drain start). Returns reaped/cancelled ids.
 pub fn reap_expired_owners(repo: &GitRepo, paths: &MqPaths, local_only: bool) -> Result<Vec<String>> {
     let (cfg, _) = load_trusted_config(repo, None, None, None)?;
@@ -389,13 +410,10 @@ pub fn reap_expired_owners(repo: &GitRepo, paths: &MqPaths, local_only: bool) ->
     let target_branch =
         repo.detect_target_branch(target_remote.as_deref(), &cfg.queue.target_branch)?;
     let now = now_unix();
-    // Cheap read-only probe first so idle waiters never take StateLock.
+    // Cheap read-only probe first so idle waiters (including expired failures with no
+    // queued dependents) never acquire StateLock or append no-op ledger frames.
     let probe = load_state(paths, repo, &target_branch, "", cfg.queue.batch_size);
-    if !probe
-        .items
-        .iter()
-        .any(|i| i.state.is_active_failure() && !i.owner_alive(now))
-    {
+    if !has_reapable_expired_owner(paths, &probe, now) {
         return Ok(Vec::new());
     }
     let cancelled = update_state(paths, repo, &target_branch, "", cfg.queue.batch_size, |state| {

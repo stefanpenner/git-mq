@@ -104,3 +104,46 @@ fn ensure_wake_bell_is_idempotent_and_preserves_existing_payload() {
     let after = fs::read(paths.wake_path("item-1")).unwrap();
     assert_eq!(before, after);
 }
+
+#[test]
+fn noop_queue_state_save_skips_ledger_append_and_header_change_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = MqPaths::from_common_dir(tmp.path());
+    paths.ensure_dirs().unwrap();
+
+    let mut qs = QueueState {
+        repo_name: "demo".into(),
+        target_branch: "main".into(),
+        target_sha: "sha1".into(),
+        paused: false,
+        daemon_pid: None,
+        batch_counter: 1,
+        consecutive_failures: 0,
+        effective_batch_size: 4,
+        updated_at: 100,
+        active_batch: None,
+        last_bisect_tree: None,
+        lifetime_quarantined: 0,
+        lifetime_conflicts: 0,
+        lifetime_gate_failures: 0,
+        failure_receipts: Vec::new(),
+        replacements: BTreeMap::new(),
+        items: vec![sample_item("q-1", ItemState::Queued)],
+    };
+    save_queue_state_locked(&paths, None, &qs, 1).unwrap();
+    let len_after_first = fs::metadata(&paths.ledger_log).unwrap().len();
+    let seq_after_first = load_ledger_image(&paths).unwrap().ledger.seq;
+
+    // Identical state with bumped `updated_at` must NOT append a no-op QueueDelta frame.
+    qs.updated_at = 200;
+    save_queue_state_locked(&paths, None, &qs, 1).unwrap();
+    assert_eq!(fs::metadata(&paths.ledger_log).unwrap().len(), len_after_first);
+    assert_eq!(load_ledger_image(&paths).unwrap().ledger.seq, seq_after_first);
+
+    // Changing a persisted header field (e.g. target_sha) must append and advance seq.
+    qs.target_sha = "sha2".into();
+    qs.updated_at = 300;
+    save_queue_state_locked(&paths, None, &qs, 1).unwrap();
+    assert!(fs::metadata(&paths.ledger_log).unwrap().len() > len_after_first);
+    assert_eq!(load_ledger_image(&paths).unwrap().ledger.seq, seq_after_first + 1);
+}

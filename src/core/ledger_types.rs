@@ -392,6 +392,25 @@ pub fn compute_queue_delta(
     (upserted, removed)
 }
 
+/// True when `prev` and `after` have identical persisted queue metadata (ignoring `updated_at`).
+pub fn queue_header_unchanged(prev: &QueueState, after: &QueueState) -> bool {
+    prev.repo_name == after.repo_name
+        && prev.target_branch == after.target_branch
+        && prev.target_sha == after.target_sha
+        && prev.paused == after.paused
+        && prev.daemon_pid == after.daemon_pid
+        && prev.batch_counter == after.batch_counter
+        && prev.consecutive_failures == after.consecutive_failures
+        && prev.effective_batch_size == after.effective_batch_size
+        && prev.active_batch == after.active_batch
+        && prev.last_bisect_tree == after.last_bisect_tree
+        && prev.lifetime_quarantined == after.lifetime_quarantined
+        && prev.lifetime_conflicts == after.lifetime_conflicts
+        && prev.lifetime_gate_failures == after.lifetime_gate_failures
+        && prev.replacements == after.replacements
+        && prev.failure_receipts == after.failure_receipts
+}
+
 pub fn item_phase_label(state: &ItemState) -> &'static str {
     match state {
         ItemState::Queued => "queued",
