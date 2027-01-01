@@ -1186,6 +1186,49 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, strict: bool, json: bool) -> Resu
         }
     }
     let ok = errors.is_empty();
+    let paused = paths.is_paused();
+    let needs_hooks = cfg.queue.direct_push != crate::engine::config::DirectPushPolicy::Allow;
+    let has_config_err = errors
+        .iter()
+        .any(|e| e.contains(".mq.toml") || e.contains("trusted config"));
+    let mut next_actions: Vec<String> = Vec::new();
+    if !trusted_cfg_on_target && !local_cfg_exists {
+        next_actions.push("git mq init".into());
+    } else if has_config_err {
+        next_actions.push(format!(
+            "Fix .mq.toml on `{target_branch}` and re-run: git mq doctor --strict"
+        ));
+    } else if !trusted_cfg_on_target && local_cfg_exists {
+        next_actions.push(format!(
+            "Commit .mq.toml to `{target_branch}` so gates are trusted."
+        ));
+    }
+    if needs_hooks {
+        let any_unmanaged = hook_status == PrePushHookStatus::Unmanaged
+            || pre_commit_status == PrePushHookStatus::Unmanaged;
+        let any_missing = hook_status == PrePushHookStatus::Missing
+            || pre_commit_status == PrePushHookStatus::Missing;
+        if any_unmanaged {
+            next_actions.push("git mq hook install --force".into());
+        } else if any_missing {
+            next_actions.push("git mq hook install".into());
+        }
+    }
+    if driver_binary_ok == Some(false) {
+        next_actions.push(format!(
+            "Install `{}` or update [impact] in .mq.toml.",
+            impact_driver_name.as_deref().unwrap_or("impact driver")
+        ));
+    }
+    if cache_corrupt {
+        next_actions.push(format!(
+            "Remove corrupt cache under {} and re-prime.",
+            paths.cache_dir.display()
+        ));
+    }
+    if paused {
+        next_actions.push("git mq resume".into());
+    }
 
     let report = serde_json::json!({
         "ok": ok,
@@ -1199,7 +1242,7 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, strict: bool, json: bool) -> Resu
         "trusted_config_on_target": trusted_cfg_on_target,
         "policy_digest": cfg.verify_policy_digest(),
         "gates_count": cfg.gates.len(),
-        "paused": paths.is_paused(),
+        "paused": paused,
         "worktree_exists": paths.default_worktree.join(".git").exists(),
         "direct_push_policy": cfg.queue.direct_push,
         "pre_push_hook": hook_status,
@@ -1226,31 +1269,33 @@ fn cmd_doctor(repo: &GitRepo, paths: &MqPaths, strict: bool, json: bool) -> Resu
         "ledger": ledger_sre,
         "errors": errors,
         "warnings": warnings,
+        "next_actions": next_actions,
     });
     emit(&report, json, || {
-        if ok {
-            format!(
-                "doctor OK{}: repo={} target={} gates={} driver={} cache={} (skr1={} bdlt_snaps={}) trusted_cfg_on_target={} pre_push_hook={} pre_commit_hook={} direct_push={}",
-                if strict { " (strict)" } else { "" },
-                repo.root().display(),
-                target_branch,
-                cfg.gates.len(),
-                impact_driver_name.as_deref().unwrap_or("none"),
-                cache_readiness,
-                skr1_ready,
-                bdlt_snapshots_count,
-                trusted_cfg_on_target,
-                hook_status.as_str(),
-                pre_commit_status.as_str(),
-                cfg.queue.direct_push.as_str()
-            )
-        } else {
-            format!(
-                "doctor FAILED ({} error(s)): {}",
-                errors.len(),
-                errors.join("; ")
-            )
-        }
+        crate::cli::doctor_fmt::format_doctor_human(&crate::cli::doctor_fmt::DoctorSummaryView {
+            repo_name: &repo.repo_name(),
+            target_branch: &target_branch,
+            strict,
+            ok,
+            gates_count: cfg.gates.len(),
+            trusted_cfg_on_target,
+            local_cfg_exists,
+            has_config_err,
+            impact_driver: impact_driver_name.as_deref(),
+            driver_binary_ok,
+            cache_readiness,
+            cache_corrupt,
+            skr1_bytes,
+            bdlt_snapshots_count,
+            direct_push: cfg.queue.direct_push,
+            pre_push_hook: hook_status,
+            pre_commit_hook: pre_commit_status,
+            paused,
+            ledger: ledger_sre.as_ref(),
+            errors: &errors,
+            warnings: &warnings,
+            next_actions: &next_actions,
+        })
     })?;
     Ok(if strict && !ok { 1 } else { 0 })
 }

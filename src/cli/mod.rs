@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod doctor_fmt;
 pub mod mcp;
 
 use anyhow::Result;
