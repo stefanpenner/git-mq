@@ -266,6 +266,8 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
             }));
         }
     }
+    let ledger = crate::engine::ledger_io::ledger_golden_signals(paths).ok();
+    let drain_lock_held = DrainLock::is_held(paths);
     Ok(serde_json::json!({
         "repo": state.repo_name,
         "target_branch": state.target_branch,
@@ -273,6 +275,7 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         "behind_target": behind_target,
         "paused": state.paused,
         "daemon_pid": state.daemon_pid,
+        "drain_lock_held": drain_lock_held,
         "counts": {
             "queued": queued,
             "blocked": blocked.len(),
@@ -284,6 +287,7 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         "locks": active_locks,
         "active_batch": state.active_batch,
         "stats": stats,
+        "ledger": ledger,
         "next_action": next_action,
         "items": state.items,
     }))
