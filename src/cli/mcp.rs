@@ -1,4 +1,5 @@
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 
@@ -132,6 +133,8 @@ fn tool_definitions() -> Value {
                     "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
                     "after": { "type": "array", "items": { "type": "string" } },
                     "replaces": { "type": "string" },
+                    "author_family": { "type": "string", "enum": ["anthropic", "openai", "google"] },
+                    "author_model": { "type": "string" },
                     "group": { "type": "string" },
                     "task_id": { "type": "string" },
                     "owner": { "type": "string" },
@@ -234,6 +237,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string" },
                     "group": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["feature", "repair"] },
+                    "locks": { "type": "array", "items": { "type": "string" } },
                     "from": { "type": "array", "items": { "type": "string" } },
                     "after": { "type": "array", "items": { "type": "string" } },
                     "path": { "type": "string" },
@@ -347,8 +352,8 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .get("no_preflight")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
-                    author_family: None,
-                    author_model: None,
+                    author_family: args.get("author_family").map(Deserialize::deserialize).transpose()?,
+                    author_model: args.get("author_model").map(Deserialize::deserialize).transpose()?,
                     register_watcher_pid: wait.then(std::process::id),
                 },
                 force_drain,
@@ -503,7 +508,10 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                 repo,
                 paths,
                 &WtNewOptions {
-                    kind: Default::default(),
+                    kind: args.get("kind")
+                        .map(Deserialize::deserialize)
+                        .transpose()?
+                        .unwrap_or_default(),
                     name: wt_name,
                     from,
                     after,

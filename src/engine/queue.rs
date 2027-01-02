@@ -10,6 +10,7 @@ use crate::core::scheduler::{
 use crate::core::state::{EventRecord, ItemState, Priority, QuarantineReason, QueueItem, QueueState};
 use crate::engine::config::{load_trusted_config, load_trusted_target_config, MqConfig};
 use crate::engine::drain::{effective_queue_remote, effective_remote, BatchFailDetail};
+use crate::engine::executor::GateAuthor;
 use crate::engine::git::{GitRepo, PreflightResult};
 use crate::engine::lock::{write_atomic, DrainLock, FastLaneLock, MqPaths};
 use crate::engine::metrics::now_unix;
@@ -203,7 +204,33 @@ pub fn detect_inflight_overlaps(
     warnings
 }
 
-/// Enqueue a commit (default HEAD) into `refs/mq/queue/<id>` and `state.json`.
+fn publish_item(repo: &GitRepo, remote: Option<&str>, item: &QueueItem) -> Result<()> {
+    if remote.is_some() && (item.author_family.is_some() || item.author_model.is_some()) {
+        let metadata = serde_json::to_string(&GateAuthor::from(item))?;
+        let tag = repo.create_queue_tag(&item.sha, &metadata)?;
+        repo.publish_queue_ref(remote, &item.ref_name, &tag)
+    } else {
+        repo.publish_queue_ref(remote, &item.ref_name, &item.sha)
+    }
+}
+
+/// Decode only our annotated queue tags. Plain commit refs carry no author metadata.
+pub(super) fn resolve_queue_object(repo: &GitRepo, oid: String) -> Result<(String, GateAuthor)> {
+    let sha = repo.rev_parse(&format!("{oid}^{{commit}}"))?;
+    if oid == sha {
+        return Ok((oid, GateAuthor::default()));
+    }
+    let tag = GitRepo::run_git(repo.root(), &["cat-file", "tag", &oid])?;
+    let (header, body) = tag.split_once("\n\n").context("invalid queue tag")?;
+    let author = if header.lines().any(|line| line == super::git::QUEUE_AUTHOR_TAG) {
+        serde_json::from_str(body).context("invalid queue author metadata")?
+    } else {
+        GateAuthor::default()
+    };
+    Ok((sha, author))
+}
+
+/// Enqueue a commit (default HEAD) into `refs/mq/queue/<id>` and the ledger.
 pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Result<QueueItem> {
     paths.ensure_dirs()?;
     let (cfg, _, target_remote, target_branch) =
@@ -215,7 +242,7 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
 
     let spec = opts.branch.as_deref().unwrap_or("HEAD");
     let sha = repo
-        .rev_parse(spec)
+        .rev_parse(&format!("{spec}^{{commit}}"))
         .with_context(|| format!("cannot resolve branch/commit '{spec}'"))?;
     let branch_name = match &opts.branch {
         Some(b) => b.clone(),
@@ -399,6 +426,10 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         if !matches!(old.state, ItemState::Queued) && !old.state.is_active_failure() {
             bail!("cannot replace '{old_id}' while {}", old.state.label());
         }
+        item.author_family = item.author_family.or(old.author_family);
+        if item.author_model.is_none() {
+            item.author_model.clone_from(&old.author_model);
+        }
         if old.state.is_active_failure()
             && old.owner_expires_at.is_some()
             && !old.owner_alive(now_unix())
@@ -504,7 +535,7 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
             .map(|c| format!("{}{c}", cfg.queue.normalized_claimed_prefix())),
     );
     let remove_claims = cards.clone();
-    repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &sha)?;
+    publish_item(repo, queue_remote.as_deref(), &item)?;
     if let Some(pid) = opts.register_watcher_pid {
         crate::engine::fixer::write_watcher_pid(&paths.root, &id, pid);
     }
@@ -792,7 +823,7 @@ pub fn retry_item(
         }
         let failed_ref = format!("{}{}", cfg.queue.normalized_failed_prefix(), item.id);
         let claimed_ref = format!("{}{}", cfg.queue.normalized_claimed_prefix(), item.id);
-        repo.publish_queue_ref(queue_remote.as_deref(), &item.ref_name, &item.sha)?;
+        publish_item(repo, queue_remote.as_deref(), item)?;
         repo.delete_ref(queue_remote.as_deref(), &failed_ref)?;
         let _ = repo.delete_ref(queue_remote.as_deref(), &claimed_ref);
         let _ = crate::engine::ledger_io::remove_local_claim_locked(paths, &item.id);

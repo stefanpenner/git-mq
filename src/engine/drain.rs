@@ -1515,6 +1515,7 @@ fn reconcile_queue_refs(
     for (ref_name, sha) in refs {
         let id = ref_name.strip_prefix(&prefix).unwrap_or(&ref_name).to_string();
         if !known.contains(&id) {
+            let (sha, author) = super::queue::resolve_queue_object(repo, sha)?;
             state.items.push(QueueItem {
                 id: id.clone(),
                 slug: id.clone(),
@@ -1545,8 +1546,8 @@ fn reconcile_queue_refs(
                 lease_generation: None,
                 dispatch_until: None,
                 replaced_by: None,
-                author_family: None,
-                author_model: None,
+                author_family: author.author_family,
+                author_model: author.author_model,
                 traceparent: None,
             });
         }

@@ -39,6 +39,9 @@ require_distinct_family = false
 ## Worktree admission
 
 With a strict pool, `git mq wt new` rejects `--path` and fails when no safe slot remains.
+In a strict pool, `git mq wt adopt` accepts only configured slots.
+The scan skips unlanded or dirty worktrees outside the pool.
+When `git mq fix` creates a repair worktree, it reserves the lock `fix:<item_id>`.
 The brake controls new leases across linked worktrees. Existing leases and queue draining continue.
 
 - Use `git mq brake set red --reason "Build failures"` to block feature work.
@@ -58,10 +61,16 @@ The queue batches matching family and model values together.
 Gate commands receive `MQ_AUTHOR_FAMILY` and `MQ_AUTHOR_MODEL` when the submitter supplies them.
 
 Set `require_distinct_family = true` on a JSON review gate.
-When the author family is present, the gate must report a different family in `$MQ_SUMMARY_JSON`.
+The gate rejects a missing author family before it runs the command.
+The command must report a different reviewer family in `$MQ_SUMMARY_JSON`.
 For example, an Anthropic reviewer can write `{"reviewer_family":"anthropic"}`.
 The gate fails on a missing, blank, malformed, or matching family even when the command succeeds.
 The check relies on the submitter and gate to report their families accurately.
+
+A replacement inherits each author field unless you supply a new value.
+With `queue_sync = "remote"`, the queue ref carries an annotated Git tag when either author field exists.
+Use `git rev-parse '<queue-ref>^{commit}'` to read the submitted commit.
+Update all drainers before enabling the review gate.
 
 ## Build-graph scoping (`[impact]`)
 

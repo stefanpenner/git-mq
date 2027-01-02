@@ -11,7 +11,8 @@ pub enum BrakeLevel {
     Incident,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WorkKind {
     #[default]
     Feature,

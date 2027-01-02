@@ -168,8 +168,115 @@ printf '{"reviewer_family":"%s"}' "$(cat reviewer)" > "$MQ_SUMMARY_JSON"
     assert!(!repo.origin_files().contains(&"reviewer".into()));
 
     repo.commit_branch("other", &[("reviewer", "anthropic")]);
-    let good = repo.submit("other", "other", &flags);
+    let good = repo.submit("other", "other", &["--replaces", &bad]);
     assert_eq!(repo.mq_json(&["drain", "--once"])["landed"][0], good);
+}
+
+#[test]
+fn replacements_override_author_fields_independently() {
+    let repo = TestRepo::new("[queue]\nauto_drain = false\n");
+    repo.commit_branch("change", &[("file", "ok")]);
+    let first = repo.submit("change", "a", &["--author-family", "google", "--author-model", "one"]);
+    let second = repo.submit("change", "b", &["--replaces", &first, "--author-model", "two"]);
+    let item = &repo.mq_json(&["status"])["items"][0];
+    assert_eq!(item["author_family"], "google");
+    assert_eq!(item["author_model"], "two");
+    repo.submit("change", "c", &["--replaces", &second, "--author-family", "openai"]);
+    let item = &repo.mq_json(&["status"])["items"][0];
+    assert_eq!(item["author_family"], "openai");
+    assert_eq!(item["author_model"], "two");
+}
+
+#[test]
+fn remote_review_requires_author_and_preserves_commit_and_model() {
+    for (author, rejection) in [
+        (None, Some("author_family")),
+        (Some("openai"), Some("reviewer_family")),
+        (Some("google"), None),
+    ] {
+        let mut repo = TestRepo::new(r#"
+[queue]
+auto_drain = false
+queue_sync = "remote"
+[[gates]]
+name = "review"
+require_distinct_family = true
+run = '''
+printf '{"reviewer_family":"openai"}' > "$MQ_SUMMARY_JSON"
+'''
+"#);
+        let sha = repo.commit_branch("change", &[("change", "ok")]);
+        let mut flags = Vec::new();
+        if let Some(family) = author {
+            flags.extend(["--author-family", family, "--author-model", "model one"]);
+        }
+        let id = repo.submit("change", "change", &flags);
+
+        // Only the remote queue ref crosses the clone boundary.
+        repo.work = repo._tmp.path().join("drainer");
+        git(repo._tmp.path(), &["clone", repo.bare.to_str().unwrap(), "drainer"]);
+        git(&repo.work, &["config", "user.name", "Drainer"]);
+        git(&repo.work, &["config", "user.email", "drainer@example.com"]);
+        git(&repo.work, &["config", "commit.gpgsign", "false"]);
+        let report = repo.mq_json(&["drain", "--once"]);
+        if let Some(reason) = rejection {
+            assert_eq!(report["quarantined"][0], id, "{report}");
+            let card = repo.mq_json(&["failures", "--latest"]);
+            assert!(card["summary"].as_str().unwrap().contains(reason), "{card}");
+            assert!(!repo.origin_files().contains(&"change".into()));
+        } else {
+            assert_eq!(report["landed"][0], id, "{report}");
+            assert!(repo.origin_files().contains(&"change".into()));
+        }
+        let item = &repo.mq_json(&["status"])["items"][0];
+        assert_eq!(item["sha"], sha);
+        assert_eq!(item["author_family"].as_str(), author);
+        assert_eq!(item["author_model"].as_str(), author.map(|_| "model one"));
+        assert!(repo.origin_refs("refs/mq/queue/").is_empty());
+    }
+}
+
+#[test]
+fn fixer_creates_locked_repair_under_red_brake() {
+    let repo = TestRepo::new(r#"
+[queue]
+auto_drain = false
+[worktrees]
+require_locks = true
+[[gates]]
+name = "broken"
+run = "exit 1"
+[fixer]
+command = "test -f .git"
+"#);
+    repo.commit_branch("broken", &[("bad", "x")]);
+    let id = repo.submit("broken", "broken", &[]);
+    assert_eq!(repo.mq_json(&["drain", "--once"])["quarantined"][0], id);
+    assert!(repo.mq_json(&["wt", "dag"])["nodes"].as_array().unwrap().is_empty());
+    repo.mq_json(&["brake", "set", "red"]);
+    let fix = repo.mq_json(&["fix", "--item", &id]);
+    assert_eq!(fix["status"], "completed", "{fix}");
+    let dag = repo.mq_json(&["wt", "dag"]);
+    assert_eq!(dag["nodes"][0]["path"], fix["worktree"]);
+    assert_eq!(dag["nodes"][0]["locks"][0], format!("fix:{id}"));
+}
+
+#[test]
+fn strict_pool_rejects_adoption_outside_slots() {
+    let repo = TestRepo::new("[worktrees]\npool_size = 1\nallow_overflow = false\n");
+    repo.mq_json(&["wt", "new", "occupied"]);
+    let extra = repo._tmp.path().join("extra");
+    let path = extra.to_str().unwrap();
+    git(&repo.work, &["worktree", "add", "--detach", path, "main"]);
+    let (code, out, err) = repo.mq(&["wt", "adopt", path]);
+    assert_ne!(code, 0, "{out}");
+    assert!(format!("{out}{err}").contains("allow_overflow"));
+    fs::write(extra.join("unsaved"), "preserve").unwrap();
+    backdate_worktree_git_files(&extra, 600);
+    let scan = repo.mq_json(&["wt", "adopt", "--scan"]);
+    assert!(scan["adopted_claimable"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(extra.join("unsaved")).unwrap(), "preserve");
+    assert_eq!(repo.mq_json(&["wt", "dag"])["nodes"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -1984,6 +2091,8 @@ run = "exit 0"
         "repos not using wt must have zero wt state files"
     );
 
+    f.commit_branch("mcp-change", &[("mcp.txt", "ok")]);
+    f.mq_json(&["brake", "set", "red"]);
     // 2. MCP exposes mq_wt_new, mq_wt_renew, mq_wt_dag, mq_wt_rm and executes them cleanly.
     let mut child = bin_cmd()
         .current_dir(&f.work)
@@ -1996,10 +2105,13 @@ run = "exit 0"
     {
         let stdin = child.stdin.as_mut().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#).unwrap();
-        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mq_wt_new","arguments":{{"name":"mcp-wt","owner":"mcp-bot"}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mq_wt_new","arguments":{{"name":"mcp-wt","owner":"mcp-bot","kind":"repair"}}}}}}"#).unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"mq_wt_renew","arguments":{{"name":"mcp-wt","ttl":3600}}}}}}"#).unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"mq_wt_dag","arguments":{{}}}}}}"#).unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"mq_wt_rm","arguments":{{"name":"mcp-wt"}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"mq_submit","arguments":{{"branch":"mcp-change","author_family":"google","author_model":"model two"}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"mq_submit","arguments":{{"author_family":"unknown"}}}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"mq_wt_new","arguments":{{"name":"invalid","kind":"unknown"}}}}}}"#).unwrap();
     }
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
@@ -2007,7 +2119,16 @@ run = "exit 0"
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 5);
+    assert_eq!(lines.len(), 8);
+    for response in &lines[6..] {
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("unknown variant"));
+    }
+    let status = f.mq_json(&["status"]);
+    let item = status["items"].as_array().unwrap().iter()
+        .find(|item| item["branch"] == "mcp-change").unwrap();
+    assert_eq!(item["author_family"], "google");
+    assert_eq!(item["author_model"], "model two");
     let tools = lines[0]["result"]["tools"].as_array().unwrap();
     for expected in ["mq_wt_new", "mq_wt_renew", "mq_wt_dag", "mq_wt_rm"] {
         assert!(
@@ -2015,7 +2136,13 @@ run = "exit 0"
             "missing MCP tool {expected}"
         );
     }
-    for resp in &lines[1..] {
+    for (tool, fields) in [("mq_submit", ["author_family", "author_model"]), ("mq_wt_new", ["kind", "locks"])] {
+        let schema = &tools.iter().find(|t| t["name"] == tool).unwrap()["inputSchema"];
+        for field in fields {
+            assert!(!schema["properties"][field].is_null(), "{tool}.{field}");
+        }
+    }
+    for resp in &lines[1..6] {
         assert!(
             resp["result"].get("isError").is_none(),
             "MCP tool call returned error: {resp}"

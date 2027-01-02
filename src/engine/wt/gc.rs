@@ -28,6 +28,12 @@ use crate::engine::wt::ops::format_dag_human;
 #[cfg(test)]
 use crate::engine::wt::{DagNode, DagReport};
 
+fn can_adopt(path: &Path, main_root: &Path, cfg: &MqConfig) -> bool {
+    cfg.worktrees.pool_size == 0
+        || cfg.worktrees.allow_overflow
+        || is_pool_slot_path(path, main_root, cfg)
+}
+
 /// `git mq wt adopt [path]` (single linked worktree in-place -> `Active`).
 pub fn wt_adopt_single(
     repo: &GitRepo,
@@ -78,6 +84,9 @@ pub fn wt_adopt_single(
         );
     }
 
+    if !can_adopt(&target_canon, &main_root, &cfg) {
+        bail!("adopting a worktree outside the pool requires allow_overflow = true");
+    }
     let existing_leases = strict_leases(paths)?;
     let base_name = target_canon
         .file_name()
@@ -250,6 +259,11 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             continue;
         }
 
+        // A claimable lease can become active without another pool allocation.
+        if !can_adopt(&canon, &main_root, &cfg) {
+            skipped.push(wt_display);
+            continue;
+        }
         // Case 3: Dirty OR has unlanded commits -> adopt into Claimable + write <=2 KB card!
         let base_name = canon
             .file_name()

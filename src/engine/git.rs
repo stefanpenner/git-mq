@@ -3,6 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub(super) const QUEUE_AUTHOR_TAG: &str = "tag git-mq-author-v1";
+
 /// Result of applying a single queued item onto the candidate HEAD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyResult {
@@ -494,6 +496,26 @@ impl GitRepo {
         } else {
             self.rev_parse(&format!("refs/heads/{target_branch}"))
         }
+    }
+
+    /// Bind metadata to the exact commit in one remote ref. No refs/tags entry is created.
+    pub(super) fn create_queue_tag(&self, sha: &str, metadata: &str) -> Result<String> {
+        let mut child = Command::new("git")
+            .current_dir(&self.root)
+            .arg("mktag")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().context("missing git mktag stdin")?;
+        let write = writeln!(
+            input,
+            "object {sha}\ntype commit\n{QUEUE_AUTHOR_TAG}\ntagger git-mq <git-mq@local> 0 +0000\n\n{metadata}"
+        );
+        drop(input);
+        let oid = git_stdout(child.wait_with_output()?, &["mktag"])?;
+        write?;
+        Ok(oid.trim().to_string())
     }
 
     /// Create or update a local ref (`refs/mq/queue/<id>`) and optionally push it to `remote`.
@@ -1157,12 +1179,16 @@ impl GitRepo {
             .args(args)
             .output()
             .with_context(|| format!("failed to spawn git {}", args.join(" ")))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("git {} failed: {}", args.join(" "), stderr.trim());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        git_stdout(out, args)
     }
+}
+
+fn git_stdout(out: std::process::Output, args: &[&str]) -> Result<String> {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn conflicted_files(wt_path: &Path) -> Vec<String> {

@@ -14,7 +14,7 @@ use crate::engine::executor::{
 };
 
 /// Result of running a single gate.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GateOutcome {
     pub name: String,
     pub passed: bool,
@@ -363,7 +363,24 @@ fn run_single_gate(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("MQ_SUMMARY_JSON");
-    let required_author = ctx.author.author_family.filter(|_| gate.require_distinct_family);
+    let required_author = if gate.require_distinct_family {
+        let Some(family) = ctx.author.author_family else {
+            let summary = "missing author_family for review gate. Submit with --author-family".to_string();
+            let message = format!("[git-mq] {summary}\n");
+            append_log(&log_path, &message);
+            append_log(current_log, &message);
+            return Ok(GateOutcome {
+                name: gate.name.clone(),
+                log_path,
+                summary,
+                passed: false,
+                ..Default::default()
+            });
+        };
+        Some(family)
+    } else {
+        None
+    };
     let summary_path = gate_summary_path(logs_dir, batch_number, &safe_name, required_author.is_some());
 
     let total_start = Instant::now();
@@ -719,7 +736,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_requires_distinct_family_only_for_opted_in_gates_with_known_authors() {
+    fn review_requires_both_families_only_for_opted_in_gates() {
         use crate::core::state::AuthorFamily;
         use crate::engine::executor::{GateAuthor, LocalShellExecutor};
 
@@ -749,7 +766,13 @@ mod tests {
         }
         assert!(run(true, author, r#"{"reviewer_family":"google"}"#).passed());
         assert!(run(false, author, same).passed());
-        assert!(run(true, None, "").passed());
+        assert!(run(false, None, "").passed());
+        for summary in ["", same] {
+            let result = run(true, None, summary);
+            assert!(!result.passed());
+            assert!(result.results[0].summary.contains("author_family"));
+            assert_eq!(result.results[0].attempts, 0);
+        }
     }
 
     #[test]

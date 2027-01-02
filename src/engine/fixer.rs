@@ -361,7 +361,7 @@ fn resolve_fixer_worktree(
             name: wt_name,
             from: Vec::new(),
             after: Vec::new(),
-            locks: Vec::new(),
+            locks: vec![format!("fix:{item_id}")],
             path: None,
             owner: Some("git-mq-fix".into()),
             session: None,

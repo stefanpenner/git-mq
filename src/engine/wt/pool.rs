@@ -173,9 +173,9 @@ pub(super) fn is_pool_slot_path(wt_path: &Path, main_root: &Path, cfg: &MqConfig
     let Some(suffix) = name.strip_prefix(effective_slot_prefix(cfg)) else {
         return false;
     };
-    suffix
-        .parse::<usize>()
-        .is_ok_and(|idx| (1..=cfg.worktrees.pool_size).contains(&idx))
+    suffix.parse::<usize>().is_ok_and(|idx| {
+        (1..=cfg.worktrees.pool_size).contains(&idx) && name == slot_name_for_index(cfg, idx)
+    })
 }
 
 pub(super) fn allocate_free_slot_unlocked(
