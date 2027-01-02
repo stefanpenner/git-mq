@@ -34,6 +34,11 @@ pub enum Command {
     Drain(DrainArgs),
     /// Show queue state, active batch, and explicit next_action guidance.
     Status,
+    /// Control admission of new feature worktrees.
+    Brake {
+        #[command(subcommand)]
+        action: BrakeAction,
+    },
     /// Rebase the current clean worktree onto the latest target branch tip.
     Sync {
         #[arg(long)]
@@ -163,8 +168,27 @@ pub enum Command {
     Ui,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum BrakeAction {
+    /// Set the repository brake and replace its reason.
+    Set {
+        #[arg(value_enum)]
+        level: crate::engine::brake::BrakeLevel,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Show the current brake and reason.
+    Status,
+}
+
 #[derive(Debug, Args)]
 pub struct SubmitArgs {
+    /// Model family that authored the change.
+    #[arg(long, value_enum)]
+    pub author_family: Option<crate::core::state::AuthorFamily>,
+    /// Model identifier to provide to review gates.
+    #[arg(long)]
+    pub author_model: Option<String>,
     #[arg(long)]
     pub branch: Option<String>,
     #[arg(long)]
@@ -268,6 +292,9 @@ pub enum WtAction {
     New {
         /// Unique lease name (e.g. feat-auth).
         name: String,
+        /// Repairs remain eligible during red and incident levels.
+        #[arg(long, value_enum, default_value = "feature")]
+        kind: crate::engine::brake::WorkKind,
         /// Parent lease(s) to branch from (repeat for diamond merge-base; auto-adds to deps).
         #[arg(long)]
         from: Vec<String>,

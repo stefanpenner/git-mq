@@ -1,14 +1,35 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::fs::OpenOptions;
 use std::io::Write;
 
 use crate::core::failure::FailureReport;
 use crate::core::state::{EventRecord, QueueState};
+use crate::engine::brake::Brake;
 use crate::engine::git::GitRepo;
 use crate::engine::ledger_io;
-use crate::engine::lock::{MqPaths, StateLock};
+use crate::engine::lock::{write_atomic, MqPaths, StateLock};
 use crate::engine::metrics::now_unix;
 use std::time::Instant;
+
+impl Brake {
+    pub fn set(&self, paths: &MqPaths) -> Result<()> {
+        let _lock = StateLock::acquire_blocking(paths)?;
+        write_atomic(&paths.root.join("brake.json"), &serde_json::to_vec(self)?)
+    }
+
+    pub fn status(paths: &MqPaths) -> Result<Self> {
+        let lock = StateLock::acquire_blocking(paths)?;
+        Self::read(paths, &lock)
+    }
+
+    pub(crate) fn read(paths: &MqPaths, _lock: &StateLock) -> Result<Self> {
+        match std::fs::read(paths.root.join("brake.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("invalid brake.json"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).context("cannot read brake.json"),
+        }
+    }
+}
 
 /// Load `state.json` from `<git-common-dir>/mq/state.json` or initialize a clean default.
 pub fn load_state(

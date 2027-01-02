@@ -151,6 +151,7 @@ impl WorktreeLease {
 /// Options for `git mq wt new`.
 #[derive(Debug, Clone)]
 pub struct WtNewOptions {
+    pub kind: crate::engine::brake::WorkKind,
     pub name: String,
     pub from: Vec<String>,
     pub after: Vec<String>,

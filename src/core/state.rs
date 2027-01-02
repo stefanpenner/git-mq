@@ -116,6 +116,25 @@ impl ItemState {
     }
 }
 
+/// Family reported by the submitting author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthorFamily {
+    Anthropic,
+    Openai,
+    Google,
+}
+
+impl AuthorFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Google => "google",
+        }
+    }
+}
+
 /// Immutable submission record paired with its current lifecycle state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueItem {
@@ -141,6 +160,10 @@ pub struct QueueItem {
     pub repro_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_family: Option<AuthorFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -717,6 +740,8 @@ mod tests {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         }
     }

@@ -93,6 +93,7 @@ pub fn execute_guest_control_request(
     };
 
     let mut command = shell_command(&req.cmd);
+    req.author.apply_env(&mut command);
     command
         .current_dir(workdir)
         .env(&req.summary_env_key, &summary_path)

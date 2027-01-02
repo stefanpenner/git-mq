@@ -32,6 +32,10 @@ pub struct LandedTombstone {
     pub group: Option<String>,
     #[serde(rename = "o", default, skip_serializing_if = "Option::is_none")]
     pub origin_session: Option<String>,
+    #[serde(rename = "af", default, skip_serializing_if = "Option::is_none")]
+    pub author_family: Option<crate::core::state::AuthorFamily>,
+    #[serde(rename = "am", default, skip_serializing_if = "Option::is_none")]
+    pub author_model: Option<String>,
 }
 
 impl LandedTombstone {
@@ -46,6 +50,8 @@ impl LandedTombstone {
             lease_id: it.lease_id.clone(),
             group: it.group.clone(),
             origin_session: it.origin_session.clone(),
+            author_family: it.author_family,
+            author_model: it.author_model.clone(),
         }
     }
 
@@ -66,6 +72,8 @@ impl LandedTombstone {
             failure_summary: None,
             repro_cmd: None,
             submitted_by: None,
+            author_family: self.author_family,
+            author_model: self.author_model.clone(),
             session: None,
             base_sha: None,
             lease_id: self.lease_id.clone(),

@@ -115,6 +115,64 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn admission_brake_is_shared_across_worktrees() {
+    let repo = TestRepo::new("[worktrees]\npool_size = 0\nallow_overflow = false\n");
+    assert_eq!(repo.mq_json(&["--json", "brake", "status"])["level"], "green");
+    for level in ["red", "incident"] {
+        let set = repo.mq_json(&["brake", "set", level, "--reason", "errors"]);
+        assert_eq!(set["level"], level);
+        assert_eq!(set["reason"], "errors");
+        assert_eq!(repo.mq_json(&["brake", "status", "--json"]), set);
+        let (code, out, _) = repo.mq(&["--json", "wt", "new", "feature"]);
+        assert_eq!(code, 1);
+        let denied: Value = serde_json::from_str(&out).unwrap();
+        assert!(denied["next_action"].as_str().unwrap().contains("--kind repair"));
+        assert!(!repo.work.join(".worktrees/feature").exists());
+    }
+    let repair = repo.mq_json(&["wt", "new", "fix", "--kind", "repair"]);
+    let out = bin_cmd()
+        .current_dir(repair["lease"]["path"].as_str().unwrap())
+        .args(["brake", "set", "amber"])
+        .output().unwrap();
+    assert!(out.status.success());
+    let status = repo.mq_json(&["brake", "status"]);
+    assert_eq!(status["level"], "amber");
+    assert!(status["reason"].is_null());
+    repo.mq_json(&["wt", "new", "feature", "--kind", "feature"]);
+}
+
+#[test]
+fn review_gate_checks_persisted_authors_before_landing() {
+    let repo = TestRepo::new(r#"
+[queue]
+auto_drain = false
+[[gates]]
+name = "review"
+require_distinct_family = true
+run = '''
+test "$MQ_AUTHOR_MODEL" = "model one" || exit 1
+test "$MQ_AUTHOR_FAMILY" = "openai" || exit 2
+printf '{"reviewer_family":"%s"}' "$(cat reviewer)" > "$MQ_SUMMARY_JSON"
+'''
+"#);
+    assert_ne!(repo.mq(&["submit", "--author-family", "unknown"]).0, 0);
+    let flags = ["--author-family", "openai", "--author-model", "model one"];
+    repo.commit_branch("same", &[("reviewer", "openai")]);
+    let bad = repo.submit("same", "same", &flags);
+    let status = repo.mq_json(&["status"]);
+    assert_eq!(status["items"][0]["author_family"], "openai");
+    assert_eq!(status["items"][0]["author_model"], "model one");
+    assert_eq!(repo.mq_json(&["drain", "--once"])["quarantined"][0], bad);
+    let card = repo.mq_json(&["failures", "--latest"]);
+    assert!(card["summary"].as_str().unwrap().contains("reviewer_family"));
+    assert!(!repo.origin_files().contains(&"reviewer".into()));
+
+    repo.commit_branch("other", &[("reviewer", "anthropic")]);
+    let good = repo.submit("other", "other", &flags);
+    assert_eq!(repo.mq_json(&["drain", "--once"])["landed"][0], good);
+}
+
+#[test]
 fn t1_speculative_4_branch_batch_lands_in_one_verify_run() {
     let tmp = TempDir::new().unwrap();
     let counter = tmp.path().join("verify_count");

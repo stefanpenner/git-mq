@@ -115,6 +115,9 @@ impl MqConfig {
             if !gate_names.insert(g.name.as_str()) {
                 bail!("duplicate [[gates]] name '{}'", g.name);
             }
+            if g.require_distinct_family && g.summary_format != SummaryFormat::Json {
+                bail!("gate '{}' requires a JSON summary for require_distinct_family", g.name);
+            }
             for pat in &g.paths {
                 Glob::new(pat).with_context(|| {
                     format!("invalid path glob '{pat}' on gate '{}'", g.name)
@@ -495,6 +498,8 @@ pub struct GateConfig {
     #[serde(default)]
     pub summary_env: Option<String>,
     #[serde(default)]
+    pub require_distinct_family: bool,
+    #[serde(default)]
     pub retry_exit_codes: Vec<i32>,
     #[serde(default)]
     pub retry_patterns: Vec<String>,
@@ -565,6 +570,8 @@ pub struct WorktreesConfig {
     pub default_ttl_secs: u64,
     pub protect: Vec<String>,
     pub pool_size: usize,
+    pub require_locks: bool,
+    pub allow_overflow: bool,
     pub slot_prefix: String,
     pub clean_ignored: bool,
     pub backend: WorktreeBackend,
@@ -577,6 +584,8 @@ impl Default for WorktreesConfig {
             default_ttl_secs: 1800,
             protect: Vec::new(),
             pool_size: 0,
+            require_locks: false,
+            allow_overflow: true,
             slot_prefix: default_slot_prefix(),
             clean_ignored: false,
             backend: WorktreeBackend::Git,
@@ -700,6 +709,7 @@ pub fn load_trusted_config(
             workers: 1,
             timeout_secs: default_timeout_secs(),
             summary_env: None,
+            require_distinct_family: false,
             retry_exit_codes: Vec::new(),
             retry_patterns: Vec::new(),
             max_retries: 0,
@@ -806,6 +816,32 @@ on_fail = ""
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_plane_defaults_and_strict_config() {
+        let gate = "[[gates]]\nname = 'review'\nrun = 'review'\n";
+        let defaults = MqConfig::parse_toml(gate).unwrap();
+        assert!(defaults.worktrees.allow_overflow);
+        assert!(!defaults.worktrees.require_locks);
+        assert!(!defaults.gates[0].require_distinct_family);
+
+        let strict = MqConfig::parse_toml(&format!(
+            "[worktrees]\nrequire_locks = true\nallow_overflow = false\n{gate}require_distinct_family = true"
+        )).unwrap();
+        assert!(!strict.worktrees.allow_overflow);
+        assert!(strict.worktrees.require_locks);
+        assert!(strict.gates[0].require_distinct_family);
+        assert_ne!(strict.verify_policy_digest(), defaults.verify_policy_digest());
+        for invalid in [
+            "[worktrees]\nrequire_lock = true".into(),
+            "[worktrees]\nallow_overflow = 1".into(),
+            format!("{gate}require_distinct_families = true"),
+            format!("{gate}require_distinct_family = 'true'"),
+            format!("{gate}require_distinct_family = true\nsummary_format = 'bazel_bep'"),
+        ] {
+            assert!(MqConfig::parse_toml(&invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn parses_full_dag_config() {

@@ -38,6 +38,8 @@ fn sample_item(id: &str, state: ItemState) -> QueueItem {
         owner_expires_at: None,
         owner_transfers: 0,
         replaced_by: None,
+        author_family: None,
+        author_model: None,
         traceparent: None,
     }
 }

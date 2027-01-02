@@ -35,6 +35,7 @@ pub struct GateOutcome {
 /// Shared execution context passed to `run_gates_with_context` / `run_gates_with_executor`.
 #[derive(Debug, Clone, Default)]
 pub struct GateRunContext<'a> {
+    pub author: crate::engine::executor::GateAuthor,
     pub batch_number: u64,
     pub changed_paths: &'a [String],
     /// Optional immutable [`VerifyPlan`] bound to `(base_sha, head_sha, policy_digest)`.
@@ -211,6 +212,16 @@ pub fn gate_matches_paths(patterns: &[String], changed_paths: &[String]) -> Resu
     Ok(changed_paths.iter().any(|p| set.is_match(p)))
 }
 
+fn gate_summary_path(logs_dir: &Path, batch: u64, name: &str, review: bool) -> PathBuf {
+    // Parallel gates can share a sanitized name. Never accept a sibling's review.
+    if review {
+        let (pid, seq) = crate::engine::proc::next_capture_id();
+        logs_dir.join(format!("batch-{batch}-{name}.review-{pid}-{seq}.summary.json"))
+    } else {
+        logs_dir.join(format!("batch-{batch}-{name}.summary.json"))
+    }
+}
+
 fn run_single_gate(
     gate: &GateConfig,
     worktree: &Path,
@@ -352,7 +363,8 @@ fn run_single_gate(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("MQ_SUMMARY_JSON");
-    let summary_path = logs_dir.join(format!("batch-{batch_number}-{safe_name}.summary.json"));
+    let required_author = ctx.author.author_family.filter(|_| gate.require_distinct_family);
+    let summary_path = gate_summary_path(logs_dir, batch_number, &safe_name, required_author.is_some());
 
     let total_start = Instant::now();
     let max_attempts = gate.max_retries.saturating_add(1);
@@ -381,7 +393,11 @@ fn run_single_gate(
             break;
         }
         attempts = attempt;
-        let _ = fs::remove_file(&summary_path);
+        if let Err(err) = fs::remove_file(&summary_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err).context("cannot clear previous gate summary");
+            }
+        }
         let header = format!(
             "[git-mq] gate '{}' attempt {attempt}/{max_attempts} (executor={}, mode={verify_mode}): {}\n",
             gate.name,
@@ -404,6 +420,7 @@ fn run_single_gate(
 
         let exec_out = executor.execute_cancellable(
             &ExecutorRequestV1 {
+                author: ctx.author.clone(),
                 schema_version: 1,
                 gate_name: gate.name.clone(),
                 cmd: gate.run.clone(),
@@ -438,7 +455,7 @@ fn run_single_gate(
             ctx.cancel,
         )?;
         if let Some(ref json_str) = exec_out.summary_json {
-            let _ = fs::write(&summary_path, json_str.as_bytes());
+            fs::write(&summary_path, json_str.as_bytes()).context("cannot write gate summary")?;
         }
         append_log(&log_path, &exec_out.output);
         append_log(current_log, &exec_out.output);
@@ -448,26 +465,32 @@ fn run_single_gate(
         last_attestation = exec_out.attestation;
 
         if !timed_out && last_code == Some(0) {
+            let harvested = harvest_summary(&summary_path, gate.summary_format);
+            let rejection = required_author.and_then(|a| harvested.review_rejection(a.as_str()));
+            if let Some(reason) = &rejection {
+                let message = format!("[git-mq] {reason}\n");
+                append_log(&log_path, &message);
+                append_log(current_log, &message);
+            }
             if let Some(sp) = gate_span.take() {
                 sp.finish(
-                    true,
+                    rejection.is_none(),
                     vec![
                         ("git_mq.attempts".into(), attempts.to_string()),
                         ("git_mq.exit_code".into(), "0".into()),
                     ],
                 );
             }
-            let harvested = harvest_summary(&summary_path, gate.summary_format);
             return Ok(GateOutcome {
                 name: gate.name.clone(),
-                passed: true,
+                passed: rejection.is_none(),
                 skipped: false,
                 timed_out: false,
                 exit_code: Some(0),
                 attempts,
                 elapsed_secs: total_start.elapsed().as_secs_f64(),
                 log_path,
-                summary: format!("passed in {:.1}s", total_start.elapsed().as_secs_f64()),
+                summary: rejection.unwrap_or_else(|| format!("passed in {:.1}s", total_start.elapsed().as_secs_f64())),
                 tail: String::new(),
                 failed_targets: Vec::new(),
                 passed_targets: harvested.passed_targets,
@@ -590,10 +613,25 @@ fn matched_retry_pattern<'a>(patterns: &'a [String], output: &str) -> Option<&'a
 
 #[derive(Debug, Default)]
 pub(crate) struct HarvestedSummary {
+    pub(crate) reviewer_family: Option<String>,
     pub(crate) summary: Option<String>,
     pub(crate) failed_targets: Vec<String>,
     pub(crate) passed_targets: Vec<String>,
     pub(crate) metrics: BTreeMap<String, serde_json::Value>,
+}
+
+impl HarvestedSummary {
+    fn review_rejection(&self, family: &str) -> Option<String> {
+        match self.reviewer_family.as_deref().map(str::trim) {
+            None | Some("") => Some(format!(
+                "missing reviewer_family in gate summary (author_family={family})"
+            )),
+            Some(reviewer) if reviewer.eq_ignore_ascii_case(family) => Some(format!(
+                "reviewer_family must differ from author_family ({family})"
+            )),
+            Some(_) => None,
+        }
+    }
 }
 
 fn harvest_summary(summary_path: &Path, format: SummaryFormat) -> HarvestedSummary {
@@ -657,6 +695,7 @@ fn harvest_json_summary(summary_path: &Path) -> HarvestedSummary {
             .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
         return HarvestedSummary {
+            reviewer_family: val.get("reviewer_family").and_then(|v| v.as_str()).map(str::to_owned),
             summary,
             failed_targets: extract_list("failed_targets"),
             passed_targets: extract_list("passed_targets"),
@@ -680,6 +719,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_requires_distinct_family_only_for_opted_in_gates_with_known_authors() {
+        use crate::core::state::AuthorFamily;
+        use crate::engine::executor::{GateAuthor, LocalShellExecutor};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run = |required: bool, author_family, summary: &str| {
+            let mut gate: GateConfig = toml::from_str("name = 'review'\nrun = 'true'").unwrap();
+            gate.require_distinct_family = required;
+            if !summary.is_empty() {
+                gate.run = format!(r#"printf '%s' '{summary}' > "$MQ_SUMMARY_JSON""#);
+            }
+            let ctx = GateRunContext {
+                author: GateAuthor { author_family, author_model: None },
+                ..Default::default()
+            };
+            run_gates(&[gate], root, root, &root.join("current"), &ctx, &LocalShellExecutor).unwrap()
+        };
+        let author = Some(AuthorFamily::Openai);
+        let same = r#"{"reviewer_family":"openai"}"#;
+        for summary in [
+            same, "", "{}", "malformed", r#"{"reviewer_family":" OpenAI "}"#,
+            r#"{"reviewer_family":" "}"#, r#"{"reviewer_family":123}"#,
+        ] {
+            let result = run(true, author, summary);
+            assert!(!result.passed(), "{summary}");
+            assert!(result.results[0].summary.contains("reviewer_family"));
+        }
+        assert!(run(true, author, r#"{"reviewer_family":"google"}"#).passed());
+        assert!(run(false, author, same).passed());
+        assert!(run(true, None, "").passed());
+    }
+
+    #[test]
     fn topo_waves_orders_dag_and_rejects_cycle() {
         let g = |name: &str, needs: &[&str]| GateConfig {
             name: name.into(),
@@ -692,6 +765,7 @@ mod tests {
             summary_format: SummaryFormat::Json,
             workers: 1,
             timeout_secs: 60,
+            require_distinct_family: false,
             summary_env: None,
             retry_exit_codes: Vec::new(),
             retry_patterns: Vec::new(),
@@ -783,6 +857,7 @@ mod tests {
             summary_format: SummaryFormat::Json,
             workers: 1,
             timeout_secs: 30,
+            require_distinct_family: false,
             summary_env: None,
             retry_exit_codes: vec![34],
             retry_patterns: vec!["spurious network error".into()],
@@ -811,6 +886,7 @@ mod tests {
                 trust_tier: TrustTier::Speculative,
                 cancel: None,
                 otel_tracer: None,
+                author: Default::default(),
             },
             &crate::engine::executor::LocalShellExecutor,
         )
@@ -839,6 +915,7 @@ mod tests {
             summary_format: SummaryFormat::Json,
             workers: 1,
             timeout_secs: 30,
+            require_distinct_family: false,
             summary_env: None,
             retry_exit_codes: Vec::new(),
             retry_patterns: Vec::new(),
@@ -868,6 +945,7 @@ mod tests {
                 trust_tier: TrustTier::Speculative,
                 cancel: None,
                 otel_tracer: None,
+                author: Default::default(),
             },
             &crate::engine::executor::LocalShellExecutor,
         )

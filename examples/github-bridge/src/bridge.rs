@@ -125,6 +125,8 @@ impl<C: GitHubClient> Bridge<C> {
                             local_only: false,
                             allow_dirty: true,
                             no_preflight: false,
+                            author_family: None,
+                            author_model: None,
                             register_watcher_pid: None,
                         },
                         false,

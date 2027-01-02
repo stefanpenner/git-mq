@@ -34,6 +34,9 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
     paths.ensure_dirs()?;
 
     let (cfg, _, remote, target_branch) = load_trusted_target_config(repo, false)?;
+    if cfg.worktrees.require_locks && opts.locks.is_empty() {
+        bail!("[worktrees] require_locks = true requires at least one --lock <scope>");
+    }
     let target_sha = latest_target_sha(repo, remote.as_deref(), &target_branch);
     if target_sha.is_empty() {
         bail!("cannot resolve target branch '{target_branch}'");
@@ -54,6 +57,7 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
     let main_root = repo.main_root();
     // Register dependencies under the same lock used by the expired-lease sweep.
     let lock = StateLock::acquire_blocking(paths)?;
+    crate::engine::brake::Brake::read(paths, &lock)?.admit(opts.kind)?;
     let existing = super::lease::strict_leases(paths)?;
     if !locks.is_empty() {
         for scope in &locks {
@@ -127,17 +131,26 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
         );
     }
 
+    let allocated_slot = if opts.path.is_none() && cfg.worktrees.pool_size > 0 {
+        allocate_free_slot_unlocked(&existing, &main_root, &cfg, &target_sha)
+    } else {
+        None
+    };
+    if cfg.worktrees.pool_size > 0 && !cfg.worktrees.allow_overflow && allocated_slot.is_none() {
+        if opts.path.is_some() {
+            bail!("--path bypasses the worktree pool and requires allow_overflow = true");
+        }
+        bail!(
+            "worktree pool full (pool_size = {}, allow_overflow = false). Release a slot before retrying.",
+            cfg.worktrees.pool_size
+        );
+    }
+
     // Determine base commit (0 -> target, 1 -> parent tip, 2+ -> clean diamond merge commit MB).
     let base_sha = match from_shas.len() {
         0 => target_sha.clone(),
         1 => from_shas[0].clone(),
         _ => repo.create_diamond_merge_base(&from_shas, &opts.name)?,
-    };
-
-    let allocated_slot = if opts.path.is_none() && cfg.worktrees.pool_size > 0 {
-        allocate_free_slot_unlocked(&existing, &main_root, &cfg, &target_sha)
-    } else {
-        None
     };
 
     let (slot_name, wt_path) = match (&opts.path, allocated_slot) {
@@ -877,6 +890,50 @@ fn ensure_worktrees_excluded(repo: &GitRepo, worktrees_dir: &str) {
 mod ergonomics_tests {
     use super::*;
     use crate::engine::sync::latest_target_sha;
+
+    #[test]
+    fn strict_pool_requires_a_lock_and_never_creates_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        GitRepo::run_git(root, &["init", "-b", "main"]).unwrap();
+        GitRepo::run_git(root, &["config", "user.name", "Test"]).unwrap();
+        GitRepo::run_git(root, &["config", "user.email", "test@example.com"]).unwrap();
+        fs::write(
+            root.join(".mq.toml"),
+            "[worktrees]\nrequire_locks = true\nallow_overflow = false\npool_size = 1\n",
+        ).unwrap();
+        GitRepo::run_git(root, &["add", ".mq.toml"]).unwrap();
+        GitRepo::run_git(root, &["commit", "-m", "strict pool"]).unwrap();
+        let repo = GitRepo::discover(root).unwrap();
+        let paths = MqPaths::from_common_dir(repo.common_dir());
+        let mut opts = WtNewOptions {
+            name: "first".into(),
+            kind: Default::default(),
+            from: vec![],
+            after: vec![],
+            locks: vec![],
+            path: None,
+            ttl: None,
+            owner: None,
+            session: None,
+            pid: None,
+            meta: Default::default(),
+        };
+        let create = |opts: &WtNewOptions| wt_new(&repo, &paths, opts);
+        assert!(create(&opts).unwrap_err().to_string().contains("--lock"));
+        opts.locks = vec!["   ".into()];
+        assert!(create(&opts).unwrap_err().to_string().contains("--lock"));
+        opts.locks = vec!["one".into()];
+        assert_eq!(create(&opts).unwrap().lease.slot.as_deref(), Some("wt-slot-1"));
+        opts.name = "second".into();
+        opts.locks = vec!["two".into()];
+        assert!(create(&opts).unwrap_err().to_string().contains("pool full"));
+        assert!(!root.join(".worktrees/second").exists());
+        opts.path = Some(root.join("other"));
+        assert!(create(&opts).unwrap_err().to_string().contains("--path"));
+        assert!(!root.join("other").exists());
+        assert_eq!(super::super::lease::strict_leases(&paths).unwrap().len(), 1);
+    }
 
     #[test]
     fn ensure_worktrees_excluded_is_idempotent_and_skips_absolute_paths() {

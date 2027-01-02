@@ -1,5 +1,6 @@
 pub mod app;
 pub mod bazel;
+pub mod brake;
 pub mod claim;
 pub mod config;
 pub mod dir_watch;

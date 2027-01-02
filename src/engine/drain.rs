@@ -803,6 +803,7 @@ fn verify_and_land_sub_batch(
         &paths.logs_dir,
         &paths.current_log,
         &GateRunContext {
+            author: (&sub[0]).into(),
             batch_number,
             changed_paths: &changed,
             verify_plan: Some(&verify_plan),
@@ -1544,6 +1545,8 @@ fn reconcile_queue_refs(
                 lease_generation: None,
                 dispatch_until: None,
                 replaced_by: None,
+                author_family: None,
+                author_model: None,
                 traceparent: None,
             });
         }
@@ -2002,6 +2005,7 @@ fn spawn_speculative_slot_b(
             &paths.logs_dir,
             &spec_current_log,
             &GateRunContext {
+                author: (&selected[0]).into(),
                 batch_number: spec_batch_num,
                 changed_paths: &changed,
                 verify_plan: Some(&verify_plan),

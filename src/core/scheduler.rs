@@ -754,11 +754,23 @@ pub fn select_batch_with_impact(
     let limit = max_batch.max(1);
     let prep = prepare_schedule(items, leases);
 
-    let batch = if impacts.is_empty() {
+    let mut batch = if impacts.is_empty() {
         admit_fifo_batch(&prep, limit)
     } else {
         admit_impact_batch(&prep, limit, impacts, policy, now_secs)
     };
+
+    // Gate commands receive one family/model pair. A prefix preserves dependency order.
+    if let Some(first) = batch.first() {
+        let items = prep.resolver.by_id();
+        let seed = items[first.as_str()];
+        if let Some(end) = batch.iter().position(|id| {
+            let item = items[id.as_str()];
+            item.author_family != seed.author_family || item.author_model != seed.author_model
+        }) {
+            batch.truncate(end);
+        }
+    }
 
     SchedulePlan {
         batch,
@@ -1322,8 +1334,27 @@ mod tests {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         }
+    }
+
+    #[test]
+    fn gate_batches_keep_one_author_family_and_model() {
+        use crate::core::state::AuthorFamily::{Google, Openai};
+        let mut items = [
+            mk("a", Priority::Normal, 1, &[], ItemState::Queued),
+            mk("b", Priority::Normal, 2, &["a"], ItemState::Queued),
+            mk("c", Priority::Normal, 3, &["b"], ItemState::Queued),
+        ];
+        items[1].author_family = Some(Openai);
+        assert_eq!(select_batch(&items, 3).batch, ["a"]);
+        items[0].author_family = Some(Openai);
+        items[2].author_family = Some(Google);
+        assert_eq!(select_batch(&items, 3).batch, ["a", "b"]);
+        items[0].author_model = Some("m1".into());
+        assert_eq!(select_batch(&items, 3).batch, ["a"]);
     }
 
     #[test]

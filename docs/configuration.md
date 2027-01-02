@@ -19,6 +19,8 @@ direct_push = "block"   # enforced by `git mq hook install` ("block", "block_dur
 [worktrees]
 dir = ".worktrees"
 pool_size = 4           # reuse wt-slot-1..4 with <dir>/<slug> task symlinks (0 = off)
+require_locks = false   # true requires at least one nonempty --lock scope
+allow_overflow = true   # false restricts new leases to available slots when pool_size > 0
 slot_prefix = "wt-slot-"
 clean_ignored = false   # keep ignored build directories warm across slot reuse
 default_ttl_secs = 1800
@@ -31,7 +33,35 @@ paths = ["src/**", "tests/**", "Cargo.toml"]
 retry_exit_codes = [34, 36, 75]   # retry transient infrastructure exit codes instead of bisecting
 retry_patterns = ["Operation timed out", "UNAVAILABLE"]   # retry matching transient log lines
 max_retries = 2
+require_distinct_family = false
 ```
+
+## Worktree admission
+
+With a strict pool, `git mq wt new` rejects `--path` and fails when no safe slot remains.
+The brake controls new leases across linked worktrees. Existing leases and queue draining continue.
+
+- Use `git mq brake set red --reason "Build failures"` to block feature work.
+- Check the level and reason with `git mq brake status --json`.
+- Use `git mq wt new fix-build --kind repair --lock build` for repairs.
+- Use `git mq brake set green` to resume feature work and clear the reason.
+
+Green and amber admit both kinds. Red and incident admit only repairs.
+The brake defaults to green. The work kind defaults to feature.
+Lock and pool limits apply to both kinds.
+
+## Cross-model review
+
+Submit with `git mq submit --author-family openai --author-model my-model`.
+Both flags are optional. Supported author families are `anthropic`, `openai`, and `google`.
+The queue batches matching family and model values together.
+Gate commands receive `MQ_AUTHOR_FAMILY` and `MQ_AUTHOR_MODEL` when the submitter supplies them.
+
+Set `require_distinct_family = true` on a JSON review gate.
+When the author family is present, the gate must report a different family in `$MQ_SUMMARY_JSON`.
+For example, an Anthropic reviewer can write `{"reviewer_family":"anthropic"}`.
+The gate fails on a missing, blank, malformed, or matching family even when the command succeeds.
+The check relies on the submitter and gate to report their families accurately.
 
 ## Build-graph scoping (`[impact]`)
 

@@ -224,6 +224,7 @@ pub(crate) fn harvest_bep_summary(summary_path: &Path) -> HarvestedSummary {
     };
 
     HarvestedSummary {
+        reviewer_family: None,
         summary,
         failed_targets: failed_vec,
         passed_targets: passed_vec,

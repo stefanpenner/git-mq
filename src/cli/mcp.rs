@@ -347,6 +347,8 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                         .get("no_preflight")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false),
+                    author_family: None,
+                    author_model: None,
                     register_watcher_pid: wait.then(std::process::id),
                 },
                 force_drain,
@@ -501,6 +503,7 @@ fn dispatch_tool(repo: &GitRepo, paths: &MqPaths, name: &str, args: &Value) -> R
                 repo,
                 paths,
                 &WtNewOptions {
+                    kind: Default::default(),
                     name: wt_name,
                     from,
                     after,

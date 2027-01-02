@@ -109,6 +109,8 @@ fn mk_item(spec: &SimSpec) -> QueueItem {
         lease_generation: None,
         dispatch_until: None,
         replaced_by: None,
+        author_family: None,
+        author_model: None,
         traceparent: None,
     }
 }
@@ -1066,6 +1068,8 @@ impl OvertakeSim {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         });
         let imp = if barrier {

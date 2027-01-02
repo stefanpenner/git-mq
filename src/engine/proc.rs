@@ -13,6 +13,11 @@ pub const MAX_CAPTURED_BYTES: u64 = 64 * 1024 * 1024;
 
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Unique across concurrent processes and captures within a process.
+pub(crate) fn next_capture_id() -> (u32, u64) {
+    (std::process::id(), CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Removes a temporary capture file on drop so errors never leak artifacts.
 pub struct TempFileGuard(pub PathBuf);
 
@@ -203,8 +208,7 @@ pub fn run_isolated_with_cancel(
     combine_stderr: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<IsolatedOutput> {
-    let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
+    let (pid, seq) = next_capture_id();
     let out_path = capture_stem.with_extension(format!("proc.{pid}.{seq}.out"));
     let err_path = capture_stem.with_extension(format!("proc.{pid}.{seq}.err"));
     if let Some(parent) = out_path.parent() {

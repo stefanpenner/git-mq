@@ -357,6 +357,7 @@ fn resolve_fixer_worktree(
         repo,
         paths,
         &WtNewOptions {
+            kind: crate::engine::brake::WorkKind::Repair,
             name: wt_name,
             from: Vec::new(),
             after: Vec::new(),

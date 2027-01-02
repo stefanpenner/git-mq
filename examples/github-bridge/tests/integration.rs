@@ -268,6 +268,8 @@ fn pure_reconcile_golden_invariant_stacking_and_fork_toctou() {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         }],
         ..Default::default()

@@ -1312,6 +1312,8 @@ mod tests {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         });
         queue.items.push(QueueItem {
@@ -1344,6 +1346,8 @@ mod tests {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         });
         AppState {
@@ -1503,6 +1507,8 @@ mod tests {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         });
         let rows = app.selectable_rows();

@@ -20,6 +20,8 @@ use crate::engine::wt;
 /// Options for `git mq submit`.
 #[derive(Debug, Clone)]
 pub struct SubmitOptions {
+    pub author_family: Option<crate::core::state::AuthorFamily>,
+    pub author_model: Option<String>,
     pub branch: Option<String>,
     pub name: Option<String>,
     pub priority: Priority,
@@ -320,6 +322,8 @@ pub fn submit_item(repo: &GitRepo, paths: &MqPaths, opts: &SubmitOptions) -> Res
         failure_summary: None,
         repro_cmd: None,
         submitted_by: effective_owner,
+        author_family: opts.author_family,
+        author_model: opts.author_model.clone(),
         session: effective_session,
         base_sha: leased_meta.as_ref().map(|m| m.base_sha.clone()),
         lease_id: leased_meta.as_ref().map(|m| m.lease_name.clone()),
@@ -1329,6 +1333,8 @@ mod tests {
             lease_generation: None,
             dispatch_until: None,
             replaced_by: None,
+            author_family: None,
+            author_model: None,
             traceparent: None,
         }
     }

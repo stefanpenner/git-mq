@@ -95,6 +95,7 @@ mod unix_impl {
             .as_secs();
 
         let ctrl_req = VsockControlRequest {
+            author: req.author.clone(),
             schema_version: 1,
             vm_id: guard.vm_id.clone(),
             gate_name: req.gate_name.clone(),

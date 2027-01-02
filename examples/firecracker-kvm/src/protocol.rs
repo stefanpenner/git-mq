@@ -9,6 +9,8 @@ pub const AC_UPDATE_NEEDLE_LEN: usize = AC_UPDATE_NEEDLE.len();
 /// Control request sent from host coordinator to Firecracker guest agent over `AF_VSOCK`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VsockControlRequest {
+    #[serde(flatten)]
+    pub author: git_mq::engine::executor::GateAuthor,
     pub schema_version: u32,
     pub vm_id: String,
     pub gate_name: String,

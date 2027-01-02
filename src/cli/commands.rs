@@ -1,7 +1,8 @@
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::fs;
-use crate::cli::{Command, DrainArgs, HookAction, SubmitArgs, TraceArgs, WtAction};
+use crate::cli::{BrakeAction, Command, DrainArgs, HookAction, SubmitArgs, TraceArgs, WtAction};
+use crate::engine::brake::{AdmissionDenied, Brake};
 use crate::core::failure::CARD_KIND_ABANDONED_WORKTREE;
 use crate::core::state::Priority;
 use crate::engine::app::{
@@ -42,6 +43,24 @@ pub fn dispatch(cmd: Command, json: bool) -> Result<i32> {
         Command::Submit(args) => cmd_submit(&repo, &paths, args, json),
         Command::Drain(args) => cmd_drain(&repo, &paths, args, json),
         Command::Status => cmd_status(&repo, &paths, json),
+        Command::Brake { action } => {
+            let brake = match action {
+                BrakeAction::Status => Brake::status(&paths)?,
+                BrakeAction::Set { level, reason } => {
+                    let brake = Brake { level, reason };
+                    brake.set(&paths)?;
+                    brake
+                }
+            };
+            emit(&brake, json, || {
+                let level = format!("{:?}", brake.level).to_lowercase();
+                match &brake.reason {
+                    Some(reason) => format!("{level} ({reason})"),
+                    None => level,
+                }
+            })?;
+            Ok(0)
+        }
         Command::Sync { local_only } => cmd_sync(&repo, local_only, json),
         Command::Stats { global } => cmd_stats(&repo, &paths, global, json),
         Command::Fix {
@@ -264,6 +283,8 @@ fn cmd_submit(repo: &GitRepo, paths: &MqPaths, args: SubmitArgs, json: bool) -> 
         repo,
         paths,
         &SubmitOptions {
+            author_family: args.author_family,
+            author_model: args.author_model,
             branch: args.branch,
             name: args.name,
             priority,
@@ -1370,6 +1391,7 @@ fn cmd_hook(repo: &GitRepo, paths: &MqPaths, action: HookAction, json: bool) -> 
 fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Result<i32> {
     match action {
         WtAction::New {
+            kind,
             name,
             from,
             after,
@@ -1384,10 +1406,11 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
             acceptance,
             activity_log,
         } => {
-            let rep = wt_new(
+            let rep = match wt_new(
                 repo,
                 paths,
                 &WtNewOptions {
+                    kind,
                     name,
                     from,
                     after,
@@ -1404,7 +1427,16 @@ fn cmd_wt(repo: &GitRepo, paths: &MqPaths, action: WtAction, json: bool) -> Resu
                         activity_log,
                     },
                 },
-            )?;
+            ) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    if let Some(denied) = err.downcast_ref::<AdmissionDenied>() {
+                        emit(denied, json, || denied.to_string())?;
+                        return Ok(1);
+                    }
+                    return Err(err);
+                }
+            };
             emit(&rep, json, || {
                 let slot_note = rep
                     .lease

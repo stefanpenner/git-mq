@@ -33,6 +33,8 @@ Core writes one `ExecutorRequestV1` JSON object to the executor's `stdin`, close
 |---|---|---|
 | `schema_version` | `u32` | Always `1`. Executors must reject unknown versions. |
 | `gate_name` | `string` | Gate name from `[[gates]]`. |
+| `author_family` | optional string | Export as `MQ_AUTHOR_FAMILY`. Clear the variable when the field is absent. |
+| `author_model` | optional string | Export as `MQ_AUTHOR_MODEL`. Clear the variable when the field is absent. |
 | `cmd` | `string` | Shell command from `[[gates]].run`. |
 | `worktree` | `string` | Path to the prepared host warm worktree at `candidate_sha`. |
 | `base_sha` | `string \| null` | Target branch base commit SHA. |

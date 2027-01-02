@@ -40,9 +40,44 @@ pub struct ExecAttestation {
     pub ac_write_blocked: bool,
 }
 
+/// Optional submission metadata shared by every item in a verification batch.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateAuthor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_family: Option<crate::core::state::AuthorFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_model: Option<String>,
+}
+
+impl GateAuthor {
+    pub fn apply_env(&self, command: &mut std::process::Command) {
+        for (key, value) in [
+            ("MQ_AUTHOR_FAMILY", self.author_family.map(|f| f.as_str())),
+            ("MQ_AUTHOR_MODEL", self.author_model.as_deref()),
+        ] {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+    }
+}
+
+impl From<&crate::core::state::QueueItem> for GateAuthor {
+    fn from(item: &crate::core::state::QueueItem) -> Self {
+        Self {
+            author_family: item.author_family,
+            author_model: item.author_model.clone(),
+        }
+    }
+}
+
 /// Canonical gate request shared by `LocalShellExecutor` and `[executor] kind = "cmd"` plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutorRequestV1 {
+    #[serde(flatten)]
+    pub author: GateAuthor,
     pub schema_version: u32,
     pub gate_name: String,
     pub cmd: String,
@@ -209,6 +244,7 @@ impl GateExecutor for LocalShellExecutor {
         for (k, v) in &req.otel_env {
             command.env(k, v);
         }
+        req.author.apply_env(&mut command);
 
         let out = run_isolated_with_cancel(
             &mut command,
@@ -349,6 +385,7 @@ mod tests {
 
     fn sample_req(dir: &Path, summary_path: &Path) -> ExecutorRequestV1 {
         ExecutorRequestV1 {
+            author: GateAuthor::default(),
             schema_version: 1,
             gate_name: "verify".into(),
             cmd: "echo hi".into(),
