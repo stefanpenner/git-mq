@@ -215,7 +215,11 @@ pub fn wt_new(repo: &GitRepo, paths: &MqPaths, opts: &WtNewOptions) -> Result<Wt
 
     let lease = WorktreeLease {
         pid_start: birth,
-        generation: super::lease::next_generation(&existing, &opts.name)?,
+        generation: super::lease::next_generation(
+            &existing,
+            crate::engine::ledger_io::reaped_generation_floor(paths),
+            &opts.name,
+        )?,
         name: opts.name.clone(),
         path: canonical_path.display().to_string(),
         branch,

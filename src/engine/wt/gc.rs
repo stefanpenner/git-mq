@@ -121,7 +121,11 @@ pub fn wt_adopt_single(
         .or_else(|| std::env::var("MQ_SESSION").ok().filter(|v| !v.trim().is_empty()));
 
     let lease = WorktreeLease {
-        generation: super::lease::next_generation(&existing_leases, &name)?,
+        generation: super::lease::next_generation(
+            &existing_leases,
+            crate::engine::ledger_io::reaped_generation_floor(paths),
+            &name,
+        )?,
         name,
         path: target_canon.display().to_string(),
         branch,
@@ -295,7 +299,11 @@ pub fn wt_adopt_scan(repo: &GitRepo, paths: &MqPaths) -> Result<AdoptScanReport>
             origin_session: None,
             pid: None,
             pid_start: None,
-            generation: super::lease::next_generation(&existing_leases, &name)?,
+            generation: super::lease::next_generation(
+            &existing_leases,
+            crate::engine::ledger_io::reaped_generation_floor(paths),
+            &name,
+        )?,
             created_at: now,
             updated_at: now,
             expires_at: now,

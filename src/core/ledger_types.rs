@@ -7,6 +7,8 @@ use crate::core::ledger::PhaseCounts;
 use crate::core::state::{ActiveBatch, BisectNode, FailureReceipt, ItemState, QueueItem, QueueState};
 
 pub const KEEP_RECENT_LANDED_FULL: usize = 64;
+pub const MAX_REAPED_TOMBSTONES: usize = 128;
+pub const MAX_LANDED_TOMBSTONES: usize = 256;
 pub const MAX_LATENCY_SAMPLES: usize = 256;
 
 /// Compact tombstone for historical `Landed` `QueueItem`s (> `KEEP_RECENT_LANDED_FULL` old).
@@ -94,7 +96,8 @@ impl LandedTombstone {
 }
 
 /// Split old `Landed` items out of `QueueState` into compact [`LandedTombstone`]s while
-/// keeping all active items and the most recent `KEEP_RECENT_LANDED_FULL` landed items verbatim.
+/// keeping all active items, the most recent `KEEP_RECENT_LANDED_FULL` landed items verbatim,
+/// and bounding `tombstones` to `MAX_LANDED_TOMBSTONES` (preserving `qs.lifetime_landed`).
 pub fn compact_queue_state_landed(
     qs: &mut QueueState,
     tombstones: &mut Vec<LandedTombstone>,
@@ -106,23 +109,62 @@ pub fn compact_queue_state_landed(
         .filter(|(_, it)| matches!(it.state, ItemState::Landed))
         .map(|(idx, _)| idx)
         .collect();
-    if landed_indices.len() <= KEEP_RECENT_LANDED_FULL {
-        return;
-    }
-    let compact_n = landed_indices.len() - KEEP_RECENT_LANDED_FULL;
-    let to_compact: HashSet<usize> = landed_indices.drain(0..compact_n).collect();
-    let existing_ids: HashSet<String> = tombstones.iter().map(|t| t.id.clone()).collect();
-    let mut kept = Vec::with_capacity(qs.items.len() - to_compact.len());
-    for (idx, item) in qs.items.drain(..).enumerate() {
-        if to_compact.contains(&idx) {
-            if !existing_ids.contains(&item.id) {
-                tombstones.push(LandedTombstone::from_item(&item));
+    if landed_indices.len() > KEEP_RECENT_LANDED_FULL {
+        let compact_n = landed_indices.len() - KEEP_RECENT_LANDED_FULL;
+        let to_compact: HashSet<usize> = landed_indices.drain(0..compact_n).collect();
+        let existing_ids: HashSet<String> = tombstones.iter().map(|t| t.id.clone()).collect();
+        let mut kept = Vec::with_capacity(qs.items.len() - to_compact.len());
+        for (idx, item) in qs.items.drain(..).enumerate() {
+            if to_compact.contains(&idx) {
+                if !existing_ids.contains(&item.id) {
+                    tombstones.push(LandedTombstone::from_item(&item));
+                }
+            } else {
+                kept.push(item);
             }
-        } else {
-            kept.push(item);
         }
+        qs.items = kept;
     }
-    qs.items = kept;
+    let remaining_landed = qs
+        .items
+        .iter()
+        .filter(|it| matches!(it.state, ItemState::Landed))
+        .count();
+    qs.lifetime_landed = qs
+        .lifetime_landed
+        .max((remaining_landed + tombstones.len()) as u64);
+
+    if tombstones.len() > MAX_LANDED_TOMBSTONES {
+        let mut protected: HashSet<String> = HashSet::new();
+        for it in &qs.items {
+            if !matches!(it.state, ItemState::Landed) {
+                for dep in &it.after {
+                    protected.insert(dep.clone());
+                }
+            }
+        }
+        for target in qs.replacements.values() {
+            protected.insert(target.clone());
+        }
+        let mut kept_protected = Vec::new();
+        let mut unprotected = Vec::new();
+        for t in tombstones.drain(..) {
+            if protected.contains(&t.id) {
+                kept_protected.push(t);
+            } else {
+                unprotected.push(t);
+            }
+        }
+        unprotected.sort_by(|a, b| {
+            let ta = a.finished_at.unwrap_or(a.submitted_at);
+            let tb = b.finished_at.unwrap_or(b.submitted_at);
+            tb.cmp(&ta).then_with(|| b.id.cmp(&a.id))
+        });
+        unprotected.truncate(MAX_LANDED_TOMBSTONES);
+        unprotected.reverse();
+        kept_protected.extend(unprotected);
+        *tombstones = kept_protected;
+    }
 }
 
 /// Materialize a complete `QueueState` by prepending `landed_tombstones` ahead of `qs.items`.
@@ -280,6 +322,8 @@ pub struct QueueHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bisect_tree: Option<BisectNode>,
     #[serde(default)]
+    pub lifetime_landed: u64,
+    #[serde(default)]
     pub lifetime_quarantined: u64,
     #[serde(default)]
     pub lifetime_conflicts: u64,
@@ -313,6 +357,7 @@ impl QueueHeader {
             updated_at: s.updated_at,
             active_batch: s.active_batch.clone(),
             last_bisect_tree: s.last_bisect_tree.clone(),
+            lifetime_landed: s.lifetime_landed,
             lifetime_quarantined: s.lifetime_quarantined,
             lifetime_conflicts: s.lifetime_conflicts,
             lifetime_gate_failures: s.lifetime_gate_failures,
@@ -333,6 +378,7 @@ impl QueueHeader {
         s.updated_at = self.updated_at;
         s.active_batch = self.active_batch.clone();
         s.last_bisect_tree = self.last_bisect_tree.clone();
+        s.lifetime_landed = self.lifetime_landed;
         s.lifetime_quarantined = self.lifetime_quarantined;
         s.lifetime_conflicts = self.lifetime_conflicts;
         s.lifetime_gate_failures = self.lifetime_gate_failures;
@@ -412,6 +458,7 @@ pub fn queue_header_unchanged(prev: &QueueState, after: &QueueState) -> bool {
         && prev.effective_batch_size == after.effective_batch_size
         && prev.active_batch == after.active_batch
         && prev.last_bisect_tree == after.last_bisect_tree
+        && prev.lifetime_landed == after.lifetime_landed
         && prev.lifetime_quarantined == after.lifetime_quarantined
         && prev.lifetime_conflicts == after.lifetime_conflicts
         && prev.lifetime_gate_failures == after.lifetime_gate_failures

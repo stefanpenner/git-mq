@@ -312,11 +312,16 @@ pub(super) fn resolve_from_parent(
     }
 }
 
-pub(super) fn next_generation(existing: &[WorktreeLease], name: &str) -> Result<u64> {
+pub(super) fn next_generation(
+    existing: &[WorktreeLease],
+    reaped_floor: u64,
+    name: &str,
+) -> Result<u64> {
     existing
         .iter()
         .find(|l| l.name == name)
         .map_or(0, |l| l.generation)
+        .max(reaped_floor)
         .checked_add(1)
         .ok_or_else(|| anyhow!("lease generation overflow"))
 }

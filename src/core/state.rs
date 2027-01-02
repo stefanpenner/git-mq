@@ -360,6 +360,8 @@ pub struct QueueState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bisect_tree: Option<BisectNode>,
     #[serde(default)]
+    pub lifetime_landed: u64,
+    #[serde(default)]
     pub lifetime_quarantined: u64,
     #[serde(default)]
     pub lifetime_conflicts: u64,
@@ -431,10 +433,11 @@ impl QueueState {
         }
 
         let gate_failure_count = quarantined.saturating_sub(conflicts);
+        let total_landed = landed.max(self.lifetime_landed);
         let total_quarantined = quarantined.max(self.lifetime_quarantined);
         let total_conflicts = conflicts.max(self.lifetime_conflicts);
         let total_gate_failures = gate_failure_count.max(self.lifetime_gate_failures);
-        let resolved = landed + total_quarantined;
+        let resolved = total_landed + total_quarantined;
         let failure_rate = ratio(total_quarantined, resolved);
         let conflict_rate = ratio(total_conflicts, resolved);
         let gate_failure_rate = ratio(total_gate_failures, resolved);
@@ -468,7 +471,7 @@ impl QueueState {
 
         StatsSummary {
             total_submitted: (self.items.len() as u64).max(resolved + queued + testing),
-            landed,
+            landed: total_landed,
             quarantined,
             conflict_count: total_conflicts,
             avg_queue_wait_secs: wait_latency.avg_secs,
@@ -760,6 +763,7 @@ mod tests {
             updated_at: 110,
             active_batch: None,
             last_bisect_tree: None,
+            lifetime_landed: 0,
             lifetime_quarantined: 0,
             lifetime_conflicts: 0,
             lifetime_gate_failures: 0,

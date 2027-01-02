@@ -76,6 +76,7 @@ pub(crate) fn strict_state(
         updated_at: now_unix(),
         active_batch: None,
         last_bisect_tree: None,
+        lifetime_landed: 0,
         lifetime_quarantined: 0,
         lifetime_conflicts: 0,
         lifetime_gate_failures: 0,

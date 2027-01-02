@@ -26,6 +26,7 @@ pub use crate::core::ledger_types::{
 use crate::core::ledger_types::{
     apply_queue_delta, compact_queue_state_landed, compute_queue_delta, compute_us_dist,
     hydrate_queue_state, item_phase_label, push_sample, LandedTombstone, KEEP_RECENT_LANDED_FULL,
+    MAX_LANDED_TOMBSTONES, MAX_REAPED_TOMBSTONES,
 };
 use crate::core::state::{ItemState, QueueItem, QueueState};
 use crate::engine::claim::ClaimLease;
@@ -102,6 +103,8 @@ pub enum LedgerFrame {
         wt_leases: BTreeMap<String, WorktreeLease>,
         #[serde(default)]
         reaped_tombstones: BTreeMap<String, ReapedTombstone>,
+        #[serde(default)]
+        reaped_generation_floor: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_state: Option<Box<QueueState>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -181,6 +184,7 @@ pub struct LedgerImage {
     pub ledger: Ledger,
     pub wt_leases: BTreeMap<String, WorktreeLease>,
     pub reaped_tombstones: BTreeMap<String, ReapedTombstone>,
+    pub reaped_generation_floor: u64,
     pub queue_state: Option<QueueState>,
     pub landed_tombstones: Vec<LandedTombstone>,
     pub failures: BTreeMap<String, String>,
@@ -195,6 +199,7 @@ impl LedgerImage {
                 ledger,
                 wt_leases,
                 reaped_tombstones,
+                reaped_generation_floor,
                 queue_state,
                 landed_tombstones,
                 failures,
@@ -204,6 +209,7 @@ impl LedgerImage {
                 self.ledger = ledger;
                 self.wt_leases = wt_leases;
                 self.reaped_tombstones = reaped_tombstones;
+                self.reaped_generation_floor = reaped_generation_floor;
                 self.queue_state = queue_state.map(|q| *q);
                 self.landed_tombstones = landed_tombstones;
                 self.failures = failures;
@@ -297,9 +303,16 @@ impl LedgerImage {
         let mut referenced: HashSet<String> = HashSet::new();
         for l in self.wt_leases.values() {
             if l.state != LeaseState::Reaped {
-                for dep in &l.deps {
-                    referenced.insert(dep.clone());
-                }
+                referenced.extend(l.deps.iter().cloned());
+            }
+        }
+        if let Some(ref qs) = self.queue_state {
+            for it in qs.items.iter().filter(|i| !matches!(i.state, ItemState::Landed)) {
+                referenced.extend(it.lease_id.iter().cloned());
+                referenced.extend(it.after.iter().cloned());
+            }
+            for r in &qs.failure_receipts {
+                referenced.extend(r.lease_id.iter().cloned());
             }
         }
         let mut reaped_candidates: Vec<(u64, String)> = self
@@ -314,6 +327,23 @@ impl LedgerImage {
                 if let Some(old) = self.wt_leases.remove(&name) {
                     self.reaped_tombstones
                         .insert(name, ReapedTombstone::from_lease(&old));
+                }
+            }
+        }
+        if self.reaped_tombstones.len() > MAX_REAPED_TOMBSTONES {
+            let mut evictable: Vec<(u64, String)> = self
+                .reaped_tombstones
+                .iter()
+                .filter(|(name, _)| !referenced.contains(*name))
+                .map(|(name, t)| (t.updated_at, name.clone()))
+                .collect();
+            if evictable.len() > MAX_REAPED_TOMBSTONES {
+                evictable.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for (_, name) in evictable.into_iter().skip(MAX_REAPED_TOMBSTONES) {
+                    if let Some(tomb) = self.reaped_tombstones.remove(&name) {
+                        self.reaped_generation_floor =
+                            self.reaped_generation_floor.max(tomb.generation);
+                    }
                 }
             }
         }
@@ -365,17 +395,21 @@ impl LedgerImage {
                 _ => {}
             }
         }
-        c.closed_landed += self.landed_tombstones.len();
+        let mut landed_in_qs = 0usize;
         if let Some(ref qs) = self.queue_state {
             for it in &qs.items {
                 match &it.state {
                     ItemState::Queued => c.queued += 1,
                     ItemState::Testing => c.testing += 1,
-                    ItemState::Landed => c.closed_landed += 1,
+                    ItemState::Landed => landed_in_qs += 1,
                     ItemState::Quarantined(r) if r.is_cancellation() => c.closed_cancelled += 1,
                     ItemState::Quarantined(_) => c.failed += 1,
                 }
             }
+            c.closed_landed = (landed_in_qs + self.landed_tombstones.len())
+                .max(qs.lifetime_landed as usize);
+        } else {
+            c.closed_landed = self.landed_tombstones.len();
         }
         c
     }
@@ -558,6 +592,7 @@ pub fn write_compacted_snapshot(path: &Path, image: &mut LedgerImage) -> Result<
         ledger: image.ledger.clone(),
         wt_leases: image.wt_leases.clone(),
         reaped_tombstones: image.reaped_tombstones.clone(),
+        reaped_generation_floor: image.reaped_generation_floor,
         queue_state: image.queue_state.clone().map(Box::new),
         landed_tombstones: image.landed_tombstones.clone(),
         failures: image.failures.clone(),
@@ -866,6 +901,10 @@ pub fn prune_stale_wakes_locked(paths: &MqPaths, image: &LedgerImage) -> usize {
     pruned
 }
 
+pub fn reaped_generation_floor(paths: &MqPaths) -> u64 {
+    load_ledger_image(paths).map(|img| img.reaped_generation_floor).unwrap_or(0)
+}
+
 /// Strictly read-only `QueueState` loader from `ledger.log`.
 pub fn load_queue_state(paths: &MqPaths) -> Result<Option<QueueState>> {
     Ok(load_ledger_image(paths)?.hydrated_queue_state())
@@ -884,21 +923,21 @@ pub fn save_queue_state_locked(
     let migrated = force_migrate_legacy_locked(paths)?;
 
     let ledger_img = load_ledger_image(paths).ok();
-    let full_landed_in_qs = ledger_img
-        .as_ref()
-        .and_then(|img| img.queue_state.as_ref())
-        .map(|q| {
-            q.items
-                .iter()
-                .filter(|i| matches!(i.state, ItemState::Landed))
-                .count()
-        })
-        .unwrap_or(0);
+    let needs_tombstone_compact = ledger_img.as_ref().is_some_and(|img| {
+        img.reaped_tombstones.len() > MAX_REAPED_TOMBSTONES * 2
+            || img.landed_tombstones.len() > MAX_LANDED_TOMBSTONES * 2
+            || img.queue_state.as_ref().is_some_and(|q| {
+                q.items
+                    .iter()
+                    .filter(|i| matches!(i.state, ItemState::Landed))
+                    .count()
+                    > KEEP_RECENT_LANDED_FULL * 2
+            })
+    });
     let ledger_prev = ledger_img.and_then(|img| img.hydrated_queue_state());
     let (upserted, removed) = compute_queue_delta(ledger_prev.as_ref(), after);
-    let needs_landed_compact = full_landed_in_qs > KEEP_RECENT_LANDED_FULL * 2;
     if !migrated
-        && !needs_landed_compact
+        && !needs_tombstone_compact
         && upserted.is_empty()
         && removed.is_empty()
         && ledger_prev
@@ -928,12 +967,7 @@ pub fn save_queue_state_locked(
         let _ = write_wake_doorbell(paths, id, after.batch_counter, phase, after.updated_at);
     }
 
-    maybe_compact_locked(
-        paths,
-        new_len,
-        DEFAULT_COMPACT_THRESHOLD_BYTES,
-        full_landed_in_qs > KEEP_RECENT_LANDED_FULL * 2,
-    )?;
+    maybe_compact_locked(paths, new_len, DEFAULT_COMPACT_THRESHOLD_BYTES, needs_tombstone_compact)?;
     invalidate_cache(&paths.ledger_log);
     Ok(())
 }

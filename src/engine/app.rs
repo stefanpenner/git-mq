@@ -222,11 +222,7 @@ pub fn build_status_json(repo: &GitRepo, paths: &MqPaths) -> Result<serde_json::
         .iter()
         .filter(|i| matches!(i.state, ItemState::Testing))
         .count();
-    let landed = state
-        .items
-        .iter()
-        .filter(|i| matches!(i.state, ItemState::Landed))
-        .count();
+    let landed = stats.landed as usize;
     let quarantined = state
         .items
         .iter()
